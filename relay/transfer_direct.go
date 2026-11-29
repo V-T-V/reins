@@ -118,9 +118,11 @@ func (r *Relay) handleTransferDirect(w http.ResponseWriter, req *http.Request) {
 
 	if r.audit != nil {
 		r.audit.Log(AuditEntry{
-			Event:   "xfer_ticket",
-			AgentID: body.AgentID,
-			Detail:  fmt.Sprintf("%s %s ticket=%s", body.Direction, body.Path, grant.TicketID[:8]),
+			Event:    "xfer_ticket",
+			AgentID:  body.AgentID,
+			Operator: id.auditLabel(),
+			Detail:   fmt.Sprintf("%s %s ticket=%s", body.Direction, body.Path, grant.TicketID[:8]),
+			Tenant:   id.Tenant,
 		})
 	}
 	metrics.IncXfer("direct_ticket", 1)

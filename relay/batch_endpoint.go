@@ -63,12 +63,15 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("未知的任务类型: %s", body.Type)))
 		return
 	}
+	if !r.requireTaskTypeRole(w, id, body.Type) {
+		return
+	}
 	// 策略校验(与 handleBatchTask 同款,批量是策略绕过的高危面)
 	if err := r.policy.CheckCommandPayload(body.Type, body.Payload); err != nil {
 		log.Printf("[policy] 异步批次被拦截 tag=%s type=%s: %v", body.Tag, body.Type, err)
 		metrics.Inc("blocked")
 		if r.audit != nil {
-			r.audit.Log(AuditEntry{Event: "task_blocked", Type: body.Type, Detail: "batch-async:" + body.Tag + " " + err.Error()})
+			r.audit.Log(AuditEntry{Event: "task_blocked", Type: body.Type, Operator: id.auditLabel(), Detail: "batch-async:" + body.Tag + " " + err.Error(), Tenant: id.Tenant})
 		}
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
@@ -87,9 +90,12 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 	r.batches.Store(batchID, tb)
 	r.gcBatches()
 
+	owner, submitter := id.Tenant, id.auditLabel()
 	// 异步执行:引擎主体接受外部 progress,查询端点从启动起即可拿到进度。
 	go func() {
-		d := newBatchDispatcher(r.dispatchForBatch)
+		d := newBatchDispatcher(func(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
+			return r.dispatchForBatch(ctx, agentID, task, owner, submitter)
+		})
 		br := d.dispatchWithRetryTracked(context.Background(), BatchRequest{
 			BatchID:    batchID,
 			AgentIDs:   agentIDs,
@@ -115,11 +121,13 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 }
 
 // dispatchForBatch 单目标投递函数(供 batchDispatcher 引擎):持久化 + WS 投递。
-func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
+// tenant / submitted 是批次的归属与提交者:此前落盘不带这两项,租户的异步批次任务成了 admin 域
+// 记录——租户在自己的任务列表里查不到,也不受投递中央闸约束,审计里也无主。
+func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto.TaskRequest, tenant, submitted string) (string, error) {
 	_ = ctx
 	now := time.Now().UnixMilli()
 	if r.store != nil {
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now})
+		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: submitted, Tenant: tenant})
 	}
 	conn := r.agents.Conn(agentID)
 	if conn == nil {

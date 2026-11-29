@@ -38,10 +38,20 @@ func TestParseCredentialsGuards(t *testing.T) {
 	if !ok(":admin:qx-admin-secret-1,acme:operator:qx-acme-secret-2,globex:viewer:qx-view-secret-3") {
 		t.Error("合法的多凭据应通过")
 	}
-	if !ok(":admin:qx-op-secret-1,:operator:qx-op-secret-2") {
-		t.Error("无租户的 operator(:operator:secret,全局 operator)应合法")
-	}
+	bad(":admin:qx-op-secret-1,:operator:qx-op-secret-2", "无租户的 operator 是跨租户范围(能读写所有租户的对象),不支持")
+	bad(":admin:qx-op-secret-1,:viewer:qx-op-secret-2", "无租户的 viewer 同理:跨租户只读")
+	bad(":admin:,acme:operator:qx-acme-secret-2", "空 secret:出示 `x:y:` 时 Secret 段也是空串,常量时间比较相等——等于谁都能用的 admin")
+	bad("acme:operator:", "单凭据形态下的空 secret")
+	bad(",", "凭据列表为空")
+	bad(":admin:qx-admin-secret-1,acme:operator:s3:cr:et", "列表里的 secret 含冒号:出示时按前两个冒号切分,裸出示永远匹配不上")
 	bad("ab,cd", "含逗号的旧式 token 会被拆成两条,拆出的 ab 单独就能过鉴权")
+	// 旧 admin secret 后面追加一条凭据(CHANGELOG 引导的迁移写法)时报错不得回显该 secret
+	if _, err := parseCredentials("QX-OLD-ADMIN-SECRET,acme:operator:qx-acme-secret-2"); err == nil || strings.Contains(err.Error(), "QX-OLD-ADMIN-SECRET") {
+		t.Errorf("列表里的裸条目应被拒绝,且报错不回显 secret: err=%v", err)
+	}
+	if _, err := parseCredentials(":admin:,acme:operator:qx-op-secret-2"); err == nil || strings.Contains(err.Error(), "qx-op-secret") {
+		t.Errorf("空 secret 条目应被拒绝,且报错不回显其它 secret: err=%v", err)
+	}
 	bad("qx-a-secret-1,acme:operator:qx-acme-secret-2", "列表里的裸 secret:与被逗号拆开的旧式单 token 无法区分,须写 :admin:secret")
 	bad("qx-a-secret-1,acme:operator:qx-b-secret-2,ab,cd", "多凭据里混入裸条目")
 	bad("acme:operator", "漏写 secret:会被当成 secret 为字面量 acme:operator 的 admin 凭据")
@@ -53,9 +63,14 @@ func TestParseCredentialsGuards(t *testing.T) {
 }
 
 // TestConfigValidatePerCredential 配置校验按**每条 secret**计长(原按整串长度,多凭据下会被列表总长掩盖)。
+// 短 secret 只告警(weakSecrets),不阻断启动。
 func TestConfigValidatePerCredential(t *testing.T) {
-	if err := (Config{Addr: ":7780", Token: ":admin:qx-admin-secret-1,acme:operator:short"}).Validate(); err == nil || !strings.Contains(err.Error(), "过短") {
-		t.Errorf("多凭据里的短 secret 应报错,得到 %v", err)
+	short := Config{Addr: ":7780", Token: ":admin:qx-admin-secret-1,acme:operator:short"}
+	if err := short.Validate(); err != nil {
+		t.Errorf("短 secret 不应阻断启动: %v", err)
+	}
+	if got := short.weakSecrets(); len(got) != 1 || got[0] != "acme:operator:***" || strings.Contains(strings.Join(got, ","), "short") {
+		t.Errorf("多凭据里的短 secret 应被逐条点名(不回显 secret),得到 %v", got)
 	}
 	if err := (Config{Addr: ":7780", Token: ":admin:qx-admin-secret-1,acme:operator:qx-acme-secret-2"}).Validate(); err != nil {
 		t.Errorf("合法配置不应报错: %v", err)
@@ -134,45 +149,87 @@ func TestAdmitAgentRegistrationRules(t *testing.T) {
 			r := b(t)
 			conn := func(tenant string, admin bool) *wsConn { return &wsConn{tenant: tenant, adminCred: admin} }
 
-			// ① 无租户连接(部署 Token / 不带凭据的 mTLS)注册全新 ID:接受,且**不**建立绑定
-			if err := r.admitAgentRegistration(conn("", false), "free-01"); err != nil {
+			// ① 无租户连接(部署 Token / 不带凭据的 mTLS / admin 域)注册全新 ID:接受。
+			// 多租户部署下同时落一条 admin 域的绑定("")——否则 admin 域的 Agent 永远"未绑定",
+			// 任何租户凭据(含只读 viewer)都能事后认领它、顶替它、接走 admin 下发的任务。
+			if err := r.admitAgentRegistration(conn("", false), "admin-01"); err != nil {
 				t.Fatalf("无租户连接注册全新 ID 应接受: %v", err)
 			}
-			if _, bound := r.agentBoundTenant("free-01"); bound {
-				t.Error("无租户连接不应建立绑定(单 admin 部署零行为变化)")
+			if tn, ok := r.agentBoundTenant("admin-01"); !ok || tn != "" {
+				t.Errorf("多租户部署下 admin 域 ID 应落一条空租户绑定,得到 %q,%v", tn, ok)
 			}
-			// ② 租户凭据认领未绑定的 ID(admin 域 → 租户 的迁移路径):接受并建立绑定
+			// ② 租户凭据不得认领已接入 admin 域的 ID
+			if err := r.admitAgentRegistration(conn("acme", false), "admin-01"); err == nil {
+				t.Error("租户凭据不得认领 admin 域已接入的 ID")
+			}
+			// ③ admin 域的连接(部署 Token)可以重连它
+			if err := r.admitAgentRegistration(conn("", false), "admin-01"); err != nil {
+				t.Errorf("admin 域连接重连 admin 域 ID 应接受: %v", err)
+			}
+			// ④ 租户凭据首次注册一个全新 ID:接受并绑定到该租户
 			if err := r.admitAgentRegistration(conn("acme", false), "free-01"); err != nil {
-				t.Fatalf("租户凭据认领未绑定 ID 应接受: %v", err)
+				t.Fatalf("租户凭据首次注册全新 ID 应接受: %v", err)
 			}
 			if tn, ok := r.agentBoundTenant("free-01"); !ok || tn != "acme" {
-				t.Fatalf("认领后归属 = %q,%v,期望 acme", tn, ok)
+				t.Fatalf("绑定后归属 = %q,%v,期望 acme", tn, ok)
 			}
-			// ③ 此后其它租户 / 无租户连接都不得顶替
+			// ⑤ 此后其它租户 / 无租户连接都不得顶替
 			if err := r.admitAgentRegistration(conn("globex", false), "free-01"); err == nil {
 				t.Error("其它租户不得顶替已绑定的 ID")
 			}
 			if err := r.admitAgentRegistration(conn("", false), "free-01"); err == nil {
 				t.Error("无租户连接(部署 Token)不得顶替已绑定的 ID")
 			}
-			// ④ 同租户重连:接受
+			// ⑥ 同租户重连:接受
 			if err := r.admitAgentRegistration(conn("acme", false), "free-01"); err != nil {
 				t.Errorf("同租户重连应接受: %v", err)
 			}
-			// ⑤ 全局 admin 凭据不受约束,且不改写绑定
+			// ⑦ 全局 admin 凭据不受约束,且不改写绑定
 			if err := r.admitAgentRegistration(conn("", true), "free-01"); err != nil {
 				t.Errorf("admin 凭据注册应不受归属约束: %v", err)
 			}
 			if tn, _ := r.agentBoundTenant("free-01"); tn != "acme" {
 				t.Errorf("admin 注册不得改写绑定: %q", tn)
 			}
-			// ⑥ 持久化开启时绑定经 store 可查(离线归属的事实来源)
+			// ⑧ 持久化开启时绑定经 store 可查(离线归属的事实来源)
 			if r.store != nil {
 				if tn, ok := r.store.AgentTenant("free-01"); !ok || tn != "acme" {
 					t.Errorf("store 中的绑定 = %q,%v,期望 acme", tn, ok)
 				}
 			}
+			// ⑨ 解绑是纠错出口:解除后 ID 回到"从未见过",别的租户可以重新注册
+			if existed, err := r.unbindAgent("free-01"); err != nil || !existed {
+				t.Fatalf("解绑应成功并报告存在过绑定: existed=%v err=%v", existed, err)
+			}
+			if _, bound := r.agentBoundTenant("free-01"); bound {
+				t.Error("解绑后不应再有绑定")
+			}
+			if err := r.admitAgentRegistration(conn("globex", false), "free-01"); err != nil {
+				t.Errorf("解绑后其它租户可以重新注册: %v", err)
+			}
+			if tn, _ := r.agentBoundTenant("free-01"); tn != "globex" {
+				t.Errorf("重新注册后归属 = %q,期望 globex", tn)
+			}
+			// ⑩ 非法 agent ID 一律拒绝:分隔符 / 控制字符会进审计与 CEF/Syslog 导出
+			for _, badID := range []string{"", "a b", "x|y", "a/b", "line\nbreak", strings.Repeat("x", 129)} {
+				if err := r.admitAgentRegistration(conn("acme", false), badID); err == nil {
+					t.Errorf("非法 agent ID %q 应被拒绝", badID)
+				}
+			}
+			// ⑪ 枚举:admin 借此发现某个 ID 已被哪个租户认领
+			all, err := r.listAgentBindings()
+			if err != nil || all["admin-01"] != "" || all["free-01"] != "globex" {
+				t.Errorf("绑定枚举 = %v (err=%v),期望 admin-01→\"\" 且 free-01→globex", all, err)
+			}
 		})
+	}
+	// 单 admin 部署(配置里没有租户凭据):注册不写任何绑定——零行为变化。
+	single := NewRelay(Config{Token: "legacy-secret-123"})
+	if err := single.admitAgentRegistration(&wsConn{tenant: "", adminCred: true}, "s-01"); err != nil {
+		t.Fatalf("单 admin 部署注册应接受: %v", err)
+	}
+	if _, ok := single.agentBoundTenant("s-01"); ok {
+		t.Error("单 admin 部署不应写绑定")
 	}
 }
 
@@ -444,11 +501,11 @@ func TestConfigNeverLeaksIntoStructuredLog(t *testing.T) {
 			t.Errorf("%s handler 应记录脱敏后的配置摘要: %s", name, out)
 		}
 	}
-	// 单凭据:沿用既有行为只回显首 4 位;部署/指标 token 只报有无
+	// 单凭据同样不回显任何片段(此前回显首 4 位——短 secret 等于整串);部署/指标 token 只报有无
 	sbuf := &bytes.Buffer{}
 	slog.New(slog.NewJSONHandler(sbuf, nil)).Info("x", "config",
 		Config{Addr: ":7780", Token: "qx-admin-secret-1", InstallToken: "qx-deploy-secret-3"})
-	if out := sbuf.String(); strings.Contains(out, "qx-admin-secret-1") || strings.Contains(out, "qx-deploy-secret-3") || !strings.Contains(out, "qx-a***") {
-		t.Errorf("单凭据配置应只回显首 4 位且不回显部署 token: %s", out)
+	if out := sbuf.String(); strings.Contains(out, "qx-a") || strings.Contains(out, "qx-deploy-secret-3") || !strings.Contains(out, "token=***") {
+		t.Errorf("单凭据配置不应回显任何 secret 片段、不回显部署 token: %s", out)
 	}
 }

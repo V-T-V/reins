@@ -116,7 +116,7 @@ function Wait-AgentOnline([string]$ApiBase, [string]$Tok, [string]$WantId, [int]
     if ($Tok) { $h["Authorization"] = "Bearer $Tok" }
     $hostPrefix = "agent-" + $env:COMPUTERNAME + "-"
     $listUri = "$ApiBase/api/agents"
-    if ($WantId) { $listUri = "$listUri`?agent_id=$WantId" }
+    if ($WantId) { $listUri = "$listUri`?agent_id=$([uri]::EscapeDataString($WantId))" }
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
         try {
@@ -298,6 +298,9 @@ if (-not $Foreground) {
         }
     } elseif ($status -eq 200) {
         Write-OK "API 可达$(if ($Token) { ',Token 有效' })"
+    } elseif ($status -eq 403) {
+        # 部署专用 Token 不带 agent_id 访问 /api/agents 得 403(2026 收窄):这是预期行为,不是预检失败
+        Write-Info "API 可达;这是部署专用 Token(只支持单机探活,不能列清单),以 Agent 实际连接为准"
     } else {
         Write-Info "API 预检未通过(状态 $status),继续尝试安装(以 Agent 实际连接为准)"
     }
@@ -415,6 +418,20 @@ $isRunning = $svcStatus -match "RUNNING|运行中" -or (& $dstExe status 2>$null
 $onlineInfo = $null
 if ($isRunning) {
     Write-Step "等待 Agent 在 Relay 注册上线(最长 60s)..."
+    # 零参数部署 + 部署专用 Token:部署 Token 不能列清单,只能按 agent_id 单机探活,而脚本此时
+    # 还不知道 Agent ID(由 Agent 首次启动时生成)。Agent 会把它持久化进自己的 config.json——
+    # 从那里读出来再探活(最多等 20s),否则这条主推路径永远到不了"已上线确认"。
+    if (-not $AgentId -and $Token -and (Test-Path $configFile)) {
+        $idDeadline = (Get-Date).AddSeconds(20)
+        while (-not $AgentId -and (Get-Date) -lt $idDeadline) {
+            try {
+                $agentCfg = Get-Content -Raw -ErrorAction Stop $configFile | ConvertFrom-Json
+                if ($agentCfg.agent_id) { $AgentId = [string]$agentCfg.agent_id }
+            } catch {}
+            if (-not $AgentId) { Start-Sleep -Seconds 2 }
+        }
+        if ($AgentId) { Write-Info "本机 Agent ID: $AgentId(读自 config.json)" }
+    }
     $onlineInfo = Wait-AgentOnline -ApiBase $Server -Tok $Token -WantId $AgentId -TimeoutSec 60
     if ($onlineInfo.online) {
         foreach ($a in $onlineInfo.agents) {
@@ -448,6 +465,28 @@ if ($isRunning -and $onlineInfo -and $onlineInfo.online) {
     Write-Host ""
     Write-Host " 在控制端验证:" -ForegroundColor Yellow
     Write-Host "   reins --relay $Server agent list"
+    Write-Host "═══════════════════════════════════════════════════════════════"
+} elseif ($isRunning -and $onlineInfo -and ($onlineInfo.err -eq "forbidden" -or $onlineInfo.err -eq "unauthorized")) {
+    # Token 无权查询清单:服务在跑,只是没法在这里自动确认上线——不是故障,不该给排查步骤
+    Write-Host ""
+    Write-Host "═══════════════════════════════════════════════════════════════"
+    Write-Host " ✅  reins Agent 部署完成,服务已在运行(未能自动确认上线)" -ForegroundColor Green
+    Write-Host "═══════════════════════════════════════════════════════════════"
+    Write-Host "  Token 无权查询 /api/agents(部署专用 Token 只支持单机探活),这不代表安装有问题。"
+    Write-Host "  请在控制端核对本机是否在线: reins --relay $Server agent list"
+    Write-Host ""
+    Write-Host "  服务名:    $ServiceName"
+    Write-Host "  二进制:    $dstExe"
+    Write-Host "  配置:      $configFile"
+    Write-Host "  工作目录:  $Workspace"
+    Write-Host "  Relay:     $Relay"
+    Write-Host ""
+    Write-Host " 管理命令:" -ForegroundColor Yellow
+    Write-Host "   启动:     net start $ServiceName"
+    Write-Host "   停止:     net stop $ServiceName"
+    Write-Host "   重启:     Restart-Service $ServiceName"
+    Write-Host "   状态:     Get-Service $ServiceName"
+    Write-Host "   卸载:     .\install.ps1 -Uninstall -Server $Server"
     Write-Host "═══════════════════════════════════════════════════════════════"
 } elseif ($isRunning) {
     Write-Host ""

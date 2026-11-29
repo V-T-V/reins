@@ -28,6 +28,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -410,6 +411,17 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 	}
 	taskID := "scriptrun-" + fmt.Sprint(time.Now().UnixNano())
 	payload, _ := json.Marshal(proto.ScriptTask{Lang: lang, Content: content})
+	// 脚本库运行与 POST /api/tasks 的 script 类型过同一道命令策略——此前脚本库是策略旁路,
+	// Relay 侧的 allow-only 模式对它不生效。
+	if err := r.policy.CheckCommandPayload(proto.TaskScript, payload); err != nil {
+		log.Printf("[policy] 脚本库运行被拦截 script=%s/%s agent=%s: %v", scope, name, body.AgentID, err)
+		metrics.Inc("blocked")
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "task_blocked", AgentID: body.AgentID, Type: proto.TaskScript, Operator: id.auditLabel(), Detail: "script:" + name + " " + err.Error(), Tenant: id.Tenant})
+		}
+		writeJSON(w, http.StatusForbidden, errMap(err))
+		return
+	}
 	task := proto.TaskRequest{
 		TaskID: taskID, Type: proto.TaskScript, AgentID: body.AgentID,
 		Payload: payload, Timeout: body.Timeout,

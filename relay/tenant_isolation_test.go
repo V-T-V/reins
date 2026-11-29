@@ -398,7 +398,7 @@ func TestCookieIdentityIsNotAdmin(t *testing.T) {
 
 // TestViewerIsReadOnly viewer 只能读 + 只能提交 monitor 类型任务。
 func TestViewerIsReadOnly(t *testing.T) {
-	r := NewRelay(Config{Addr: ":0", Token: ":admin:qx-admin-1,globex:viewer:qx-view-1"})
+	r := NewRelay(Config{Addr: ":0", Token: ":admin:qx-admin-1,globex:operator:qx-op-1,globex:viewer:qx-view-1"})
 	r.WithStore(NewMemoryStore())
 	mux := http.NewServeMux()
 	r.registerHTTP(mux)
@@ -406,10 +406,23 @@ func TestViewerIsReadOnly(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	g := isoDial(t, srv, "qx-view-1", "globex-01", nil) // 用同一凭据注册,Agent 归属 globex
+	g := isoDial(t, srv, "globex:operator:qx-op-1", "globex-01", nil) // 用租户的 operator 凭据注册,Agent 归属 globex
 	_ = g
 	isoWaitOnline(t, r, "globex-01", true)
 	vw := "qx-view-1"
+
+	// viewer 不能接入 Agent 通道:注册 Agent / 回结果 / 推终端输出都是写行为(此前 viewer 不仅能
+	// 接入,还因"无租户即 admin"的判定能顶替任意租户已绑定的 Agent)。
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hdr := http.Header{}
+		hdr.Set("Authorization", "Bearer "+vw)
+		_, _, derr := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/agent", &websocket.DialOptions{HTTPHeader: hdr}) //nolint:bodyclose // coder/websocket:失败时 resp.Body 已由库关闭
+		if derr == nil || !strings.Contains(derr.Error(), "403") {
+			t.Errorf("viewer 凭据接入 /agent 应被 403 拒绝,得到: %v", derr)
+		}
+	}
 
 	// 只读面:放行(审计端点需要开启审计,在双租户用例里覆盖)
 	for _, path := range []string{"/api/agents", "/api/tasks", "/api/dag", "/api/crons", "/api/metrics", "/healthz"} {
@@ -562,7 +575,8 @@ func TestTenantIsolationTwoTenants(t *testing.T) {
 		isoEqual(t, isoStrs(t, isoRequest(t, srv, "GET", "/api/tasks?limit=500", V, nil).body, "tasks"), []string{"t-glob-1"}, "globex viewer 任务列表")
 		isoEqual(t, isoStrs(t, isoRequest(t, srv, "GET", "/api/tasks?limit=500", ADM, nil).body, "tasks"), []string{"t-acme-1", "t-glob-1"}, "admin 任务列表")
 
-		isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks/cancel", G, map[string]any{"task_id": "t-acme-1"}), http.StatusForbidden, "globex 取消 acme 任务")
+		// 跨租户取消 → 404(任务归属以存储记录为准,不泄漏存在性;此前是校验请求体 agent 后的 403)
+		isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks/cancel", G, map[string]any{"task_id": "t-acme-1"}), http.StatusNotFound, "globex 取消 acme 任务")
 		isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks", A, map[string]any{"task_id": "t-pw", "type": proto.TaskPower, "agent_id": "acme-01", "payload": map[string]any{"op": "restart"}}), http.StatusForbidden, "acme operator 下发电源任务")
 	})
 

@@ -51,6 +51,15 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, task.AgentID) {
 		return
 	}
+	if !r.requireTaskTypeRole(w, id, task.Type) {
+		return
+	}
+	if r.store != nil {
+		if existing, _ := r.store.GetTask(task.TaskID); existing != nil {
+			writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+			return
+		}
+	}
 
 	// 策略校验
 	if err := r.policy.CheckCommandPayload(task.Type, task.Payload); err != nil {
@@ -126,13 +135,13 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			if !ok {
 				return
 			}
-			// 只推当前 task 的事件
-			// 从 Payload 解析 task_id
+			// 只推当前 task 的事件,且上报者必须是该任务的目标 Agent:
+			// 只按 task_id 匹配的话,别人(别的连接)伪造的同 ID 事件会直接终止受害者的流。
 			var p struct {
 				TaskID string `json:"task_id"`
 			}
 			json.Unmarshal(ev.Payload, &p)
-			if p.TaskID != task.TaskID {
+			if p.TaskID != task.TaskID || ev.AgentID != task.AgentID {
 				continue
 			}
 			// 推送

@@ -40,6 +40,10 @@ type wsConn struct {
 	tenant string
 	// adminCred:连接携带全局 admin 凭据(或 Relay 未启用鉴权)——注册不受归属绑定约束。
 	adminCred bool
+	// credClass 连接的凭据类别:"admin"(全局 admin / 未启用鉴权)/ "tenant" / "deploy"(部署
+	// 专用 Token,烘焙在未鉴权的 install.ps1 里,视同公开)/ "anon"(仅凭 mTLS 证书)。
+	// 数据面连接(?data=N)必须与主连接同类别、同租户才允许挂入其传输池。
+	credClass string
 
 	// B1/P0-C1 修复:二进制帧路由——serveAgent 的 Read 循环拦截二进制帧,
 	// 按 transferID 路由到对应 channel,HTTP handler 从 channel 消费。
@@ -436,12 +440,29 @@ func (r *Relay) installTokenOK(req *http.Request) bool {
 //   - Origin：Agent 非浏览器，InsecureSkipVerify 仅在 Dev 模式（收紧）
 func (r *Relay) handleAgentWS(w http.ResponseWriter, req *http.Request) {
 	// 2026 租户加固:先解析连接凭据绑定的身份(Agent 归属的服务端事实)。
-	// adminCred = 携带全局 admin 凭据(或未启用鉴权):注册时不受归属绑定约束。
-	// 部署专用 Token / 不带凭据的 mTLS 连接:tenant 为空,只能注册未被租户绑定的 ID。
+	// adminCred = 携带**全局 admin** 凭据(或未启用鉴权):注册时不受归属绑定约束。
+	// 部署专用 Token / 不带凭据的 mTLS 连接:tenant 为空,只能注册 admin 域的 ID。
 	connTenant, adminCred := "", r.cfg.Token == ""
-	if !adminCred {
+	credClass := "admin"
+	if r.cfg.Token != "" {
 		if id, err := r.authenticate(req); err == nil {
-			connTenant, adminCred = id.Tenant, id.Tenant == ""
+			connTenant, adminCred = id.Tenant, isGlobalAdmin(id)
+			if adminCred {
+				credClass = "admin"
+			} else {
+				// Agent 通道上的一切行为(注册 Agent、回结果、推终端输出)都是写行为:
+				// 只读的 viewer 不得接入。此前 viewer 不仅能接入,还因"无租户即 admin"的
+				// 判定能顶替任意租户已绑定的 Agent。
+				if id.Role == RoleViewer {
+					http.Error(w, "forbidden: viewer role cannot connect as an agent", http.StatusForbidden)
+					return
+				}
+				credClass = "tenant"
+			}
+		} else if r.installTokenOK(req) {
+			credClass = "deploy"
+		} else {
+			credClass = "anon" // mTLS 模式下仅凭客户端证书
 		}
 	}
 	if r.ca == nil {
@@ -461,7 +482,7 @@ func (r *Relay) handleAgentWS(w http.ResponseWriter, req *http.Request) {
 	// 限制消息大小（默认 32MiB，支持大截图/文件）
 	c.SetReadLimit(32 << 20)
 
-	wc := &wsConn{Writer: wsx.New(c), id: uuid.NewString(), role: "agent", tenant: connTenant, adminCred: adminCred}
+	wc := &wsConn{Writer: wsx.New(c), id: uuid.NewString(), role: "agent", tenant: connTenant, adminCred: adminCred, credClass: credClass}
 	// M2：提取 mTLS 客户端证书身份（CN + DNSNames），供 serveAgent 校验
 	if req.TLS != nil && len(req.TLS.PeerCertificates) > 0 {
 		wc.certCN = req.TLS.PeerCertificates[0].Subject.CommonName
@@ -506,9 +527,22 @@ func (r *Relay) serveAgentData(ctx context.Context, wc *wsConn) {
 		log.Printf("[agent-data] %s data_join 解析失败: %v", wc.id, err)
 		return
 	}
-	// 绑定前校验主连接在线 + 身份一致(mTLS 模式下证书 CN 须匹配)
-	if r.agents.Conn(join.AgentID) == nil {
+	// 绑定前校验:主连接在线 + 身份一致(mTLS 模式下证书 CN 须匹配)
+	main := r.agents.Conn(join.AgentID)
+	if main == nil {
 		log.Printf("[agent-data] 拒绝绑定:agent %s 主连接不在线", join.AgentID)
+		return
+	}
+	// 数据面连接的身份必须与主连接一致(同凭据类别、同租户)。此前只看主连接在线:
+	// 非 mTLS 模式下任何有效凭据(含只读 viewer)或公开的部署 Token 都能把自己挂进
+	// 任意在线 Agent 的传输池——Agent 默认不开数据连接,池里只有攻击者时,受害者的
+	// 上传内容 100% 写到攻击者的连接上(跨租户文件泄露 + 传输 DoS)。
+	if main.credClass != wc.credClass || main.tenant != wc.tenant || main.adminCred != wc.adminCred {
+		log.Printf("[agent-data] 拒绝绑定:agent %s 的数据面连接身份(class=%s tenant=%q)与主连接(class=%s tenant=%q)不一致",
+			join.AgentID, wc.credClass, wc.tenant, main.credClass, main.tenant)
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "data_join_rejected", AgentID: join.AgentID, Detail: "identity mismatch with main connection"})
+		}
 		return
 	}
 	if r.cfg.MTLS && wc.certCN != "" {
@@ -605,6 +639,14 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			continue
 		}
 
+		// 未注册的连接只允许 register。此前注册前的帧照常处理(此时 agentID 为空):
+		// 任何有效凭据或公开的部署 Token 握手后不发 register,就能向**全租户**的事件流
+		// 注入终端输出(空 AgentID 的事件不过滤)、给任意 task_id 回结果改状态。
+		if agentID == "" && env.Type != proto.TypeRegister {
+			log.Printf("[agent-read] %s 未注册即发送 %s,忽略", wc.id, env.Type)
+			continue
+		}
+
 		switch env.Type {
 		case proto.TypeRegister:
 			var reg proto.Register
@@ -621,21 +663,39 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 					return
 				}
 			}
-			// 2026 租户加固:归属绑定准入——租户凭据首次注册即把 agentID 钉到该租户,
-			// 此后其它租户/无租户连接(部署 Token、无凭据 mTLS)不得顶替该 ID
-			// (否则顶替者可接走该 Agent 的缓存任务)。admin 凭据不受约束。
+			// 2026 租户加固:归属绑定准入——某 ID 首次注册即落绑定(租户凭据 → 该租户;
+			// admin 域连接 → 按凭据类别的域值),此后连接身份必须等于绑定:其它租户、部署 Token、
+			// 无凭据 mTLS 不得顶替租户已绑定的 ID,租户凭据也不得认领 admin 域已接入的 ID。
+			// 全局 admin 凭据不受绑定约束。
 			if err := r.admitAgentRegistration(wc, reg.AgentID); err != nil {
 				log.Printf("[tenant] 拒绝注册: %v", err)
 				if r.audit != nil {
 					r.audit.Log(AuditEntry{Event: "agent_register_rejected", AgentID: reg.AgentID, Tenant: wc.tenant})
 				}
-				// 关闭原因不回显持有者租户名(连接方可能是冒充者)
-				wc.close(websocket.StatusPolicyViolation, "agent id is bound to another tenant")
+				// 关闭原因不回显持有者租户名,也不区分"已绑定 / ID 非法 / 绑定失败"(连接方可能是冒充者)
+				wc.close(websocket.StatusPolicyViolation, "agent id is not available for this connection")
 				return
+			}
+			// 全局 admin 虽不受绑定约束,但不得顶掉一条**正在线**的非 admin 连接:注册表后注册者覆盖,
+			// 顶掉之后租户的任务投不到这条 admin 连接(投递闸),租户的 Agent 就此失联。
+			if wc.adminCred {
+				if cur := r.agents.Conn(reg.AgentID); cur != nil && cur != wc && !cur.adminCred {
+					log.Printf("[tenant] 拒绝注册: agent %s 正以其它凭据类别在线,admin 连接不得顶替", reg.AgentID)
+					if r.audit != nil {
+						r.audit.Log(AuditEntry{Event: "agent_register_rejected", AgentID: reg.AgentID})
+					}
+					wc.close(websocket.StatusPolicyViolation, "agent id is currently connected")
+					return
+				}
 			}
 			agentID = reg.AgentID
 			wc.biz = agentID
 			was := r.agents.Register(reg, wc)
+			// 注册表条目的租户以绑定为准:全局 admin 注册一个租户 Agent 的 ID 时,归属仍是
+			// 该租户(此前条目租户取连接租户,admin 连接一上来租户就被锁在自己的 Agent 之外)。
+			if t, ok := r.pinnedTenant(agentID); ok && t != wc.tenant {
+				r.agents.SetAgentTenant(agentID, t)
+			}
 			r.console.Broadcast(Event{
 				Kind:    proto.TypeAgentOnline,
 				AgentID: agentID,
@@ -649,6 +709,9 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 		case proto.TypeHeartbeat:
 			var hb proto.Heartbeat
 			if err := env.Decode(&hb); err == nil {
+				// 心跳只作用于本连接注册的 Agent:此前按载荷里自报的 agent_id 更新注册表,
+				// 一条连接可以给他租户(甚至已死的)Agent 续命、改写其传输统计。
+				hb.AgentID = agentID
 				r.agents.TouchWithStats(hb) // V1:存心跳 + 传输计数器
 				// S7:回 heartbeat_ack,防空闲 Agent 被 watchdog 误杀。
 				// watchdog 以 2×Heartbeat 无收包判定死连接并强制重连,
@@ -666,6 +729,10 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			// E1/B1 修复：改用 UpdateTaskStatus，经终态锁校验（防 cancel 后被 ACK 改回）
 			var ack proto.TaskAck
 			if err := env.Decode(&ack); err == nil && r.store != nil {
+				if !r.taskBelongsTo(agentID, ack.TaskID) {
+					r.rejectForeignTaskFrame(agentID, "task_ack", ack.TaskID)
+					continue
+				}
 				if err := r.store.UpdateTaskStatus(ack.TaskID, StatusAcknowledged); err == nil {
 					metrics.Inc("acked") // D7
 				}
@@ -676,6 +743,10 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			// D5：UpdateTaskStatus 自带终态校验
 			var nack proto.TaskNack
 			if err := env.Decode(&nack); err == nil && r.store != nil {
+				if !r.taskBelongsTo(agentID, nack.TaskID) {
+					r.rejectForeignTaskFrame(agentID, "task_nack", nack.TaskID)
+					continue
+				}
 				metrics.Inc("nacked") // D7
 				if err := r.store.UpdateTaskStatus(nack.TaskID, StatusPending); err == nil {
 					log.Printf("[task] 收到 NACK task=%s reason=%s，回退 pending",
@@ -689,6 +760,10 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 		case proto.TypeTaskProgress:
 			var p proto.TaskProgress
 			if err := env.Decode(&p); err == nil {
+				if !r.taskBelongsTo(agentID, p.TaskID) {
+					r.rejectForeignTaskFrame(agentID, "task_progress", p.TaskID)
+					continue
+				}
 				// XL6:monitor 采样回流 → 更新 Registry 负载缓存(供 SelectBestAgent 评分)
 				if p.Step == "monitor" {
 					if cpu, memPct, ok := parseMonitorLoad(p.Message); ok {
@@ -807,6 +882,39 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 	}
 }
 
+// taskBelongsTo 回流帧(task_result / ack / nack / progress)里的 task_id 是否属于本连接注册的
+// Agent。持久化未启用时无从校验(单信任域模式),放行;启用时未知任务一律视为不属于——
+// 所有投递路径都先落盘再投递,不存在"没记录却合法在跑"的任务。
+func (r *Relay) taskBelongsTo(agentID, taskID string) bool {
+	if r.store == nil {
+		return true
+	}
+	if agentID == "" || taskID == "" {
+		return false
+	}
+	t, err := r.store.GetTask(taskID)
+	if err != nil || t == nil {
+		return false
+	}
+	return t.Request.AgentID == agentID
+}
+
+// rejectForeignTaskFrame 丢弃并审计一条"任务不属于本连接 Agent"的回流帧。
+// 审计记到**受害任务**的租户名下:该租户要能在自己的审计视图里看到这次企图。
+func (r *Relay) rejectForeignTaskFrame(agentID, kind, taskID string) {
+	log.Printf("[tenant] 丢弃回流帧 %s:task=%s 不属于 agent %s", kind, taskID, agentID)
+	if r.audit == nil {
+		return
+	}
+	victimTenant := ""
+	if r.store != nil {
+		if t, _ := r.store.GetTask(taskID); t != nil {
+			victimTenant = t.Tenant
+		}
+	}
+	r.audit.Log(AuditEntry{Event: "task_frame_rejected", AgentID: agentID, TaskID: taskID, Detail: kind, Tenant: victimTenant})
+}
+
 // onTaskResult 处理一条 task_result 回流:持久化 + 审计 + 广播给控制台。
 // 性能轮 2026-11-14 从 serveAgent 抽出(单入口,基准测真实代码不测镜像):
 // 广播载荷改用 env.Payload 原始字节(与 TaskProgress/ShellOutput 同语义),
@@ -815,6 +923,18 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 	var res proto.TaskResult
 	if err := env.Decode(&res); err != nil {
 		return
+	}
+	// 结果必须属于本连接注册的 Agent:此前按载荷里的 task_id 直接落盘、改状态——任何一条
+	// Agent 连接(租户 operator 自己就能起一条)都能给别家任务回伪造结果,连已完成任务的输出也能覆盖。
+	if !r.taskBelongsTo(agentID, res.TaskID) {
+		r.rejectForeignTaskFrame(agentID, "task_result", res.TaskID)
+		return
+	}
+	resultTenant := "" // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
+	if r.store != nil {
+		if t, _ := r.store.GetTask(res.TaskID); t != nil {
+			resultTenant = t.Tenant
+		}
 	}
 	if r.store != nil {
 		_ = r.store.SaveResult(res.TaskID, res)
@@ -838,6 +958,7 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 			AgentID: agentID,
 			TaskID:  res.TaskID,
 			Detail:  fmt.Sprintf("success=%v exit=%d duration=%dms", res.Success, res.ExitCode, res.Duration),
+			Tenant:  resultTenant,
 		})
 	}
 	// F11:webhook 告警(任务失败)

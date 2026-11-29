@@ -177,6 +177,29 @@ func (s *MemoryStore) BindAgentTenant(agentID, tenant string) (string, error) {
 	return tenant, nil
 }
 
+// UnbindAgentTenant 删除绑定;返回是否存在过。
+func (s *MemoryStore) UnbindAgentTenant(agentID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if agentID == "" {
+		return false, fmt.Errorf("agent_id 不能为空")
+	}
+	_, existed := s.agentTenants[agentID]
+	delete(s.agentTenants, agentID)
+	return existed, nil
+}
+
+// ListAgentTenants 返回全部绑定(agentID → 租户)的拷贝。
+func (s *MemoryStore) ListAgentTenants() (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.agentTenants))
+	for k, v := range s.agentTenants {
+		out[k] = v
+	}
+	return out, nil
+}
+
 func (s *MemoryStore) DeleteTask(taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

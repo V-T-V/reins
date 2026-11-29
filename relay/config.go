@@ -65,15 +65,15 @@ func getEnv(key, def string) string {
 	return def
 }
 
-// String 配置的安全展示形式:凭据只报「有无/条数/首 4 位」,绝不回显完整 secret。
+// String 配置的安全展示形式:凭据只报「有无 / 条数」,绝不回显任何片段
+// (此前单凭据回显首 4 位——短 secret 等于整串)。
 func (c Config) String() string {
 	mask := "（未设置，不校验）"
 	if c.Token != "" {
-		// 多凭据不回显任何片段(列表首部可能是某个租户凭据的前缀)
 		if strings.Contains(c.Token, ",") {
 			mask = fmt.Sprintf("(%d 条凭据)***", len(strings.Split(c.Token, ",")))
 		} else {
-			mask = c.Token[:min(4, len(c.Token))] + "***"
+			mask = "***"
 		}
 	}
 	return fmt.Sprintf("addr=%s token=%s dev=%v mtls=%v install_token=%t metrics_token=%t policy_allow=%t",
@@ -90,13 +90,15 @@ func (c Config) LogValue() slog.Value {
 	return slog.StringValue(c.String())
 }
 
-// Validate 校验 Relay 配置(M5 神级提升)。
+// Validate 校验 Relay 配置(M5 神级提升):结构错误(地址、mTLS 缺证书、凭据语法)返回 error。
+// secret 长度不在这里拦——见 weakSecrets(只告警,旧部署的短 token 不该因一条建议而起不来)。
 // 返回 nil 表示配置有效,非 nil 含可读的错误说明。
 func (c Config) Validate() error {
 	if c.Addr == "" {
 		return fmt.Errorf("addr 不能为空")
 	}
-	// mTLS 模式必须配证书
+	// mTLS 模式必须配证书:此前本函数从未被启动路径调用,`-mtls` 没配证书时会退回明文 HTTP,
+	// 而 CA 已加载使 /agent 完全跳过鉴权——等于未鉴权即可注册 Agent。
 	if c.MTLS {
 		if c.CertFile == "" || c.KeyFile == "" {
 			return fmt.Errorf("mtls 模式需要 -tls-cert 和 -tls-key")
@@ -105,18 +107,26 @@ func (c Config) Validate() error {
 	if c.Token == "" {
 		return nil
 	}
-	// 2026 多凭据:逐条校验结构(角色/租户 ID/secret 复用与非法字符),
-	// 长度建议也按**每条 secret**计(原按整串长度,多凭据下会被列表总长掩盖)。
-	creds, err := parseCredentials(c.Token)
-	if err != nil {
-		return err
+	// 2026 多凭据:逐条校验结构(角色 / 租户 ID / secret 复用 / 空 secret / 含冒号)。
+	_, err := parseCredentials(c.Token)
+	return err
+}
+
+// weakSecrets 长度不足 8 的凭据标签(启动时告警)。按**每条 secret**计——原按整串长度,
+// 多凭据下会被列表总长掩盖。
+func (c Config) weakSecrets() []string {
+	if c.Token == "" {
+		return nil
 	}
-	for _, cred := range creds {
-		if len(cred.Secret) < 8 {
-			return fmt.Errorf("token 凭据 %s 的 secret 长度 %d 过短(建议 ≥8 字符)", credentialLabel(cred), len(cred.Secret))
+	var out []string
+	if creds, err := parseCredentials(c.Token); err == nil {
+		for _, cred := range creds {
+			if len(cred.Secret) < 8 {
+				out = append(out, credentialLabel(cred))
+			}
 		}
 	}
-	return nil
+	return out
 }
 
 // dataDir 返回数据目录（与可执行文件同目录的 data/）。

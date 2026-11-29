@@ -112,6 +112,20 @@ func (ss *SecretStore) Delete(ref string) {
 	ss.mu.Unlock()
 }
 
+// DeleteForTenant 删除凭据,带归属约束:tenant 非空时只有归属本租户的凭据才会被删。
+// 返回是否删除(不存在或归属不符都是 false——调用方统一回 404,不泄漏别家凭据的存在性)。
+// 此前删除端点只过 authorize:租户级 admin(hcorp:admin:s)按 ref 就能删任何租户的 secret。
+func (ss *SecretStore) DeleteForTenant(ref, tenant string) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	e, ok := ss.secrets[ref]
+	if !ok || (tenant != "" && e.tenant != tenant) {
+		return false
+	}
+	delete(ss.secrets, ref)
+	return true
+}
+
 // sweepLoop 定期清理过期凭据。
 func (ss *SecretStore) sweepLoop() {
 	ticker := time.NewTicker(5 * time.Minute)
@@ -223,13 +237,25 @@ func (r *Relay) handleSecretGet(w http.ResponseWriter, req *http.Request) {
 }
 
 // handleSecretDelete DELETE /api/secrets/{ref} —— 删除凭据(RequireRole secret.delete=admin)。
+// 2026-11-29:租户级 admin 只能删本租户作用域的凭据(他家的回 404),并记审计。
 func (r *Relay) handleSecretDelete(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	req, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
 	ref := req.URL.Path[len("/api/secrets/"):]
-	secretStore.Delete(ref)
+	if ref == "" {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("缺少 ref")))
+		return
+	}
+	if !secretStore.DeleteForTenant(ref, id.Tenant) {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("凭据不存在或已过期")))
+		return
+	}
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "secret_deleted", Operator: id.auditLabel(), Detail: ref, Tenant: id.Tenant})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ref": ref, "deleted": true})
 }
 

@@ -116,6 +116,8 @@ func readAuditEntries(path string, sinceMs int64, limit int, tenant string) []au
 
 // formatCEF 转换为 CEF(Common Event Format)。
 // CEF:Version|DeviceVendor|DeviceProduct|DeviceVersion|SignatureID|Name|Severity|Extension
+// 所有来自记录的字段都转义:此前只转义 Detail,suser / act / dst 原样拼接——配合"agent ID 不校验
+// 字符",一条注册成 `x|src=...` 的 Agent 就能往 SIEM 的全局导出里塞伪造扩展字段。
 func formatCEF(r auditRecord) string {
 	severity := "3" // Low
 	if strings.Contains(r.Event, "blocked") || strings.Contains(r.Event, "power") {
@@ -125,12 +127,12 @@ func formatCEF(r auditRecord) string {
 		severity = "9" // Critical
 	}
 	ext := fmt.Sprintf("rt=%d suser=%s act=%s dst=%s msg=%s",
-		r.TS, r.Operator, r.Event, r.AgentID, escapeCEF(r.Detail))
+		r.TS, escapeCEF(r.Operator), escapeCEF(r.Event), escapeCEF(r.AgentID), escapeCEF(r.Detail))
 	return fmt.Sprintf("CEF:0|reins|relay|2.3|%s|%s|%s|%s",
-		r.Event, r.Event, severity, ext)
+		escapeCEF(r.Event), escapeCEF(r.Event), severity, ext)
 }
 
-// formatSyslog 转换为 RFC 5424 syslog。
+// formatSyslog 转换为 RFC 5424 syslog(字段里的反斜杠与换行转义,防一条记录拆成多条)。
 func formatSyslog(r auditRecord) string {
 	ts := time.UnixMilli(r.TS).Format(time.RFC3339)
 	priority := 134 // facility=1(user), severity=6(info)
@@ -138,7 +140,15 @@ func formatSyslog(r auditRecord) string {
 		priority = 132 // severity=4(warning)
 	}
 	return fmt.Sprintf("<%d>1 %s reins relay %d - - act=%s agent=%s detail=%s",
-		priority, ts, r.TS, r.Event, r.AgentID, r.Detail)
+		priority, ts, r.TS, escapeSyslog(r.Event), escapeSyslog(r.AgentID), escapeSyslog(r.Detail))
+}
+
+// escapeSyslog 反斜杠加倍,换行 / 回车写成字面量。
+func escapeSyslog(s string) string {
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	s = strings.ReplaceAll(s, "\r", "\\r")
+	s = strings.ReplaceAll(s, "\n", "\\n")
+	return s
 }
 
 // escapeCEF CEF 扩展字段转义(| → \|, = → \=, \n → \\n)。

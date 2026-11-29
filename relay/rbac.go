@@ -63,9 +63,15 @@ func validRole(role string) bool {
 // credentialLabel 凭据的安全展示形式(绝不回显 secret)。
 func credentialLabel(id Identity) string {
 	if id.Tenant == "" {
-		return "admin:***"
+		return id.Role + ":***"
 	}
 	return id.Tenant + ":" + id.Role + ":***"
+}
+
+// isGlobalAdmin 全局 admin:无租户且角色为 admin(裸 secret 的旧式部署、`:admin:s`、未启用鉴权)。
+// 租户级 admin(`tenant:admin:s`)不算:作用于整个 Relay 的资源(更新仓库)只对全局 admin 开放。
+func isGlobalAdmin(id Identity) bool {
+	return id.Tenant == "" && id.Role == RoleAdmin
 }
 
 // validTenantID 租户 ID 字符集:字母数字与 _ -,1..64 字符。
@@ -94,29 +100,44 @@ func validTenantID(t string) bool {
 // admin secret,而原合法客户端反而被锁在门外(凭据被悄悄削弱)。所以列表里的全局 admin
 // 一律写成 :admin:secret。出示时仍可用裸 secret(匹配只看 Secret 段),只是配置必须写全。
 //
-// role / tenant ID 非法、secret 复用、secret 含空白或控制字符 → error(启动即 Fatal,见 NewRelay)。
+// role / tenant ID 非法、secret 复用、secret 含空白或控制字符、secret 为空 → error(启动即 Fatal,见 NewRelay)。
+//
+// 另外两条规则(2026-11-29 深度审查后补):
+//
+//   - 无租户的 operator / viewer(`:operator:s` / `:viewer:s`)被拒绝:对象级过滤只按租户,
+//     无租户的任何角色都会跨租户生效(读全部审计、读全部 secret、在任意 Agent 上开 shell)。
+//     租户用户必须写成 `tenant:role:secret`;全局范围只保留 admin。
+//   - 多凭据列表里 secret 不得含冒号:出示时按前两个冒号切分,含冒号的 secret 无法以裸形式
+//     出示(裸出示会被切开而匹配不上),是个静默锁死自己的陷阱。
+//
+// 报错信息一律不回显条目原文:出错的往往是一条漏写前缀的旧 admin secret(迁移写法
+// "旧secret,新条目"),启动失败的日志不该把它写出来。
 func parseCredentials(cfgToken string) ([]Identity, error) {
 	parts := strings.Split(cfgToken, ",")
 	multi := len(parts) > 1
 	var entries []Identity
 	seen := map[string]string{} // secret → label(用于重复报错,不回显 secret)
-	for _, part := range parts {
+	for idx, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
 		}
 		if multi && strings.Count(part, ":") < 2 {
 			return nil, fmt.Errorf(
-				"多凭据列表中的 %q 不是 :tenant:role:secret 形式(列表里的全局 admin 请写 :admin:secret;若这其实是一个含逗号的旧式单 token,请更换它——逗号现在是凭据分隔符)", part)
+				"多凭据列表的第 %d 条不是 :tenant:role:secret 形式(列表里的全局 admin 请写 :admin:secret;若这其实是一个含逗号的旧式单 token,请更换它——逗号现在是凭据分隔符)", idx+1)
 		}
 		id := ParseToken(part)
 		if !validRole(id.Role) {
-			return nil, fmt.Errorf("token 凭据 %q 的角色 %q 非法(须为 admin/operator/viewer)", credentialLabel(id), id.Role)
+			return nil, fmt.Errorf("token 凭据 %s 的角色 %q 非法(须为 admin/operator/viewer)", credentialLabel(id), id.Role)
 		}
 		// 仅当声明了租户时才校验 ID(纯 secret / ":role:secret" 的 Tenant 为空 = 全局域,合法)。
 		// 注意不能对空值报错:否则所有旧格式单凭据部署都会在 NewRelay 里 Fatal。
 		if id.Tenant != "" && !validTenantID(id.Tenant) {
 			return nil, fmt.Errorf("token 凭据 %s 的租户 ID 非法(仅允许字母数字与 _ -,最长 64)", credentialLabel(id))
+		}
+		if id.Secret == "" {
+			// 空 secret 是一条"谁都能用"的凭据:出示 `x:y:` 时 Secret 段也是空串,常量时间比较相等。
+			return nil, fmt.Errorf("token 凭据 %s 的 secret 为空(条目末尾漏写了 secret)", credentialLabel(id))
 		}
 		// 空白/控制字符在 Bearer 头与 cookie 两个通道里行为不一致,拒绝。
 		// ("tenant:role" 漏写 secret 会落到这里:ParseToken 把它当成 secret 为 "tenant:role" 的
@@ -128,13 +149,22 @@ func parseCredentials(cfgToken string) ([]Identity, error) {
 		// 纯 secret,于是得到一个 secret 恰为 "acme:operator" 的 admin 凭据。恰好一个冒号且
 		// 第二段是角色名 → 判定为漏写。
 		if seg := strings.SplitN(part, ":", 2); len(seg) == 2 && validRole(seg[1]) {
-			return nil, fmt.Errorf("token 凭据 %q 缺少 secret(应为 tenant:role:secret)", part)
+			return nil, fmt.Errorf("token 凭据 %q 缺少 secret(应为 tenant:role:secret)", seg[0]+":"+seg[1])
+		}
+		if multi && strings.Contains(id.Secret, ":") {
+			return nil, fmt.Errorf("token 凭据 %s 的 secret 含冒号:列表里的凭据出示时按前两个冒号切分,含冒号的 secret 无法以裸形式出示;请更换", credentialLabel(id))
+		}
+		if id.Tenant == "" && id.Role != RoleAdmin {
+			return nil, fmt.Errorf("token 凭据 %s:无租户的 %s 是跨租户范围(能读写所有租户的对象),不支持;租户用户请写成 tenant:%s:secret", credentialLabel(id), id.Role, id.Role)
 		}
 		if prev := seen[id.Secret]; prev != "" {
 			return nil, fmt.Errorf("token 凭据 %s 与 %s 使用了同一 secret(禁止复用)", prev, credentialLabel(id))
 		}
 		seen[id.Secret] = credentialLabel(id)
 		entries = append(entries, id)
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("token 凭据列表为空")
 	}
 	return entries, nil
 }
@@ -210,10 +240,15 @@ func (r *Relay) matchCredential(cred string) (Identity, bool) {
 		return Identity{}, false
 	}
 	presented := ParseToken(cred).Secret
+	// 出示串的 Secret 段为空(如 `x:y:`)一律不匹配:空串与空串的常量时间比较相等,
+	// 否则一条 secret 为空的服务端条目就成了"谁都能用"的凭据。
+	if presented == "" {
+		return Identity{}, false
+	}
 	var matched Identity
 	found := false
 	for _, srv := range r.credentialIndex() {
-		if subtle.ConstantTimeCompare([]byte(presented), []byte(srv.Secret)) == 1 && !found {
+		if srv.Secret != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(srv.Secret)) == 1 && !found {
 			matched, found = srv, true
 		}
 	}
@@ -285,12 +320,13 @@ func (id Identity) CanPerform(action string) bool {
 }
 
 // operatorBlocked operator 被禁止的操作。
+// 注:电源端点与 power 类型任务统一用 power.shutdown 这一个 action 把关,不另设 restart/sleep 条目。
 var operatorBlocked = map[string]bool{
 	"agent.revoke":       true,
 	"power.shutdown":     true,
-	"power.restart":      true,
 	"update.push":        true,
 	"agent.enroll-token": true,
+	"agent.unbind":       true,
 	"secret.put":         true,
 	"secret.delete":      true,
 }
@@ -441,6 +477,25 @@ func (r *Relay) RequireRole(action string, h http.HandlerFunc) http.HandlerFunc 
 		if !id.CanPerform(action) {
 			log.Printf("[rbac] 拒绝 %s 执行 %s (role=%s tenant=%s)", req.RemoteAddr, action, id.Role, id.Tenant)
 			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("角色 %s 无权执行 %s", id.Role, action)))
+			return
+		}
+		h(w, req)
+	}
+}
+
+// RequireGlobalAdmin 作用于整个 Relay 的资源的守卫(如更新仓库:上传的二进制会被所有租户的
+// Agent 拉取)。角色门之外还要求身份是**全局 admin**——租户级 admin(`tenant:admin:s`)的角色
+// 虽是 admin,但它的授权范围只应是自己租户内的对象。
+func (r *Relay) RequireGlobalAdmin(action string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		req, id, err := r.authenticateCtx(req)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, errMap(err))
+			return
+		}
+		if !id.CanPerform(action) || !isGlobalAdmin(id) {
+			log.Printf("[rbac] 拒绝 %s 执行 %s (role=%s tenant=%s):仅全局 admin", req.RemoteAddr, action, id.Role, id.Tenant)
+			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("该操作仅全局 admin 可执行")))
 			return
 		}
 		h(w, req)

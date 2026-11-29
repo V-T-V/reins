@@ -36,6 +36,14 @@ func main() {
 		cfg.Token = loadOrGenToken()
 	}
 
+	// 配置启动即校验(此前 Validate() 从未被调用,README 却写着会校验)。
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("[relay] 配置无效: %v", err)
+	}
+	for _, label := range cfg.weakSecrets() {
+		log.Printf("[relay] 警告: token 凭据 %s 的 secret 长度不足 8 字符,建议更换", label)
+	}
+
 	slog.Info("relay 启动", "version", version, "config", cfg)
 	log.Printf("[relay] reins-relay %s 启动: %s", version, cfg)
 
@@ -155,11 +163,9 @@ func main() {
 	// 零交互:启动成功后打印连接信息
 	port := addrPort(cfg.Addr)
 	localIP := getLocalIP()
-	tokenHint := cfg.Token
-	if strings.Contains(tokenHint, ",") {
-		tokenHint = fmt.Sprintf("<%d 条凭据,详见启动日志>", len(strings.Split(tokenHint, ","))) // 多凭据:不回显任何片段
-	} else if len(tokenHint) > 8 {
-		tokenHint = tokenHint[:8] + "..."
+	tokenHint := "***" // 不回显任何片段:SECURITY.md 承诺启动日志不含凭据,横幅会进 journald / 容器日志
+	if strings.Contains(cfg.Token, ",") {
+		tokenHint = fmt.Sprintf("<%d 条凭据,详见启动日志>", len(strings.Split(cfg.Token, ","))) // 多凭据:只报条数
 	}
 
 	fmt.Println()

@@ -77,6 +77,16 @@ func (r *Registry) Register(info proto.Register, conn *wsConn) (wasOnline bool) 
 	return wasOnline
 }
 
+// SetAgentTenant 以归属绑定覆盖注册表条目的租户(全局 admin 的连接注册一个租户 Agent 的 ID 时:
+// 条目租户若取连接租户,该租户就会被锁在自己的 Agent 之外)。
+func (r *Registry) SetAgentTenant(agentID, tenant string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.agents[agentID]; ok {
+		e.tenant = tenant
+	}
+}
+
 // Unregister 移除一个 Agent。仅当 conn 匹配时才移除（防止新连接被旧连接的断开事件误删）。
 func (r *Registry) Unregister(agentID string, conn *wsConn) bool {
 	r.mu.Lock()

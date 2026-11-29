@@ -90,12 +90,16 @@ func (r *Relay) registerAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/updates/download", r.handleUpdateDownload)
 	// 2026 角色落地:上传 Agent 二进制 / 触发自更新 = 在目标机执行任意代码,
 	// 与 POST /api/tasks 的 update 类型同属 update.push(admin-only)——
-	// 此前这两个端点只验凭据,等于绕过了那道检查。
-	mux.HandleFunc("POST /api/updates/upload", r.RequireRole("update.push", r.handleUpdateUpload))
+	// 此前这两个端点只验凭据,等于绕过了那道检查。上传进的是全 Relay 共享的仓库,
+	// 再收窄到全局 admin(租户级 admin 不应能向所有租户的 Agent 都会拉的仓库里写)。
+	mux.HandleFunc("POST /api/updates/upload", r.RequireGlobalAdmin("update.push", r.handleUpdateUpload))
 	mux.HandleFunc("POST /api/updates/apply", r.RequireRole("update.push", r.handleUpdateApply))
 	mux.HandleFunc("GET /api/version", r.handleVersion)
 	// 电源操作(标签白名单鉴权)
 	mux.HandleFunc("POST /api/power", r.RequireRole("power.shutdown", r.handlePower))
+	// 2026-11-29:归属绑定的纠错出口(仅全局 admin)——枚举与解除
+	mux.HandleFunc("POST /api/agents/unbind", r.RequireRole("agent.unbind", r.handleUnbindAgent))
+	mux.HandleFunc("GET /api/agents/bindings", r.RequireRole("agent.unbind", r.handleListAgentBindings))
 	// XL1:Secret Management(凭据下发不落 audit)
 	mux.HandleFunc("POST /api/secrets", r.RequireRole("secret.put", r.handleSecretPut))
 	mux.HandleFunc("GET /api/secrets/", r.RequireRole("secret.get", r.handleSecretGet))
@@ -285,12 +289,15 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if !r.requireTaskTypeRole(w, id, body.Type) {
+		return
+	}
 	// P1-1 修复（致命安全洞）：批量下发必须经过命令策略校验，否则可绕过 S4 下发 Format-Volume
 	if err := r.policy.CheckCommandPayload(body.Type, body.Payload); err != nil {
 		log.Printf("[policy] 批量任务被拦截 tag=%s type=%s: %v", body.Tag, body.Type, err)
 		metrics.Inc("blocked")
 		if r.audit != nil {
-			r.audit.Log(AuditEntry{Event: "task_blocked", Type: body.Type, Detail: "batch:" + body.Tag + " " + err.Error()})
+			r.audit.Log(AuditEntry{Event: "task_blocked", Type: body.Type, Operator: id.auditLabel(), Detail: "batch:" + body.Tag + " " + err.Error(), Tenant: id.Tenant})
 		}
 		notifyPolicyBlocked("", body.Type, "batch:"+body.Tag+" "+err.Error()) // F11:webhook 告警
 		writeJSON(w, http.StatusForbidden, errMap(err))
@@ -384,12 +391,24 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 从持久化找 AgentID（若请求未带）
+	// 任务归属以存储里的记录为准:此前校验的是请求体自带的 agent_id,改状态却用自带的
+	// task_id——填自己的 agent + 他人的 task_id 就能把别家任务置为 cancelled。
 	agentID := body.AgentID
-	if agentID == "" && r.store != nil {
-		if t, _ := r.store.GetTask(body.TaskID); t != nil {
-			agentID = t.Request.AgentID
+	if r.store != nil {
+		t, err := r.store.GetTask(body.TaskID)
+		if err != nil || t == nil {
+			writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("任务不存在")))
+			return
 		}
+		if id.Tenant != "" && t.Tenant != id.Tenant {
+			writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("任务不存在"))) // 跨租户 → 404,不泄漏存在性
+			return
+		}
+		if agentID != "" && agentID != t.Request.AgentID {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 与任务记录不符")))
+			return
+		}
+		agentID = t.Request.AgentID
 	}
 	if agentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("无法确定任务的 agent_id")))
@@ -522,6 +541,27 @@ func (r *Relay) installProbeView(agentID string) map[string]any {
 	return map[string]any{"agents": agents, "count": len(agents)}
 }
 
+// requireTaskTypeRole 高危任务类型(power / update = admin 专属)的角色检查。所有会产生任务的入口
+// ——单发、同步与异步批量、DAG 节点、cron、流式、脚本库——都必须调用:此前只有 POST /api/tasks
+// 检查,operator 经其余入口即可在 Agent 上执行自更新 / 电源操作(SECURITY.md 却写着无旁路)。
+func (r *Relay) requireTaskTypeRole(w http.ResponseWriter, id Identity, taskType string) bool {
+	action := ""
+	switch taskType {
+	case proto.TaskPower:
+		action = "power.shutdown"
+	case proto.TaskUpdate:
+		action = "update.push"
+	default:
+		return true
+	}
+	if !id.CanPerform(action) {
+		log.Printf("[rbac] 拒绝 %s 下发 %s 类型任务 (role=%s tenant=%s)", id.Role, taskType, id.Role, id.Tenant)
+		writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("角色 %s 无权下发 %s 任务", id.Role, taskType)))
+		return false
+	}
+	return true
+}
+
 // POST /api/tasks —— 控制台下发任务到指定 Agent。
 //
 // 请求体即 proto.TaskRequest。Relay 找到目标 Agent 连接后，把任务封装成 Envelope 转发。
@@ -564,14 +604,15 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, task.AgentID) {
 		return
 	}
-	// 短1:高危任务类型 RBAC(power/update)——身份取服务端绑定结果(cookie/Bearer 同一道闸)
-	if task.Type == proto.TaskPower || task.Type == proto.TaskUpdate {
-		action := "power.shutdown"
-		if task.Type == proto.TaskUpdate {
-			action = "update.push"
-		}
-		if !id.CanPerform(action) {
-			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("角色 %s 无权下发 %s 任务", id.Role, task.Type)))
+	// 短1:高危任务类型 RBAC(power/update)——与其它会产生任务的入口走同一个检查
+	if !r.requireTaskTypeRole(w, id, task.Type) {
+		return
+	}
+	// task_id 由调用方指定,已存在的 ID 一律 409:此前 SaveTask 无条件覆盖——用他人任务的
+	// task_id 提交一次,对方记录就划进了自己租户,随后能读到原任务的结果。
+	if r.store != nil {
+		if existing, _ := r.store.GetTask(task.TaskID); existing != nil {
+			writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
 			return
 		}
 	}
@@ -584,11 +625,13 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		metrics.Inc("blocked")
 		if r.audit != nil {
 			r.audit.Log(AuditEntry{
-				Event:   "task_blocked",
-				AgentID: task.AgentID,
-				TaskID:  task.TaskID,
-				Type:    task.Type,
-				Detail:  err.Error(),
+				Event:    "task_blocked",
+				AgentID:  task.AgentID,
+				TaskID:   task.TaskID,
+				Type:     task.Type,
+				Operator: id.auditLabel(),
+				Detail:   err.Error(),
+				Tenant:   id.Tenant,
 			})
 		}
 		notifyPolicyBlocked(task.AgentID, task.Type, err.Error()) // F11:webhook 告警
@@ -907,10 +950,16 @@ func (r *Relay) handleSSE(w http.ResponseWriter, req *http.Request) {
 				return
 			}
 			// 2026 租户加固:事件按 Agent 归属过滤——带 AgentID 的事件只发本租户/admin;
-			// 无 AgentID 的 relay 级事件发所有已认证者(SECURITY.md 写明)。
+			// 事件按 Agent 归属过滤——租户订阅者只收**带 AgentID 且归属本租户**的事件。
+			// 空 AgentID 的事件对租户一律不投:正常业务里没有本来就不带 AgentID 的事件,
+			// "relay 级事件发所有人"这条豁免实际只会放过未注册连接注入的流量
+			// (服务端现已丢弃注册前的帧,这里是第二道闸)。
 			// 归属取服务端绑定:在线看注册表,离线(agent_offline 本身、迟到的 task_result)
 			// 回落持久绑定——本租户自己 Agent 的离线事件照常送达;他租户/未知 Agent 一律不投。
-			if id.Tenant != "" && ev.AgentID != "" {
+			if id.Tenant != "" {
+				if ev.AgentID == "" {
+					continue
+				}
 				tenant, known := r.agentBoundTenant(ev.AgentID)
 				if !known || tenant != id.Tenant {
 					continue
@@ -966,6 +1015,63 @@ func randSuffix(n int) string {
 func writeSSE(w http.ResponseWriter, _ http.Flusher, event string, data any) {
 	payload, _ := json.Marshal(data)
 	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, payload)
+}
+
+// POST /api/agents/unbind —— 全局 admin 解除某 agentID 的归属绑定。
+// 绑定此前只增不删:ID 一旦被错绑(或机器转手、"认领"了不该认领的 ID)只能停机手改 bbolt。
+// 解除后该 ID 回到"从未见过"的状态,下一次注册重新落绑定;正在线的那条连接不受影响。
+// 请求体: {"agent_id":"..."};响应: {"agent_id":"...","unbound":true}
+func (r *Relay) handleUnbindAgent(w http.ResponseWriter, req *http.Request) {
+	id, ok := r.identityOf(req)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, errMap(fmt.Errorf("无效的鉴权 token")))
+		return
+	}
+	if !isGlobalAdmin(id) {
+		writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("该操作仅全局 admin 可执行")))
+		return
+	}
+	var body struct {
+		AgentID string `json:"agent_id"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
+		return
+	}
+	existed, err := r.unbindAgent(body.AgentID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errMap(err))
+		return
+	}
+	if !existed {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("agent %s 没有绑定", body.AgentID)))
+		return
+	}
+	log.Printf("[tenant] 已解除 agent %s 的归属绑定 (by %s)", body.AgentID, id.auditLabel())
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "agent_unbound", AgentID: body.AgentID, Operator: id.auditLabel(), Tenant: id.Tenant})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agent_id": body.AgentID, "unbound": true})
+}
+
+// GET /api/agents/bindings —— 全局 admin 枚举全部归属绑定(agentID → 租户;"" = admin 域)。
+// 没有它,admin 无从发现某个 ID 已被哪个租户认领。
+func (r *Relay) handleListAgentBindings(w http.ResponseWriter, req *http.Request) {
+	id, ok := r.identityOf(req)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, errMap(fmt.Errorf("无效的鉴权 token")))
+		return
+	}
+	if !isGlobalAdmin(id) {
+		writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("该操作仅全局 admin 可执行")))
+		return
+	}
+	bindings, err := r.listAgentBindings()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errMap(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bindings": bindings, "count": len(bindings)})
 }
 
 // POST /api/enroll-token —— 管理员为指定 agentID 生成一次性注册令牌（C7）。
@@ -1173,13 +1279,16 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, rule.AgentID) {
 		return
 	}
+	if !r.requireTaskTypeRole(w, id, rule.TaskType) {
+		return
+	}
 	// P0-S2 修复:cron 规则必须经过命令策略校验(原来完全绕过)
 	// cron 是持久化执行,绕过策略 = 永久后门,危害比单次任务更大
 	if err := r.policy.CheckCommandPayload(rule.TaskType, rule.Payload); err != nil {
 		log.Printf("[policy] 拦截高危 cron 规则 agent=%s type=%s: %v", rule.AgentID, rule.TaskType, err)
 		metrics.Inc("blocked")
 		if r.audit != nil {
-			r.audit.Log(AuditEntry{Event: "cron_blocked", AgentID: rule.AgentID, Type: rule.TaskType, Detail: err.Error()})
+			r.audit.Log(AuditEntry{Event: "cron_blocked", AgentID: rule.AgentID, Type: rule.TaskType, Operator: id.auditLabel(), Detail: err.Error(), Tenant: id.Tenant})
 		}
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
@@ -1314,7 +1423,7 @@ func (r *Relay) handleShellInput(w http.ResponseWriter, req *http.Request) {
 				log.Printf("[policy] 拦截高危 shell input agent=%s: %v", body.AgentID, err)
 				metrics.Inc("blocked")
 				if r.audit != nil {
-					r.audit.Log(AuditEntry{Event: "shell_blocked", AgentID: body.AgentID, Detail: err.Error()})
+					r.audit.Log(AuditEntry{Event: "shell_blocked", AgentID: body.AgentID, Operator: id.auditLabel(), Detail: err.Error(), Tenant: id.Tenant})
 				}
 				writeJSON(w, http.StatusForbidden, errMap(err))
 				return
@@ -1547,7 +1656,7 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 			metrics.IncXfer("upload_success", 1)
 			metrics.IncXfer("upload_bytes", complete.Bytes)
 			if r.audit != nil {
-				r.audit.Log(AuditEntry{Event: "file_upload", AgentID: agentID, Detail: fmt.Sprintf("%s %d bytes sha=%s", transferID, complete.Bytes, complete.SHA256Actual)})
+				r.audit.Log(AuditEntry{Event: "file_upload", AgentID: agentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %d bytes sha=%s", transferID, complete.Bytes, complete.SHA256Actual), Tenant: id.Tenant})
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"transfer_id": transferID,
@@ -1693,7 +1802,7 @@ done:
 		metrics.IncXfer("download_fail", 1)
 	}
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "file_download", AgentID: agentID, Detail: fmt.Sprintf("%s %d bytes", transferID, totalWritten)})
+		r.audit.Log(AuditEntry{Event: "file_download", AgentID: agentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %d bytes", transferID, totalWritten), Tenant: id.Tenant})
 	}
 }
 

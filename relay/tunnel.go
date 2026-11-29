@@ -51,6 +51,10 @@ func (r *Relay) handleTunnelOpen(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, body.AgentID) {
 		return
 	}
+	if r.audit != nil {
+		// 端口转发是数据面动作,此前完全没有审计
+		r.audit.Log(AuditEntry{Event: "tunnel_opened", AgentID: body.AgentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %s tunnel=%s", body.Network, body.Target, body.TunnelID), Tenant: id.Tenant})
+	}
 
 	conn := r.agents.Conn(body.AgentID)
 	if conn == nil {
@@ -216,6 +220,9 @@ func (r *Relay) handleTunnelClose(w http.ResponseWriter, req *http.Request) {
 	}
 	if body.AgentID != "" && !r.requireAgentAccess(w, id, body.AgentID) { // 2026 租户加固
 		return
+	}
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "tunnel_closed", AgentID: body.AgentID, Operator: id.auditLabel(), Detail: body.TunnelID, Tenant: id.Tenant})
 	}
 	conn := r.agents.Conn(body.AgentID)
 	if conn != nil {

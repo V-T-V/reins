@@ -39,6 +39,11 @@ type TaskStore interface {
 	// BindAgentTenant 把 Agent 绑定到租户(insert-if-absent):返回**最终生效**的租户
 	// (已绑定时返回既有绑定而不覆盖),调用方须比较返回值与期望值。
 	BindAgentTenant(agentID, tenant string) (string, error)
+	// UnbindAgentTenant 解除绑定(仅全局 admin 经管理接口调用:机器转手、绑错租户后的纠错出口)。
+	// 返回是否存在过绑定。
+	UnbindAgentTenant(agentID string) (bool, error)
+	// ListAgentTenants 全部绑定(agentID → 租户;"" = admin 域),供管理接口枚举。
+	ListAgentTenants() (map[string]string, error)
 	Close() error
 }
 
@@ -766,4 +771,43 @@ func (s *Store) BindAgentTenant(agentID, tenant string) (string, error) {
 		return nil
 	})
 	return bound, err
+}
+
+// UnbindAgentTenant 删除绑定;返回是否存在过。
+func (s *Store) UnbindAgentTenant(agentID string) (bool, error) {
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+	if agentID == "" {
+		return false, errors.New("agent_id 不能为空")
+	}
+	existed := false
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(bucketAgentTenants))
+		if b == nil {
+			return nil
+		}
+		existed = b.Get([]byte(agentID)) != nil
+		return b.Delete([]byte(agentID))
+	})
+	return existed, err
+}
+
+// ListAgentTenants 返回全部绑定(agentID → 租户)。
+func (s *Store) ListAgentTenants() (map[string]string, error) {
+	out := map[string]string{}
+	if s.db == nil {
+		return out, nil
+	}
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(bucketAgentTenants))
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			out[string(k)] = string(v)
+			return nil
+		})
+	})
+	return out, err
 }
