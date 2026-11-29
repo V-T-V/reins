@@ -25,8 +25,12 @@ deploy-out/
 dl/
 .zcode/
 # 本机凭据与配置:构建上下文会整体发给 Docker daemon(用远程 builder 即外发),不该带上。
-# 只挡仓库根目录下的;Go 构建与 go:embed 都不读它们
+# 递归匹配——与 .gitignore 里列为「本地配置(含 token/key,不入库)」的几类对齐;Go 构建与
+# go:embed 都不读它们
 .env
+**/.env
+**/.env.*
 config.json
-*.pem
-*.key
+**/*.local.json
+**/*.pem
+**/*.key

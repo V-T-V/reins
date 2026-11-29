@@ -16,7 +16,9 @@
 # 会真的构建本镜像并跑一遍(e2e/mcp-image/)。
 
 # === Stage 1: 构建 ===
-FROM golang:1.26-alpine AS builder
+# --platform=$BUILDPLATFORM:构建阶段跑在构建主机自己的架构上(交叉编译由 GOOS/GOARCH 决定)。
+# 否则在 arm64 主机上 `docker build` 会得到「平台标签 linux/arm64、里面是 x86-64 二进制」的镜像。
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 RUN apk add --no-cache ca-certificates
 
@@ -29,7 +31,10 @@ COPY . .
 # 版本号注入 main.version。.git/ 在 .dockerignore 里,构建上下文跑不了 git describe,
 # 所以版本走构建参数(默认 dev,与源码里的默认值一致)
 ARG REINS_MCP_VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+# 目标平台:buildx 会注入 TARGETOS / TARGETARCH;经典 `docker build` 不注入,回退 linux/amd64
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -ldflags "-s -w -X main.version=${REINS_MCP_VERSION}" \
     -o /out/reins-mcp ./cmd/reins-mcp/
 

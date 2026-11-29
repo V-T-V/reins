@@ -95,16 +95,23 @@ func TestMCPProtocolBasics(t *testing.T) {
 	if r := call(t, c, "ping", map[string]any{}, "3"); r.Error != nil {
 		t.Fatalf("ping 报错: %v", r.Error)
 	}
-	// 本服务只有工具:资源 / 提示词的 list 回空数组(不是 -32601)——
-	// MCP 目录站点的 introspection 会把三个 list 逐个调一遍
+	// 本服务只有工具:资源 / 提示词 / 资源模板的 list 回空数组(不是 -32601)——
+	// MCP 目录站点的 introspection 会把这些 list 逐个调一遍。
+	// 断言对着 JSON 往返后的形状做:线上的类型是 `[]any`,但那是实现的细节,
+	// 换成 `[]map[string]any`(JSON 完全相同)不该让测试误报。
 	for _, tc := range []struct{ method, key string }{
 		{"resources/list", "resources"},
 		{"prompts/list", "prompts"},
+		{"resources/templates/list", "templates"},
 	} {
 		r := call(t, c, tc.method, map[string]any{}, "4")
-		m, _ := r.Result.(map[string]any)
-		if r.Error != nil || m == nil {
-			t.Fatalf("%s 应返回 result,实际: err=%v result=%v", tc.method, r.Error, r.Result)
+		if r.Error != nil {
+			t.Fatalf("%s 应返回 result,实际: err=%v", tc.method, r.Error)
+		}
+		raw, _ := json.Marshal(r.Result)
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+			t.Fatalf("%s 的 result 不是 JSON 对象: %s", tc.method, raw)
 		}
 		if list, ok := m[tc.key].([]any); !ok || len(list) != 0 {
 			t.Fatalf("%s 的 %s 应为空数组,实际: %v", tc.method, tc.key, m[tc.key])

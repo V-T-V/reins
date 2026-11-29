@@ -3,4 +3,5 @@
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"resources/list"}
 {"jsonrpc":"2.0","id":4,"method":"prompts/list"}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"reins_list_agents","arguments":{}}}
+{"jsonrpc":"2.0","id":5,"method":"resources/templates/list"}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"reins_list_agents","arguments":{}}}

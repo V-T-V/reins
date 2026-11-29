@@ -103,6 +103,8 @@ func handleMessage(c *client.Client, line []byte) *rpcResponse {
 		result = map[string]any{"resources": []any{}}
 	case "prompts/list":
 		result = map[string]any{"prompts": []any{}}
+	case "resources/templates/list":
+		result = map[string]any{"templates": []any{}} // 同上:没有资源模板,以空列表应答
 	case "tools/call":
 		result, rerr = callTool(c, req.Params)
 	case "notifications/initialized", "notifications/cancelled":

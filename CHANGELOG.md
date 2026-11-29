@@ -29,6 +29,16 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - `resources/list` 红绿锚定:旧 `main.go` 上新测试报 `-32601 method not found: resources/list` 失败,改后 `cmd/reins-mcp` 8 个测试全过。
 - 如实边界:CI 断言的是「不配 Relay 也能启动并应答 introspection」,不覆盖容器内连接真实 Relay 的工具调用。Glama 的构建 / 检查流程没有公开到能逐条对齐的程度——其方法页只说明用的是「维护者签入仓库的 Dockerfile,或 Glama 推断的 Dockerfile」,镜像在隔离的 microVM 里跑三个 list——本镜像按这几点准备,是否收录以站点的实际结果为准。
 
+### 审查后补充(合并前独立审查:可合并,两处应修)
+
+- **`.dockerignore` 的凭据规则改为递归**(`**/.env` / `**/.env.*` / `**/*.local.json` / `**/*.pem` / `**/*.key`):此前只挡仓库根目录,`.gitignore` 里列为「本地配置(含 token/key)」的 `*.local.json`、`.env.local` 照样进构建上下文。最终镜像只 COPY 二进制,不受影响;但上下文会整体发给 Docker daemon 并留在 builder 层缓存里。
+- **镜像平台与二进制一致**:构建阶段 `FROM --platform=$BUILDPLATFORM`,交叉编译目标由 `TARGETOS` / `TARGETARCH` 决定(buildx 自动注入;经典 `docker build` 回退 `linux/amd64`)。此前 `GOARCH=amd64` 写死,在 arm64 主机上不带 `--platform` 构建会得到「平台标签 linux/arm64、里面是 x86-64 二进制」的镜像——交给目录站点在自己的基础设施上构建,架构未知。需要 BuildKit(Docker 23+ 默认启用);CI 只在 amd64 runner 上验证过。
+- `resources/templates/list` 也回空数组(与另两个 list 同理);introspection 输入增为七行、六条响应,断言同步。
+- CI:`docker run` 带 `--network none`(introspection 不需要网络);`timeout -k 5 30`;失败路径也打印容器的 stdout / stderr(此前 `set -e` 在非零退出时直接终止,两份输出文件都不打印)。
+- `TestMCPProtocolBasics` 对 JSON 往返后的形状断言(不再耦合 `[]any` 这个实现类型)。
+- `docs/mcp.md`:多行构建命令注明仅限 POSIX shell,补 PowerShell / cmd 的单行写法;对第三方检查流程的表述由「用的就是这一点」改为「通常要求」。
+- 验证:本地按 Dockerfile 参数交叉编译 + WSL `env -i` 跑新的 `introspect.jsonl`,`check.cjs` 通过(`tools=14; resources=0 prompts=0 templates=0`);变异守护 16 个坏输出全部被拒(新增 `templates/list` 回 `-32601`、`templates` 为对象两例);`cmd/reins-mcp` 8 个测试全过。
+
 ## [未发布] — 2026-11-18 债务收口战役(文档口径 + 门禁修复 + 补账)
 
 ### 补账(v4.9.2 之后三笔提交未入 CHANGELOG)

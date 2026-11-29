@@ -54,7 +54,8 @@ go install github.com/V-T-V/reins/cmd/reins-mcp@latest
 `Dockerfile.mcp` 把 `reins-mcp` 打成最小镜像(纯静态二进制 + Alpine,以非 root 运行,自身不监听端口):
 
 ```bash
-# 版本号默认注入 dev;要带上发版号就传构建参数(.git 不进构建上下文,Dockerfile 里取不到)
+# 版本号默认注入 dev;要带上发版号就传构建参数(.git 不进构建上下文,Dockerfile 里取不到)。
+# 下面是多行写法(bash / zsh);PowerShell 与 cmd 不认 `\` 续行和 $(...),用再往下的单行写法
 docker build -f Dockerfile.mcp \
   --build-arg REINS_MCP_VERSION="$(git describe --tags --always --dirty)" \
   -t reins-mcp:latest .
@@ -64,9 +65,22 @@ docker run -i --rm \
   reins-mcp:latest
 ```
 
+PowerShell:
+
+```powershell
+docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION="$(git describe --tags --always --dirty)" -t reins-mcp:latest .
+```
+
+cmd(不支持 `$(...)`,版本号直接写;不传则默认 `dev`):
+
+```bat
+docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION=v4.9.2 -t reins-mcp:latest .
+```
+
 - **必须带 `-i`**:stdout 是 MCP 协议通道,`-d` / `-t` 都会让它失效。
 - 容器里的 `127.0.0.1` 指容器自己。Relay 在宿主机上时用 `host.docker.internal`(Linux 需加 `--add-host=host.docker.internal:host-gateway`);在同一个 compose 网络里时用服务名。
-- 不配 `REINS_RELAY` 也能启动并响应 `initialize` 与 `tools/list` / `resources/list` / `prompts/list`——MCP 目录站点收录时的 introspection 检查用的就是这一点。CI 的 `docker-mcp` 任务会真的构建镜像并跑一遍(输入与断言见 `e2e/mcp-image/`)。
+- 不配 `REINS_RELAY` 也能启动并响应 `initialize` 与 `tools/list` / `resources/list` / `prompts/list` / `resources/templates/list`——MCP 目录站点收录时的 introspection 检查通常要求服务在没有任何配置、往往也没有网络的环境里应答这些请求。CI 的 `docker-mcp` 任务会真的构建镜像并在无网络下跑一遍(输入与断言见 `e2e/mcp-image/`)。
+- 镜像的平台跟随构建目标:构建阶段跑在构建主机的架构上(`--platform=$BUILDPLATFORM`),交叉编译目标由 `TARGETOS` / `TARGETARCH` 决定,所以标签与二进制一致(需要 BuildKit,Docker 23+ 默认启用;`docker buildx build --platform linux/arm64 …` 可直接出 arm64 镜像)。
 
 在 MCP 客户端里直接用容器(`-e NAME` 不带值时从客户端提供的环境继承,凭据不出现在参数列表里):
 
