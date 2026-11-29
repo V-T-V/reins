@@ -49,6 +49,39 @@ go install github.com/V-T-V/reins/cmd/reins-mcp@latest
 }
 ```
 
+## Docker
+
+`Dockerfile.mcp` 把 `reins-mcp` 打成最小镜像(纯静态二进制 + Alpine,以非 root 运行,自身不监听端口):
+
+```bash
+# 版本号默认注入 dev;要带上发版号就传构建参数(.git 不进构建上下文,Dockerfile 里取不到)
+docker build -f Dockerfile.mcp \
+  --build-arg REINS_MCP_VERSION="$(git describe --tags --always --dirty)" \
+  -t reins-mcp:latest .
+docker run -i --rm \
+  -e REINS_RELAY=http://host.docker.internal:7780 \
+  -e REINS_TOKEN=your-token \
+  reins-mcp:latest
+```
+
+- **必须带 `-i`**:stdout 是 MCP 协议通道,`-d` / `-t` 都会让它失效。
+- 容器里的 `127.0.0.1` 指容器自己。Relay 在宿主机上时用 `host.docker.internal`(Linux 需加 `--add-host=host.docker.internal:host-gateway`);在同一个 compose 网络里时用服务名。
+- 不配 `REINS_RELAY` 也能启动并响应 `initialize` 与 `tools/list` / `resources/list` / `prompts/list`——MCP 目录站点收录时的 introspection 检查用的就是这一点。CI 的 `docker-mcp` 任务会真的构建镜像并跑一遍(输入与断言见 `e2e/mcp-image/`)。
+
+在 MCP 客户端里直接用容器(`-e NAME` 不带值时从客户端提供的环境继承,凭据不出现在参数列表里):
+
+```json
+{
+  "mcpServers": {
+    "reins": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-e", "REINS_RELAY", "-e", "REINS_TOKEN", "reins-mcp:latest"],
+      "env": { "REINS_RELAY": "http://host.docker.internal:7780", "REINS_TOKEN": "your-token" }
+    }
+  }
+}
+```
+
 ## 可用工具(14)
 
 | 工具 | 说明 |

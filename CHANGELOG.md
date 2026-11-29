@@ -2,6 +2,33 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-11-29 MCP Server 镜像(`Dockerfile.mcp`)+ CI introspection 检查
+
+MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdio 形态跑起来的 Dockerfile,由站点自己构建、启动、投递 introspection 请求。此前仓库只有 Relay 与 Agent 的 Dockerfile,没有 MCP Server 的。
+
+### 新增
+
+- **`Dockerfile.mcp`**:两阶段构建(`golang:1.26-alpine` → `alpine:3.22`),`CGO_ENABLED=0` 静态二进制,非 root 用户运行,`ENTRYPOINT` 即 `reins-mcp`(不监听端口,stdio 即协议通道)。版本号走构建参数 `REINS_MCP_VERSION`(默认 `dev`)——`.git/` 在 `.dockerignore` 里,构建阶段取不到 `git describe`。
+- **CI `docker-mcp` 任务**:真的 `docker build`,再把 `e2e/mcp-image/introspect.jsonl`(`initialize` / `initialized` 通知 / 三个 list / 一次 `tools/call`)喂进容器,用 `e2e/mcp-image/check.cjs` 断言——stdout 恰 5 条带 id 的 JSON-RPC 响应、`initialize` 带 `protocolVersion` + `serverInfo.name`、`tools/list` 非空且每个工具 `name` / `description` / `inputSchema` 齐全、`resources/list` 与 `prompts/list` 以数组应答、无 Relay 时 `tools/call` 以 `isError:true` 或 JSON-RPC error 作答、stderr 无崩溃迹象。断言脚本零第三方依赖。
+- `docs/mcp.md`「Docker」节:构建 / 运行、`-i` 必带、容器内 `host.docker.internal` 的含义、在 Claude Desktop 配置里直接用容器。
+
+### 变更
+
+- **`reins-mcp` 的 `resources/list` / `prompts/list` 回空数组**(`{"resources":[]}` / `{"prompts":[]}`),不再回 `-32601 method not found`。目录站点的 introspection 会把三个 list 逐个调一遍;回 `-32601` 虽然合规,却把「检查能不能过」押在对方实现如何处理 method not found 上。`initialize` 的 `capabilities` 仍只声明 `tools`。原 `TestMCPPingAndUnknownMethod` 改为 `TestMCPProtocolBasics`(未知方法样本换成 `no/such_method`;没有新增 `func Test`,README 徽章口径不变)。
+
+### 其他
+
+- `.dockerignore` 补两类规则:
+  - 本地产物与测试用大文件——`*.bin` / `*.test.exe` / `dist/` / `deploy-out/` / `dl/` / `.zcode/`,三个 Dockerfile 的 Go 构建与 `go:embed` 都用不到,本机构建上下文因此多出 GB 级;
+  - 本机凭据与配置——`.env` / `config.json` / `*.pem` / `*.key`(仅仓库根目录下)。构建上下文会整体发给 Docker daemon,用远程 builder 即外发。
+
+### 验证
+
+- 本机没有 Docker,镜像构建与容器内 introspection 由 CI 的 `docker-mcp` 任务验证。本地侧:按 `.dockerignore` 规则裁出约 330 个文件的构建上下文,用 Dockerfile 同样的参数交叉编译出静态二进制,在 WSL 干净环境(`env -i`)下跑 `introspect.jsonl`,`check.cjs` 通过(14 个工具,三个 list 全部应答,无 Relay 的 `tools/call` 回 `isError`)。
+- `check.cjs` 变异守护:用真会话派生 15 个坏输出——缺响应 / stdout 混入日志 / 通知回包 / 重复 id / 调用被答成成功 / 空工具表 / 缺 `inputSchema` / 缺 `serverInfo` / `resources/list` 回 `-32601` / 缺 `prompts` 键 / `resources` 为 null / `prompts` 为对象 / stderr 崩溃迹象 / 空 stdout——全部被拒;真会话通过;缺参数退出码 2。
+- `resources/list` 红绿锚定:旧 `main.go` 上新测试报 `-32601 method not found: resources/list` 失败,改后 `cmd/reins-mcp` 8 个测试全过。
+- 如实边界:CI 断言的是「不配 Relay 也能启动并应答 introspection」,不覆盖容器内连接真实 Relay 的工具调用。Glama 的构建 / 检查流程没有公开到能逐条对齐的程度——其方法页只说明用的是「维护者签入仓库的 Dockerfile,或 Glama 推断的 Dockerfile」,镜像在隔离的 microVM 里跑三个 list——本镜像按这几点准备,是否收录以站点的实际结果为准。
+
 ## [未发布] — 2026-11-18 债务收口战役(文档口径 + 门禁修复 + 补账)
 
 ### 补账(v4.9.2 之后三笔提交未入 CHANGELOG)
