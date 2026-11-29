@@ -146,7 +146,7 @@ reins/
 | Go 文件 | 269 |
 | 代码行 | 33,700+(非测试 .go,`wc -l`,2026-11-24 实测;此前的 50,800+ 基准无法复现,不再沿用) |
 | Go 包 | 7 核心包(relay/agent/cmd/client/proto/console/executors) |
-| 测试用例 | 633(函数口径,门禁/徽章同源;运行口径 628 PASS + 1 既有 SKIP=非 Windows 守卫——2026-11-29 实测) |
+| 测试用例 | 639(函数口径,门禁/徽章同源;运行口径 634 PASS + 1 既有 SKIP=非 Windows 守卫——2026-11-29 实测) |
 | 基准测试 | 35 |
 | CLI 命令 | 50+ |
 | API 端点 | 40+ |
@@ -192,11 +192,11 @@ reins/
 
 ## 测试覆盖(v4.9.2,2026-11-24 复测)
 
-633 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 628 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
+639 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 634 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
 
 | 包 | 测试数 | _test 文件 | 重点场景 |
 |----|--------|--------|----------|
-| **relay** | 275 | 44 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14] |
+| **relay** | 281 | 44 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14] |
 | **agent** | 86 | 20 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/drain/requeue/flushTo 写失败保留)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13] |
 | **executors** | 57 | 12 | PowerShell(中文乱码修复)/脚本 BOM/截图/浏览器/GUI 点击/电源/监控;rules 门禁(发现去重/指纹组合/Dispatcher 校验/op=rules/变更失效闭环)[v4.4.0];平台孪生测试文件(procfs=linux/job=windows与unix 各一份,Windows 跑 windows 侧) |
 | **proto** | 46 | 5 | 消息编解码/边界/二进制帧/tunnel;Envelope(ID 唯一/错误路径/宽容解码)+Heartbeat omitempty 向后兼容+多消息类型往返[round9] |
@@ -245,7 +245,7 @@ reins/
 - **行为变更**:含逗号的旧式单 token 不再合法;单凭据 `tenant:role:secret` 部署下省略前缀**不再得 admin**;viewer 不再能写;operator 不再能调 `/api/updates/*`。下面 2026-08-18 那条「`tenant:role:secret` 须先创建组织」**作废**——组织现由凭据在启动时自动供给(此前生产没有任何建组织的途径,租户凭据永远 401,实际没人用得了)。
 - 测试 +25 函数(585 → 610):验收 `relay/tenant_isolation_test.go`(真实 WS Agent + bbolt + HTTP,双租户 × admin/operator/viewer 共 15 个场景;**只用加固前后都存在的 API——在旧代码 `1e1d265` 上原样运行 7/7 失败,加固后全绿**)+ 单元 `relay/tenant_units_test.go`、`internal/taskstore/tenant_store_test.go`(两存储实现对拍、注册准入三种存储形态、中央闸、旧格式审计链兼容与跨重启续链)。真实回路:verify 技能 6/6(单凭据旧格式零回归:401 错误体逐字段保留)+ 真实二进制多凭据实例 37/37。`-race` 零数据竞争;golangci-lint v2.12.2 对 relay/taskstore 0 issues。
 - **留给 owner 的决策**:离线排队任务是否加 TTL;mTLS 证书是否携带租户(现 mTLS Agent 的租户只能来自随连接出示的凭据);**一个 Relay = 一个信任域**,客户级硬隔离请分别部署 Relay(SECURITY.md「Trust model」)。
-- ✅ **合并前深度审查后的第二轮加固(2026-11-29)**:独立审查 + 探针实测 + 变异实验(95 处守卫逐个失效,35 处无测试变红)查出 5 条严重、十余条重要问题,**全部先实测复现再修**;回归 `relay/tenant_hardening2_test.go`(23 个测试,在修复前的 `de7e348` 上 18 个失败、修复后全绿):
+- ✅ **合并前深度审查后的第二轮加固(2026-11-29)**:独立审查 + 探针实测 + 变异实验(95 处守卫逐个失效,35 处无测试变红)查出 5 条严重、十余条重要问题,**全部先实测复现再修**;回归 `relay/tenant_hardening2_test.go`(29 个测试,在修复前的 `de7e348` 上 19 个失败、修复后全绿):
   - ① **未注册 WS 连接的帧一律丢弃**:此前握手后不发 register 就能向**全租户**事件流注入终端输出、给任意 task_id 回结果改状态——只读 viewer 乃至公开的部署 Token 都能做。回流帧(task_result/ack/nack/progress)须属于本连接注册的 Agent(此前任何 Agent 连接可给别家任务回伪造结果、覆盖已完成任务的输出);心跳绑定本连接(此前按自报 agent_id 更新注册表);SSE 对租户不投空 AgentID 事件。
   - ② **归属绑定成为权威且全覆盖**:多租户部署下任何身份首次注册都落绑定——租户凭据→租户,admin 域按凭据类别(`@admin` / `@mtls` / 部署 Token 空串,**互不通用**)。此前 admin 域永不绑定 = 任何租户凭据(含 viewer)可认领顶替、接走 admin 下发的任务,部署 Token 装的真机被认领后永久拒之门外;公开部署 Token 也能顶替 admin 凭据接入的 Agent。`adminCred` 只认全局 admin(此前「无租户即 admin」,全局 viewer 可顶掉租户已绑定的 Agent);viewer 不能接入 `/agent`;admin 不得顶掉**在线**的非 admin 连接;注册表条目租户以绑定为准(admin 注册离线的租户 Agent 不再把租户锁在外面)。新增 `GET /api/agents/bindings` / `POST /api/agents/unbind`(仅全局 admin——此前绑定只增不删,绑错只能停机手改 bbolt)。
   - ③ **数据面连接(`/agent?data=N`)须与主连接同凭据类别、同租户**:此前只看主连接在线,任何凭据都能挂进别家 Agent 的传输池——实测受害者的上传 300031 字节 100% 写到攻击者连接,真 Agent 收到 0 帧。
@@ -254,7 +254,7 @@ reins/
   - ⑥ **以 task_id 为键的写操作以存储记录为准**:取消跨租户 404、`agent_id` 须与记录相符(此前填自己的 agent + 他人的 task_id 即可取消);同 task_id 再提交 409(此前 `SaveTask` 无条件覆盖,可读走对方任务的结果);stream 的事件匹配加上报 Agent。
   - ⑦ **高危类型(power/update)的 admin 门槛覆盖全部入口**(同步/异步批量、DAG 节点、cron、stream——此前只有 POST /api/tasks 检查,operator 经旁路即可自更新/电源);脚本库运行过命令策略。
   - ⑧ 其它:secret DELETE 带归属约束 + 审计(此前租户级 admin 可删任何租户的);异步批量任务落盘带 Tenant/Submitted(此前落 admin 域:租户查不到自己的任务、不在中央闸内);审计归属补齐(文件上传/下载、直连票据、更新包上传、全部策略拦截事件;task_result 带任务租户);agent ID 字符校验 + CEF/Syslog 全字段转义(此前注册含 `|`/换行的 ID 可往全局导出塞伪造记录);隧道开启/关闭审计;`install.ps1` 零参数 + 部署 Token 时从 Agent 的 config.json 读 ID 再单机探活,读不到给「部署完成、未能自动确认」而不是排查步骤(CHANGELOG 此前写「已适配」只对 `-AgentId` 分支成立)。
-  - **行为变更**:viewer 不能接入 `/agent`;跨租户取消任务 404(原 403);同 task_id 重复提交 409;租户级 admin 不能上传更新包 / 解绑;含空格或含两个冒号的旧式单 token 启动即 Fatal;`power.restart`(无端点使用的禁用项)删除。测试 610 → 633(函数口径;运行口径 628 PASS + 1 SKIP)。
+  - **行为变更**:viewer 不能接入 `/agent`;跨租户取消任务 404(原 403);同 task_id 重复提交 409;租户级 admin 不能上传更新包 / 解绑;含空格或含两个冒号的旧式单 token 启动即 Fatal;`power.restart`(无端点使用的禁用项)删除。测试 610 → 639(函数口径;运行口径 634 PASS + 1 SKIP)。
   - **仍未覆盖(SECURITY.md「Known limits」如实列出)**:升级后尚未重连的存量 admin 域 Agent 在首次重连前仍未绑定;审计链对「截尾后重启 / 整体替换」无能为力(无外部锚点);没有运行期禁用组织的接口。
 
 **已完成(v4.4.0, 2026-09-03, sess_610cef8e loan-kiosk 部署会话复盘)**:

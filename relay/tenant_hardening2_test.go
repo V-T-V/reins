@@ -288,6 +288,10 @@ func TestUnregisteredAgentFramesAreDropped(t *testing.T) {
 	isoWaitOnline(t, r, "globex-p1", true)
 	other, stop := isoSubscribe(t, srv, isoAcmeOp) // acme:与下面的发送者无关的租户
 	defer stop()
+	// admin 订阅者能收到所有租户的事件——用它盯住"注册前丢帧"这道闸本身:
+	// 否则即使这道闸被删,后面的防线(租户不收空 AgentID 事件、空 agent 的结果被拒)也会让本测试通过
+	admin, stopAdmin := isoSubscribe(t, srv, isoAdmin)
+	defer stopAdmin()
 	time.Sleep(300 * time.Millisecond)
 
 	v := "cli-powershell-1700000000011"
@@ -303,6 +307,9 @@ func TestUnregisteredAgentFramesAreDropped(t *testing.T) {
 	time.Sleep(900 * time.Millisecond)
 	if evs := h2DrainEvents(other, 300*time.Millisecond); len(evs) != 0 {
 		t.Errorf("未注册连接的帧漏进了无关租户的事件流: %+v", evs)
+	}
+	if evs := h2DrainEvents(admin, 300*time.Millisecond); len(evs) != 0 {
+		t.Errorf("未注册连接的帧进了事件总线(连 admin 订阅者都不该看到): %+v", evs)
 	}
 	res := isoWantCode(t, isoRequest(t, srv, "GET", "/api/tasks/"+v, isoGlobOp, nil), http.StatusOK, "受害者读任务")
 	if res.body["result"] != nil {
@@ -574,6 +581,43 @@ func TestColdCacheBindingEnforcedFromStore(t *testing.T) {
 	}
 }
 
+// TestBindFailureIsFailClosed 绑定写不进存储时注册必须被拒——"绑不住就不放进来"。
+// 变异实验:去掉写入错误检查,既有测试不红。
+func TestBindFailureIsFailClosed(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewRelay(Config{Token: isoTokenCfg}).WithStore(store)
+	if err := store.Close(); err != nil { // 之后的写入一律失败
+		t.Fatal(err)
+	}
+	if err := r.admitAgentRegistration(&wsConn{tenant: "acme", credClass: "tenant"}, "acme-unwritable"); err == nil {
+		t.Error("绑定写失败时注册应被拒(fail-closed)")
+	}
+}
+
+// h2RacyStore 让"查绑定"落空而"写绑定"返回别的租户——模拟并发首注册时另一个租户的连接抢先落了绑定。
+type h2RacyStore struct{ TaskStore }
+
+func (s h2RacyStore) BindAgentTenant(agentID, tenant string) (string, error) { return "globex", nil }
+
+// TestConcurrentFirstRegistrationLoserIsRejected insert-if-absent 的后到者拿到的不是自己的租户,必须被拒。
+func TestConcurrentFirstRegistrationLoserIsRejected(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	r := NewRelay(Config{Token: isoTokenCfg}).WithStore(h2RacyStore{store})
+	if err := r.admitAgentRegistration(&wsConn{tenant: "acme", credClass: "tenant"}, "acme-race-01"); err == nil {
+		t.Error("并发首注册的后到者(绑定被别的租户抢先)应被拒")
+	}
+	if tn, ok := r.agentBoundTenant("acme-race-01"); !ok || tn != "globex" {
+		t.Errorf("后到者被拒后,归属应是先到者的租户: %q,%v", tn, ok)
+	}
+}
+
 // ---------------------------------------------------------------- 严重 5
 
 // TestEmptySecretCredentialNeverAuthenticates secret 为空的条目不构成"谁都能用"的凭据。
@@ -746,8 +790,17 @@ func TestUpdateUploadVersionAndScope(t *testing.T) {
 	}
 	// 合法上传
 	isoWantCode(t, isoRequest(t, srv, "POST", "/api/updates/upload?version=v9.9.7", isoAdmin, body), http.StatusOK, "全局 admin 合法上传")
-	// 越界下载
-	isoWantCode(t, isoRequest(t, srv, "GET", "/api/updates/download?version="+url.QueryEscape(rel), isoAcmeOp, nil), http.StatusNotFound, "带路径的 version 下载")
+	// 越界下载:即使那个位置上真有文件(被别的方式写进去的),带路径的 version 也读不到。
+	// 不先造出这个文件的话,404 只是"文件碰巧不存在",把下载侧的校验删掉测试照样绿。
+	if err := os.WriteFile(outside+".exe", []byte("MZ-PLANTED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dl := isoRequest(t, srv, "GET", "/api/updates/download?version="+url.QueryEscape(rel), isoAcmeOp, nil)
+	if dl.code != http.StatusNotFound || strings.Contains(dl.raw, "MZ-PLANTED") {
+		t.Errorf("带路径的 version 不得读到仓库目录之外的文件: %d %.120s", dl.code, dl.raw)
+	}
+	// 对照:合法版本可下载
+	isoWantCode(t, isoRequest(t, srv, "GET", "/api/updates/download?version=v9.9.7", isoAcmeOp, nil), http.StatusOK, "合法 version 下载")
 	// 对象级:租户级 admin 不得把更新推到别家 Agent
 	h2Dial(t, srv, isoGlobOp, "globex-p12", nil)
 	isoWaitOnline(t, r, "globex-p12", true)
@@ -782,13 +835,18 @@ func TestHeartbeatIsBoundToConnection(t *testing.T) {
 func TestCrossTenantGuardsMissingCoverage(t *testing.T) {
 	r, srv, _ := newIsoRelay(t)
 	isoRegister(t, r, srv)
+	// 电源端点在归属检查之后还有一道 power_allowed 标签白名单(同样回 403):目标 Agent 必须带上
+	// 这个标签,403 才只能来自归属检查——否则把归属检查删掉,测试照样绿(变异实验实测如此)。
+	h2Dial(t, srv, isoGlobOp, "globex-pw", map[string]string{PowerTagKey: "true"})
+	isoWaitOnline(t, r, "globex-pw", true)
 	A, H := isoAcmeOp, isoHcorpAdm
 	G := "globex-01"
 	isoWantCode(t, isoRequest(t, srv, "POST", "/api/tunnel/data?tunnel_id=t&agent_id="+G, A, "x"), http.StatusForbidden, "acme 经 globex Agent 发隧道数据")
 	isoWantCode(t, isoRequest(t, srv, "GET", "/api/tunnel/poll?tunnel_id=t&agent_id="+G, A, nil), http.StatusForbidden, "acme 轮询 globex Agent 的隧道")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks/stream", A, isoTaskBody("x-stream-1", G)), http.StatusForbidden, "acme 对 globex Agent 发起流式任务")
 	isoWantCode(t, isoRequest(t, srv, "POST", "/api/tunnel/close", A, map[string]any{"tunnel_id": "t", "agent_id": G}), http.StatusForbidden, "acme 关 globex Agent 的隧道")
 	isoWantCode(t, isoRequest(t, srv, "POST", "/api/shell/close", A, map[string]any{"session_id": "s", "agent_id": G}), http.StatusForbidden, "acme 关 globex Agent 的 shell")
-	isoWantCode(t, isoRequest(t, srv, "POST", "/api/power", H, map[string]any{"op": "restart", "agent_id": G}), http.StatusForbidden, "租户级 admin 对别家 Agent 做电源操作")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/power", H, map[string]any{"op": "restart", "agent_id": "globex-pw"}), http.StatusForbidden, "租户级 admin 对别家(带 power_allowed 标签的)Agent 做电源操作")
 
 	// 批次进度 SSE:别租户 404(归属检查在开流之前)。自己的进度是一条 SSE 长流,这里不读。
 	res := isoWantCode(t, isoRequest(t, srv, "POST", "/api/batch", isoGlobOp, map[string]any{"tag": "env=prod", "type": proto.TaskPowerShell, "payload": map[string]any{"command": "Get-Date"}}), http.StatusAccepted, "globex 异步批次")
@@ -896,4 +954,70 @@ func TestInvalidAgentIDRejectedAtRegistration(t *testing.T) {
 		isoExpectRejected(t, c, "非法 agent ID "+fmt.Sprintf("%q", bad))
 	}
 	isoWaitOnline(t, r, "evil|src=1", false)
+}
+
+// ---------------------------------------------------------------- 第二轮变异实验补的缺口
+
+// TestForeignTaskProgressIsRejected 进度帧同样绑定到本连接的 Agent(结果 / ack / nack 之外的第四种)。
+func TestForeignTaskProgressIsRejected(t *testing.T) {
+	r, srv, _ := newIsoRelay(t)
+	h2Dial(t, srv, isoGlobOp, "globex-p14", nil)
+	acme := h2Dial(t, srv, isoAcmeOp, "acme-p14", nil)
+	isoWaitOnline(t, r, "globex-p14", true)
+	isoWaitOnline(t, r, "acme-p14", true)
+	v := "cli-powershell-1700000000141"
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks", isoGlobOp, isoTaskBody(v, "globex-p14")), http.StatusAccepted, "globex 提交")
+	own, stop := isoSubscribe(t, srv, isoAcmeOp) // 上报者自己租户的订阅者:合法的进度会到这里
+	defer stop()
+	time.Sleep(300 * time.Millisecond)
+	acme.send(proto.TypeTaskProgress, proto.TaskProgress{TaskID: v, Step: "step", Message: "FORGED-PROGRESS", Percent: 50})
+	time.Sleep(500 * time.Millisecond)
+	for _, ev := range h2DrainEvents(own, 300*time.Millisecond) {
+		if ev.kind == proto.TypeTaskProgress {
+			t.Errorf("别家任务的进度帧被广播了: %+v", ev)
+		}
+	}
+}
+
+// TestCancelWithoutPersistenceStillChecksAgentAccess 未启用持久化时无从查任务记录,取消请求里的
+// agent_id 就是唯一的依据——归属检查必须仍然生效。
+func TestCancelWithoutPersistenceStillChecksAgentAccess(t *testing.T) {
+	r := NewRelay(Config{Addr: ":0", Token: isoTokenCfg, InstallToken: isoDeploy})
+	mux := http.NewServeMux()
+	r.registerHTTP(mux)
+	mux.HandleFunc("/agent", r.handleAgentWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	h2Dial(t, srv, isoAcmeOp, "acme-p15", nil)
+	h2Dial(t, srv, isoGlobOp, "globex-p15", nil)
+	isoWaitOnline(t, r, "acme-p15", true)
+	isoWaitOnline(t, r, "globex-p15", true)
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks/cancel", isoGlobOp, map[string]any{"task_id": "x-1", "agent_id": "acme-p15"}), http.StatusForbidden, "无持久化时跨租户取消(填对方的 agent)")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks/cancel", isoGlobOp, map[string]any{"task_id": "x-1", "agent_id": "globex-p15"}), http.StatusAccepted, "无持久化时取消自己 Agent 上的任务")
+}
+
+// TestScriptLibraryRejectsInvalidTenantScope 全局 admin 可用 ?tenant= 指定命名空间,但值必须合法
+// (它会成为脚本库的子目录名)。
+func TestScriptLibraryRejectsInvalidTenantScope(t *testing.T) {
+	r, srv, _ := newIsoRelay(t)
+	isoRegister(t, r, srv)
+	for _, bad := range []string{"../x", "bad tenant", "a/b"} {
+		q := url.QueryEscape(bad)
+		isoWantCode(t, isoRequest(t, srv, "GET", "/api/scripts?tenant="+q, isoAdmin, nil), http.StatusBadRequest, "非法 tenant 列脚本 "+bad)
+		isoWantCode(t, isoRequest(t, srv, "POST", "/api/scripts?tenant="+q, isoAdmin, map[string]any{"name": "s.ps1", "content": "x"}), http.StatusBadRequest, "非法 tenant 传脚本 "+bad)
+	}
+	isoWantCode(t, isoRequest(t, srv, "GET", "/api/scripts?tenant=acme", isoAdmin, nil), http.StatusOK, "合法 tenant 列脚本")
+}
+
+// TestUnboundOnlineAgentResolvesFromRegistry 单 admin 部署不写绑定:在线 Agent 的归属回落到注册表里的
+// 连接租户(admin 域);从未见过的 ID 才是未知。
+func TestUnboundOnlineAgentResolvesFromRegistry(t *testing.T) {
+	single := NewRelay(Config{Token: "legacy-secret-123"})
+	single.agents.Register(proto.Register{AgentID: "s-online"}, &wsConn{tenant: ""})
+	if tn, ok := single.agentBoundTenant("s-online"); !ok || tn != "" {
+		t.Errorf("未绑定但在线的 Agent 应从注册表回落出归属(空租户),得到 %q,%v", tn, ok)
+	}
+	if _, ok := single.agentBoundTenant("s-never-seen"); ok {
+		t.Error("从未注册过的 ID 应是未知")
+	}
 }
