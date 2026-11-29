@@ -97,6 +97,12 @@ func handleMessage(c *client.Client, line []byte) *rpcResponse {
 		result = map[string]any{}
 	case "tools/list":
 		result = map[string]any{"tools": toolDefs()}
+	case "resources/list":
+		// 本服务只有工具:资源 / 提示词回空列表而不是 -32601——MCP 目录站点的
+		// introspection 会把三个 list 逐个调一遍,空列表对任何客户端实现都是合法应答
+		result = map[string]any{"resources": []any{}}
+	case "prompts/list":
+		result = map[string]any{"prompts": []any{}}
 	case "tools/call":
 		result, rerr = callTool(c, req.Params)
 	case "notifications/initialized", "notifications/cancelled":
