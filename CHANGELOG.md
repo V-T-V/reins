@@ -2,6 +2,55 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-11-29 合并前深度审查的第二轮加固
+
+对上一节(2026-11-24 租户隔离加固)做了合并前审查:四路独立只读审查 + 13 组探针在真实 HTTP / WebSocket / bbolt 栈上以攻击者身份逐条实测 + 把 95 处守卫逐个失效跑验收测试(35 处无测试变红)。查出 5 条严重、十余条重要问题,**全部先实测复现再修**。回归 `relay/tenant_hardening2_test.go`(23 个测试):在修复前的 `de7e348` 上 18 个失败,修复后全绿。
+
+### 严重(合并前必须修)
+
+- **未注册的 Agent 连接可向全租户注入事件、伪造任务结果**。握手后不发 `register` 直接发 `shell_output` / `shell_close` / `task_result`,别租户的控制台原样收到、受害任务的结果被替换——只读 viewer 乃至烘焙在公开 `install.ps1` 里的部署 Token 都能做。现在注册前的帧一律丢弃;`task_result` / `task_ack` / `task_nack` / `task_progress` 只接受目标为本连接注册 Agent 的任务(此前任何 Agent 连接——租户 operator 自己就能起一条——可以给别家任务回伪造结果、覆盖已完成任务的输出);心跳只作用于本连接的 Agent(此前按载荷里自报的 `agent_id` 更新注册表);SSE 对租户不投空 `AgentID` 的事件。
+- **admin 域的 Agent 可被任意租户凭据认领、顶替,且不可逆**。只有租户凭据注册的 Agent 才落绑定,全局 admin 凭据 / 部署 Token / 仅证书注册的全部机器永远「未绑定」:任何租户凭据(含 viewer)注册同一个 ID 即可接走 admin 下发的任务并回假结果;用部署 Token 装的真机被认领一次后永久被拒。现在多租户部署下**任何身份首次注册都落绑定**,admin 域按凭据类别区分(`@admin` / `@mtls` / 部署 Token)且互不通用——公开部署 Token 也不能顶替 admin 凭据接入的 Agent。单 admin 部署不写绑定,行为不变。
+- **全局 `:viewer:` / `:operator:` 被当作 admin**:注册入口的 `adminCred` 只看「租户为空」不看角色,一个只读的全局 viewer 能注册任意租户**已绑定**的 Agent,租户随即被锁在自己的 Agent 之外(给自己的 Agent 下发任务得 403)。现在只认全局 admin;viewer 不能接入 Agent 通道(握手 403);admin 不得顶掉在线的非 admin 连接;注册表条目的租户以绑定为准。
+- **数据面连接不校验归属**:任何有效凭据或公开部署 Token 连 `/agent?data=N` 发 `data_join` 即可挂进任意在线 Agent 的传输池。实测受害者上传 300031 字节返回 200,全部字节写到攻击者连接,真 Agent 收到 0 帧。现在数据面连接须与主连接同凭据类别、同租户。
+- **更新包 `version` 可带路径**:`POST /api/updates/upload?version=..\..\x` 把 `.exe` 写到仓库目录之外(包括公开下发、被 `install.ps1` 无校验下载执行的 `/dl/`),下载端点同理可读主机上任意 `.exe`。现在 `version` 白名单 `[A-Za-z0-9._-]`;上传再收窄到**全局 admin**(租户级 admin 的角色虽是 admin,但更新仓库是全 Relay 共享的)。
+- **空 secret 条目通过启动校验**:`:admin:` 这类手滑条目被接受后,出示 `x:y:` 时 Secret 段也是空串、常量时间比较相等——等于一条谁都能用的全局 admin。现在空 secret、凭据列表为空一律启动 Fatal;匹配环节对空出示串也直接拒。
+
+### 重要
+
+- **以 `task_id` 为键的写操作以存储记录为准**:此前取消任务校验的是请求体自带的 `agent_id`、改状态却用自带的 `task_id`——填自己的 agent + 他人的 task_id 即可取消别家任务;`SaveTask` 无条件覆盖,用他人的 task_id 提交一次就把对方记录划进自己租户、随后读到对方的任务输出。现在跨租户取消 404、`agent_id` 须与记录相符(否则 400)、同 `task_id` 再提交 409;`/api/tasks/stream` 的事件匹配加上报 Agent。
+- **高危任务类型(`power` / `update`)的 admin 门槛覆盖全部入口**:此前只有 `POST /api/tasks` 检查,同步批量、异步批量、DAG 节点、cron、stream 五个入口对 operator 放行(Agent 实际收到 update / power 任务)。脚本库运行此前也绕过 Relay 命令策略。
+- **`DELETE /api/secrets/{ref}` 无归属、无审计**:租户级 admin 按 ref 可删任何租户的 secret。
+- **异步批量的任务落盘不带 Tenant / Submitted**:租户查不到自己的任务,这些任务也不在投递中央闸的范围内。
+- **审计归属不全**:35 处审计条目有 14 处没带操作者——文件上传/下载、直连票据、更新包上传、全部策略拦截事件。`task_result` 现在带任务的租户(租户在自己的审计里看得到任务结果)。
+- **`install.ps1` 零参数部署回归**:上一节写「已适配」只对带 `-AgentId` 的分支成立;预检不带 `agent_id` 得 403、上线确认立即返回无权限,主推的零参数路径永远到不了成功横幅。现在部署 Token 下从 Agent 的 `config.json` 读出生成的 `agent_id` 再单机探活;读不到时给「部署完成、未能自动确认上线」而不是五条排查步骤。
+- **启动失败报错回显凭据原文**:上一节引导的迁移写法「旧 secret,新条目」正好触发,旧 admin secret 被写进日志。现在报错只报凭据标签。横幅与 `Config.String()` 也不再回显 token 前缀(短 secret 等于整串)。
+- **`-mtls` 没配证书时退回明文 HTTP,而 `/agent` 因 CA 已加载完全跳过鉴权**;`Config.Validate()` 从未被启动路径调用。现在启动即校验(`-mtls` 缺证书拒绝启动);短 secret 只告警不阻断。
+- **无租户的 `:operator:` / `:viewer:` 是跨租户凭据**:`operator` 能看到全部 Agent / 任务 / 审计,经审计里的 ref 读出任意租户的 secret 明文,对任意 Agent 开 shell。现在启动即拒:租户用户一律写 `tenant:role:secret`。
+- **绑定只增不删**:绑错租户、机器转手只能停机手改 bbolt。新增 `GET /api/agents/bindings`(枚举)与 `POST /api/agents/unbind`(解除),仅全局 admin。
+- **agent ID 无字符校验 + CEF/Syslog 只转义 Detail**:注册一个含 `|` 或换行的 ID 就能往 SIEM 的全局导出里塞伪造记录。现在注册时校验(字母数字与 `-_.:@`,≤128 字符),导出全字段转义。
+- 隧道四个端点此前完全没有审计(补 open / close)。
+
+### 行为变更
+
+- `viewer` 凭据不能接入 `/agent`(握手 403);租户级 admin 不能上传更新包、不能解绑。
+- 跨租户取消任务 404(原 403);同 `task_id` 重复提交 409;取消时 `agent_id` 与任务记录不符 400。
+- 以下配置启动即 Fatal:空 secret 条目、凭据列表为空、无租户的 `operator` / `viewer`、列表里含冒号的 secret、`-mtls` 缺证书。
+- 含空格或含两个冒号的**旧式单 token** 升级后启动即 Fatal(空格规则本就适用于单凭据,此前未在行为变更里写明;请更换)。
+- `power.restart` 这条没有任何端点使用的禁用项删除(电源操作统一由 `power.shutdown` 把关)。
+- 审计新增事件:`task_frame_rejected`、`data_join_rejected`、`secret_deleted`、`tunnel_opened` / `tunnel_closed`、`agent_unbound`。
+
+### 仍然存在的边界(SECURITY.md「Known limits」)
+
+- 升级后尚未重连的存量 admin 域 Agent,在首次重连前仍未绑定。
+- 审计链无外部锚点:截尾后重启、整体替换发现不了。
+- 没有运行期禁用组织的 HTTP 接口。
+- Windows 上 `Acme` 与 `acme` 两个租户共用脚本库目录。
+
+### 验证
+
+- `go test ./... -count=1` 14 包全绿:628 PASS + 1 既有 SKIP(函数口径 610 → 633);`go test -race` relay + taskstore 零竞争;`go vet ./...` 干净;golangci-lint v2.12.2 对 relay / taskstore 0 issues(本机 CRLF 检出造成的 gofmt 假红除外);`scripts/check-docs.sh` 四项 ok。
+- 红绿锚定:新回归测试在修复前的 `de7e348` 上 18 / 23 失败(其余 5 个是给变异实验暴露的缺口补的守卫,旧代码本就通过);变异实验里「删掉无测试变红」的 15 处守卫现已全部有断言。
+
 ## [未发布] — 2026-11-24 租户隔离加固(凭据绑定身份 + 对象级授权)
 
 起因:一次外部只读安全审查(针对 `d739e85`)的结论——**共享 Relay 的租户隔离没有贯穿实际接口**。本条把隔离做成真的,并如实列出顺带修掉的既有缺陷。信任模型的权威表述见 [SECURITY.md](SECURITY.md)。

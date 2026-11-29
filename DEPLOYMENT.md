@@ -277,12 +277,15 @@ reins-relay -addr :7780 -token ":admin:<admin-secret>,acme:operator:<acme-secret
 ```
 
 - **身份取自 Relay 的配置,不取自请求方**:持有 `<acme-secret>` 的人无论出示 `acme:operator:<acme-secret>`、裸 `<acme-secret>` 还是伪造 `x:admin:<acme-secret>`,身份都是 `acme / operator`。省略或伪造前缀不会提权。
-- **租户在启动时自动建组织**,无需手工步骤。要临时停掉一个租户,禁用其组织(跨重启保持);要彻底收回,从列表里删掉它的凭据。
-- **Agent 归属 = 注册它时所用的凭据**。用 `acme:operator:<acme-secret>` 装的 Agent 属于 acme,只有 acme 与全局 admin 可见、可操作。`GET /api/bootstrap` 对租户身份回显的是**它自己的**凭据,可直接用于给该租户装机器。
+- **租户在启动时自动建组织**,无需手工步骤。要收回一个租户,从列表里删掉它的凭据并重启(目前没有运行期禁用组织的接口)。
+- **Agent 归属在首次注册时落绑定并持久化**。用 `acme:operator:<acme-secret>` 注册的 Agent 属于 acme,只有 acme 与全局 admin 可见、可操作;之后其它租户、部署 Token 都不能再注册这个 `agent_id`。用全局 admin 凭据或部署 Token 注册的 Agent 属于 admin 域(仅全局 admin 可见),租户凭据不能事后"认领"它。绑定只增不删曾是硬伤,现在全局 admin 可以 `GET /api/agents/bindings` 查看、`POST /api/agents/unbind {"agent_id":"..."}` 解除(机器转手、绑错租户时用)。
+- **给租户装机器**要把该租户的凭据写进 Agent 的 `config.json`(`token` 字段),Agent 用它注册才会落到该租户。`GET /api/bootstrap` 对租户身份回显的是它自己的凭据;但若 Relay 配了 `-install-token`,bootstrap 给出的是零参数的一行安装命令(烘焙部署 Token),装出来的 Agent 落在 admin 域、该租户看不到——要归到租户,安装时加 `-Token <租户凭据>`。
+- **无租户的 operator / viewer 不受支持**(`:operator:s`、`:viewer:s` 启动即报错):对象过滤只按租户,无租户的任何角色都会跨租户生效。全局范围只保留 `:admin:s`;租户用户一律写成 `tenant:role:secret`。
+- **启动校验**(配置无效直接拒绝启动):secret 为空、列表里的 secret 含冒号、secret 复用、secret 含空白或控制字符、角色或租户 ID 非法;`-mtls` 没配证书。报错只报凭据标签(如 `acme:operator:***`),不回显 secret。secret 短于 8 字符只告警。
 - 列表里**不允许裸 secret**:含逗号的旧式单 token 会被当成列表,请在升级时更换(启动时会明确报错)。
 - 一个 Relay 是一个信任域。租户隔离隔开的是**同一 Relay 上持凭据的用户之间**;客户之间、不同密级的部门之间需要硬隔离时,请**分别部署 Relay**。完整的信任模型与已知边界见 [SECURITY.md](SECURITY.md)。
 
-`-install-token`(一行安装用的部署 Token)嵌在未鉴权下发的 `/install.ps1` 里,**视同公开**:它只能注册全新的 Agent、以及按 `agent_id` 单机探活,够不上其它任何接口。只在部署窗口开启,用完轮换;面向公网的 Relay 请用 mTLS 注册。
+`-install-token`(一行安装用的部署 Token)嵌在未鉴权下发的 `/install.ps1` 里,**视同公开**:它只能注册全新的 Agent、重连它自己注册过的 Agent,以及按 `agent_id` 单机探活,够不上其它任何接口(也不能挂进别的 Agent 的数据面连接)。只在部署窗口开启,用完轮换;面向公网的 Relay 请用 mTLS 注册。
 
 ---
 

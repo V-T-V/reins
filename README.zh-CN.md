@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-610-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-633-brightgreen)]()
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
@@ -375,15 +375,16 @@ token 格式(向后兼容):
 | `:admin:s1,acme:operator:s2,...` | **多凭据列表**(逗号分隔):每条都必须写全 `[:tenant:]role:secret`,全局 admin 写 `:admin:secret`;列表里的裸 secret 会被拒绝 |
 
 **角色**:
-- `admin` — 全权限(默认,旧 token 等效)
-- `operator` — 可下发任务/管理 Agent,不可 revoke/电源
-- `viewer` — 只读(查看 agents/tasks/metrics,可提交 `monitor` 任务);其余端点默认拒绝
+- `admin` — 全权限(默认,旧 token 等效)。`tenant:admin:s` 是**租户级** admin:admin 动作只对自己租户内的对象有效,写不了全 Relay 共享的更新仓库
+- `operator` — 可下发任务/管理 Agent,不可 revoke/电源/自更新/管理 secret/签发注册令牌
+- `viewer` — 只读(查看 agents/tasks/metrics,可提交 `monitor` 任务);其余端点默认拒绝,且**不能接入 Agent 通道**
+- 无租户的 `:operator:s` / `:viewer:s` 不受支持(启动即报错):全局范围只保留 `:admin:s`
 
-**组织(Organization)**:每个租户一个组织实体,含名称、Agent 配额(`Quota`,0=不限)、启停(`Enabled`,禁用后该租户所有操作被拒)。
+**组织(Organization)**:每个租户一个组织实体,含名称、Agent 配额(`Quota`,0=不限)、启停(`Enabled`,禁用后该租户所有操作被拒;目前没有运行期禁用的 HTTP 接口,停用租户请移除其凭据并重启)。
 
-**身份绑定**:凭据认证只看 secret,租户与角色一律取 Relay 配置里那条凭据的值。持有 acme secret 的人无论出示 `acme:operator:<secret>`、裸 `<secret>` 还是伪造 `x:admin:<secret>`,身份都是 acme/operator——省略或伪造前缀不会提权。
+**身份绑定**:凭据认证只看 secret,租户与角色一律取 Relay 配置里那条凭据的值。持有 acme secret 的人无论出示 `acme:operator:<secret>`、裸 `<secret>` 还是伪造 `x:admin:<secret>`,身份都是 acme/operator——省略或伪造前缀不会提权。secret 为空的条目、列表里含冒号的 secret 在启动时直接拒绝。
 
-**隔离规则**:Agent 归属由**注册它的连接所用凭据**决定并持久化,`acme` 的凭据只能看到、操作归属 acme 的 Agent;其它租户与部署 Token 不能顶替已归属的 agent ID。全局 admin 凭据不受限。
+**隔离规则**:每个 `agent_id` 在**首次注册**时落归属绑定并持久化——租户凭据注册的归该租户,全局 admin 凭据 / 部署 Token / 仅证书注册的归 admin 域(且三者互不通用)。此后只有同一身份能再注册这个 ID:其它租户、部署 Token 不能顶替租户的 Agent,租户凭据也不能"认领" admin 域已接入的 Agent。全局 admin 凭据不受绑定约束,但不能顶掉在线的非 admin 连接;绑定可由全局 admin 经 `GET /api/agents/bindings` / `POST /api/agents/unbind` 查看与解除。Agent 回传的任务结果只接受目标为本 Agent 的任务;未注册的连接发的帧一律丢弃。
 
 **一个 Relay 就是一个信任域。** 租户隔离隔开的是同一 Relay 上持凭据的用户之间;客户之间、不同密级的部门之间需要硬隔离时,请**分别部署 Relay**。完整的信任模型与已知边界见 [SECURITY.md](./SECURITY.md)。
 
@@ -647,7 +648,7 @@ info, _ := c.Sysinfo("agent-1")
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 610(`^func Test` 全仓口径,2026-11-24) |
+| 测试用例 | 633(`^func Test` 全仓口径,2026-11-29) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
