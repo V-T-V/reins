@@ -74,7 +74,7 @@ docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION="$(git describe --t
 cmd(不支持 `$(...)`,版本号直接写;不传则默认 `dev`):
 
 ```bat
-docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION=v4.9.2 -t reins-mcp:latest .
+docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION=v5.0.0 -t reins-mcp:latest .
 ```
 
 - **必须带 `-i`**:stdout 是 MCP 协议通道,`-d` / `-t` 都会让它失效。

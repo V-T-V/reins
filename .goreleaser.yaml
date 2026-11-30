@@ -86,40 +86,40 @@ builds:
 
 archives:
   - id: relay
-    builds: [relay]
+    ids: [relay]
     name_template: >-
       reins-relay_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
     files:
       - deploy/reins-relay.service
       - README.md
       - DEPLOYMENT.md
 
   - id: agent
-    builds: [agent]
+    ids: [agent]
     name_template: >-
       reins-agent_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
   - id: cli
-    builds: [cli]
+    ids: [cli]
     name_template: >-
       reins-cli_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
   - id: mcp
-    builds: [mcp]
+    ids: [mcp]
     name_template: >-
       reins-mcp_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: "checksums.txt"

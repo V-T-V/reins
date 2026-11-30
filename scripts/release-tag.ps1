@@ -53,6 +53,7 @@ $changelog = Join-Path $RepoRoot "CHANGELOG.md"
 $lines = [System.IO.File]::ReadAllLines($changelog)
 $inSection = $false
 $skipLeadBlank = $false
+$inFence = $false
 $body = @()
 foreach ($ln in $lines) {
     if ($ln -match '^## \[未发布\]') {
@@ -64,6 +65,7 @@ foreach ($ln in $lines) {
             $body += ""; $body += "---"; $body += ""
         }
         $inSection = $true
+        $inFence = $false # 每节从围栏外开始
         if ($ln -match '^## \[未发布\]\s*[—-]+\s*(.+?)\s*$' -and $Matches[1].Trim()) {
             $body += "### " + $Matches[1].Trim()
             $skipLeadBlank = $true # 标题后面紧跟的节首空行不再重复
@@ -74,6 +76,10 @@ foreach ($ln in $lines) {
     if ($inSection) {
         if ($skipLeadBlank -and $ln.Trim() -eq "") { $skipLeadBlank = $false; continue }
         $skipLeadBlank = $false
+        # 节内的小标题跟着降一级(### → ####):节标题已降为 ###,小标题不降就与节标题同级。
+        # 代码围栏内的行不动(围栏里以 # 开头的是内容不是标题)。
+        if ($ln -match '^```') { $inFence = -not $inFence }
+        elseif (-not $inFence -and $ln -match '^#{3,5}(\s)') { $ln = '#' + $ln }
         $body += $ln
     }
 }
@@ -118,7 +124,8 @@ $notes += "commit: $commit  |  tag: $Version(annotated)"
 
 $notesFile = Join-Path $ArtifactsDir "RELEASE-NOTES-$Version.md"
 New-Item -ItemType Directory -Force -Path $ArtifactsDir | Out-Null
-# UTF-8 带 BOM:git show tag 时 Windows 侧工具(记事本/类型重定向)不乱码
+# UTF-8 带 BOM:RELEASE-NOTES 是给人看的文件,记事本 / PowerShell 5.1 的 Get-Content 靠 BOM 才按 UTF-8 读。
+# (这份文件不直接喂给 git,见下面 -Apply 分支。)
 [System.IO.File]::WriteAllLines($notesFile, [string[]]$notes, [System.Text.UTF8Encoding]::new($true))
 
 # --- 输出 ---
@@ -128,8 +135,43 @@ $notes | ForEach-Object { Write-Host $_ }
 Write-Host "===========================================================" -ForegroundColor Green
 Write-Host ""
 if ($Apply) {
-    git tag -a $Version -F $notesFile
-    if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] git tag 失败" -ForegroundColor Red; exit 1 }
+    # git tag -F 的两个坑(2026-11-30 打 v5.0.0 首次 -Apply 实测,dry-run 走不到这里所以此前不知道):
+    #   1. -F 把文件字节原样读进 tag message——直接喂上面带 BOM 的 notes 文件,message 会以 U+FEFF
+    #      开头(GBK 控制台里 `git tag -n1` 显示成「锘縭eins」);
+    #   2. 默认 --cleanup=strip 把以 # 开头的行当注释删掉——notes 里的 Markdown 标题(升级须知 /
+    #      各节标题 / 产物校验和)全部丢失,正文首尾相接。
+    # 所以喂给 git 的是「无 BOM + LF 行尾」的副本并显式 --cleanup=verbatim,打完把 tag 对象读回来
+    # 与副本逐字节比对;不一致就删掉刚打的本地 tag 并报错——不带病发布。
+    $gitNotes = Join-Path ([System.IO.Path]::GetTempPath()) "reins-tag-notes-$Version-$PID.txt"
+    [System.IO.File]::WriteAllText($gitNotes, (($notes -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+    git tag -a $Version -F $gitNotes --cleanup=verbatim
+    $tagRc = $LASTEXITCODE
+    $expected = [System.IO.File]::ReadAllBytes($gitNotes)
+    Remove-Item -LiteralPath $gitNotes -ErrorAction SilentlyContinue
+    if ($tagRc -ne 0) { Write-Host "[ERROR] git tag 失败" -ForegroundColor Red; exit 1 }
+
+    # 读回校验:tag 对象 = 头部若干行 + 空行 + message,取第一个空行之后的全部字节与副本比对。
+    # 走 BaseStream 取原始字节——经 PowerShell 管道会按控制台代码页解码,比对就不是字节级的了。
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "git"; $psi.Arguments = "cat-file tag $Version"
+    $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $buf = New-Object System.IO.MemoryStream
+    $proc.StandardOutput.BaseStream.CopyTo($buf)
+    $proc.WaitForExit()
+    $raw = $buf.ToArray()
+    $sep = -1
+    for ($i = 0; $i -lt $raw.Length - 1; $i++) { if ($raw[$i] -eq 10 -and $raw[$i + 1] -eq 10) { $sep = $i; break } }
+    [byte[]]$actual = @()
+    if ($sep -ge 0 -and ($sep + 2) -le ($raw.Length - 1)) { [byte[]]$actual = $raw[($sep + 2)..($raw.Length - 1)] }
+    $same = ($actual.Length -eq $expected.Length) -and
+        ([System.BitConverter]::ToString($actual) -eq [System.BitConverter]::ToString($expected))
+    if (-not $same) {
+        git tag -d $Version | Out-Null
+        Write-Host "[ERROR] tag message 与 release notes 不一致(tag 里 $($actual.Length) 字节 / notes $($expected.Length) 字节)——已删除刚打的本地 tag,什么都没发布。" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[OK] tag message 读回校验通过:与 notes 逐字节一致($($expected.Length) 字节)" -ForegroundColor Green
     Write-Host "[OK] 已打本地 annotated tag: $Version -> $(git rev-parse -q --short $Version)" -ForegroundColor Green
     Write-Host "     未 push。push 由所有者手动执行: git push origin $Version"
 } else {
