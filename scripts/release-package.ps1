@@ -29,6 +29,22 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
+# --- 读刚写出的文件时带重试 ---
+# Windows 上刚写出的 exe / zip 会被杀毒软件的实时扫描短暂占用,此时 Compress-Archive /
+# Get-FileHash 会报「正由另一进程使用」。2026-11-30 打 v5.0.0 时两次都在同一处复现
+# (Copy-Item 之后立刻压缩,扫描还没结束;事后文件可正常读)。等一下再试即可。
+function Invoke-WithFileRetry {
+    param([scriptblock]$Action, [string]$What, [int]$Attempts = 20)
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try { return (& $Action) }
+        catch {
+            if ($i -eq $Attempts) { throw }
+            Write-Host "    [retry] $What ——刚写出的文件仍被其它进程占用(多为杀毒实时扫描),1 秒后重试($i/$Attempts)" -ForegroundColor Yellow
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
 # --- 版本号:参数 > git describe > dev-日期 ---
 if (-not $Version) {
     $Version = git describe --tags --always --dirty 2>$null
@@ -86,8 +102,8 @@ Copy-Item docs\AGENT-SETUP.md $AgentStage\AGENT-SETUP.md
 Write-Host "[5/7] 压缩" -ForegroundColor Green
 $ServerZip = Join-Path $OutDir "reins-server-windows-$Version.zip"
 $AgentZip  = Join-Path $OutDir "reins-agent-windows-$Version.zip"
-Compress-Archive -Path "$ServerStage\*" -DestinationPath $ServerZip -Force
-Compress-Archive -Path "$AgentStage\*"  -DestinationPath $AgentZip  -Force
+Invoke-WithFileRetry { Compress-Archive -Path "$ServerStage\*" -DestinationPath $ServerZip -Force } "压缩 server 包"
+Invoke-WithFileRetry { Compress-Archive -Path "$AgentStage\*"  -DestinationPath $AgentZip  -Force } "压缩 agent 包"
 
 # --- Linux 包(交叉编译;tar 用 scripts/tarpack.go 打包) ---
 # agent 包能力分账(screenshot/guiclick/powershell/power 仅 Windows)见
@@ -135,7 +151,7 @@ Write-Host "[6/7] 生成 SHA256SUMS.txt" -ForegroundColor Green
 $artifacts = Get-ChildItem $OutDir -File | Where-Object { $_.Extension -in ".zip", ".gz" } | Sort-Object Name
 if (-not $artifacts) { Write-Host "[ERROR] 没有可校验的产物" -ForegroundColor Red; exit 1 }
 $sumLines = foreach ($f in $artifacts) {
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLower()
+    $hash = (Invoke-WithFileRetry { (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLower() } "读取 $($f.Name)").Trim()
     "{0}  {1}" -f $hash, $f.Name
 }
 $sumsFile = Join-Path $OutDir "SHA256SUMS.txt"
