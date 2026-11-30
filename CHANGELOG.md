@@ -2,7 +2,7 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
-## [未发布] — 2026-11-30 v5.0.0 发版收尾（发版脚本两处缺陷 + goreleaser 配置迁移 + 版本号同步）
+## [未发布] — 2026-11-30 v5.0.0 发版收尾（发版脚本两处缺陷 + bootstrap / install.ps1 端口推导漏修 + goreleaser 配置迁移 + 版本号同步）
 
 v5.0.0 已于 2026-11-30 发布：tag `v5.0.0` → f17bfde（annotated，message 是由 CHANGELOG 各 `[未发布]` 节生成的发版说明 + 四个交付包的 SHA256），Release「reins 5.0.0」含 22 个包 + 22 个 SBOM + `checksums.txt`，并标记为 Latest。本节记发版当天在发版链路上发现并修掉的问题，以及只能在 tag 之后做的版本号同步——**都不在 v5.0.0 的产物里**。
 
@@ -22,6 +22,16 @@ v5.0.0 已于 2026-11-30 发布：tag `v5.0.0` → f17bfde（annotated，message
 - 临时仓验证：修好的脚本打出的 message 与 notes 逐字节一致（41620 字节 = 降级前的 41587 + 33 个 `#`）；去掉 `--cleanup=verbatim` 的变异体被读回校验拦下（tag 里 39895 字节 / notes 41620 字节），tag 被删除、退出码 1。
 - notes 里节内的小标题跟着降一级（`###` → `####`，代码围栏内的行不动）：节标题已降为 `###`，小标题不降就与节标题同级。v5.0.0 的 tag message 是修复前生成的，小标题与节标题同级；Release 页面正文已按正确层级整理。
 
+### 修复（bootstrap / install.ps1 的端口推导：10-27 漏修的两处）
+
+- 发版冒烟时用 `-addr 127.0.0.1:17790` 启动 v5.0.0 的 Linux Relay，`/api/bootstrap` 给出的 `server_url` 是 `http://<本机 IP>:127.0.0.1:17790`。原因：`handleBootstrap` 与 `/install.ps1` 烘焙的兜底分支（`externalURLs`）各写了一遍 `strings.TrimPrefix(cfg.Addr, ":")` 取端口，只认 `:7780` 形态。同一个 bug 10-27 在启动横幅上冒烟逮住过一次，当时加了 `addrPort`（`relay/quickstart.go`）并配了测试，但同款的另外两处没有一起改。
+- 修法：两处改用已有的 `addrPort`。`":7780"`、`"127.0.0.1:7780"`、`"0.0.0.0:9000"`、`"[::]:7780"`、`"localhost:17890"` 都取对端口。
+- 测试（先红后绿）：`TestBootstrapListenAddrForms`（5 种写法 × server_url / relay_url，经真实 HTTP）与 `TestInstallScriptHostlessRequestUsesListenPort`（3 种写法 × 两个 URL，不带 Host 的请求）。修复前带主机名的写法全部报「不是合法 URL」或端口不对，`":7780"` 对照通过；修复后全绿。测试 639 → 641。
+- 影响：默认的 `-addr :7780`、容器镜像、compose、systemd 单元、Helm 都不受影响；受影响的是 `-addr` 带主机名又没配 `-external-url` 的部署——DEPLOYMENT.md「方式 B」里的 `-addr 127.0.0.1:7780` 就是这种写法。
+- DEPLOYMENT.md 随修复更正两处：
+  - 第 6 节（Nginx + HTTPS）补上 `-external-url https://your-domain.com/rmm`。nginx 以 `/rmm/` 前缀反代，转发给 Relay 的请求只带主机名、不带前缀——不配这个参数时，bootstrap 的一行安装命令与 `/install.ps1` 烘焙出来的地址都不是对外可达的那个。文档此前完全没有提到这个参数。
+  - 「方式 B」里 `curl /healthz` 的预期输出：不带凭据时是 `{"status":"ok"}`；原文写的 `{"relay":"ok","store":"ok"}` 是带凭据时的形状。
+
 ### goreleaser 配置迁移 + CI 预检
 
 - `.goreleaser.yaml`：`archives[].builds` → `ids`，`format_overrides[].format` → `formats`。goreleaser v2.20.3 已把这两个属性标记为 deprecated：`release` 只告警、照常构建（v5.0.0 的 Release 工作流就是这样跑过的，产物不受影响），`check` 则直接失败。
@@ -36,11 +46,11 @@ v5.0.0 已于 2026-11-30 发布：tag `v5.0.0` → f17bfde（annotated，message
 
 - **镜像包是私有的**：Release 工作流把 `ghcr.io/v-t-v/reins-relay` / `reins-agent` 推到 ghcr.io，但两个 package 的可见性是 Private——匿名读清单 403（对照：公开 package 匿名 200），`docker pull` 需要登录和读权限。要公开须所有者在 GitHub Packages 设置里改可见性。Release 正文因此不列镜像。
 - `deploy/helm/reins/values.yaml` 的默认镜像是 `ghcr.io/qiushichang/reins-relay:2.2.0`（chart 版本 2.2.0）——改名前的旧地址，早已失效。
-- `GET /api/bootstrap` 的兜底分支用 `strings.TrimPrefix(cfg.Addr, ":")` 取端口，`-addr` 带主机名时（如 DEPLOYMENT.md 里 nginx 反代一节的 `-addr 127.0.0.1:7780`）拼出的 `server_url` 是 `http://<本机 IP>:127.0.0.1:7780`。v4.2（2026-07-31）起就有，与本次加固无关；默认的 `-addr :7780`、容器镜像、compose、systemd 单元、Helm 都不受影响。
 
 ### 验证
 
 - `scripts/check-docs.sh` 通过；`goreleaser check`（v2.20.3）通过；`.github/workflows/ci.yml` 与 `.goreleaser.yaml` 可解析；`release-tag.ps1` 通过 PowerShell 语法解析，并在临时仓里跑过上面两组对照。
+- bootstrap / install.ps1 修复：`go test ./... -count=1` 14 包全绿；`check-docs.sh` 四项 ok（README 徽章 641）。
 
 ## [v5.0.0] — 2026-11-30 租户隔离加固(凭据绑定身份 + 对象级授权)+ MCP Server 镜像;含 v4.9.2 之后的全部轮次(11-13 ~ 11-29)
 

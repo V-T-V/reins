@@ -88,11 +88,12 @@ func (r *Relay) handleBootstrap(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// 优先级 2/3:host/port 查询参数 + 自动检测
+	// 端口用 addrPort 取,-addr 带 host 时也算对。此前这里和 install.ps1 的兜底分支各写了一遍
+	// TrimPrefix(Addr, ":"),只认 ":7780" 形态——10-27 给启动横幅修同款 bug 时漏了这两处,
+	// `-addr 127.0.0.1:7780`(DEPLOYMENT.md 反代一节的写法)拼出 http://<ip>:127.0.0.1:7780
+	// (2026-11-30 发版冒烟逮住)。
 	host := getLocalIP()
-	port := strings.TrimPrefix(r.cfg.Addr, ":")
-	if port == "" {
-		port = "7780"
-	}
+	port := addrPort(r.cfg.Addr)
 	if q := req.URL.Query().Get("host"); q != "" {
 		host = q
 	}

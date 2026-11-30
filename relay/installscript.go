@@ -42,14 +42,10 @@ func (r *Relay) externalURLs(req *http.Request) (serverURL, relayURL string) {
 	if req.Header.Get("X-Forwarded-Proto") == "https" || req.TLS != nil {
 		scheme = "https"
 	}
-	// Host 为空时兜底:本机 IP + 监听端口(Addr 形如 ":7780")
+	// Host 为空时兜底:本机 IP + 监听端口(addrPort:带 host 的 -addr 也取对端口,同 bootstrap)
 	host := req.Host
 	if host == "" {
-		port := strings.TrimPrefix(r.cfg.Addr, ":")
-		if port == "" {
-			port = "7780"
-		}
-		host = getLocalIP() + ":" + port
+		host = getLocalIP() + ":" + addrPort(r.cfg.Addr)
 	}
 	wsScheme := "ws"
 	if scheme == "https" {

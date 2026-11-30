@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -213,5 +214,65 @@ func TestBootstrapExternalURL(t *testing.T) {
 	}
 	if strings.Contains(info.OneLineCmd, "IGNORED") || strings.Contains(info.OneLineCmd, "9999") {
 		t.Errorf("ExternalURL 模式应忽略 host/port 参数,得到 %s", info.OneLineCmd)
+	}
+}
+
+// TestBootstrapListenAddrForms 未配 ExternalURL 时,server_url / relay_url 的端口取自 -addr,
+// 三种写法(":7780" / "127.0.0.1:7780" / "[::]:7780")都要取对。
+//
+// 2026-11-30 发版冒烟逮住:Relay 以 `-addr 127.0.0.1:17790` 启动,bootstrap 给出的
+// server_url 是 http://<ip>:127.0.0.1:17790——这里用 TrimPrefix(Addr, ":") 取端口,只认 ":7780"
+// 形态。10-27 启动横幅的同款 bug 已修(addrPort),这一处漏了。
+// host 用 ?host= 钉死,断言只盯「URL 合法 + host 与端口正确」。
+func TestBootstrapListenAddrForms(t *testing.T) {
+	cases := map[string]string{
+		":7780":           "7780",
+		"127.0.0.1:7780":  "7780",
+		"0.0.0.0:9000":    "9000",
+		"[::]:7780":       "7780",
+		"localhost:17890": "17890",
+	}
+	for addr, wantPort := range cases {
+		r := &Relay{
+			cfg:     Config{Addr: addr, Token: "tk-bootstrap-port-123456"},
+			agents:  NewRegistry(),
+			console: NewEventBus(),
+			policy:  DefaultCommandPolicy(),
+			store:   NewMemoryStore(),
+		}
+		mux := http.NewServeMux()
+		r.registerHTTP(mux)
+		srv := httptest.NewServer(mux)
+
+		req, _ := http.NewRequest("GET", srv.URL+"/api/bootstrap?host=10.9.8.7", nil)
+		req.Header.Set("Authorization", "Bearer tk-bootstrap-port-123456")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		var info bootstrapInfo
+		decodeErr := json.NewDecoder(resp.Body).Decode(&info)
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("addr %q: status = %d, want 200", addr, resp.StatusCode)
+			continue
+		}
+		if decodeErr != nil {
+			t.Errorf("addr %q: 响应不是合法 JSON: %v", addr, decodeErr)
+			continue
+		}
+
+		for name, raw := range map[string]string{"server_url": info.ServerURL, "relay_url": info.RelayURL} {
+			u, err := url.Parse(raw)
+			if err != nil {
+				t.Errorf("addr %q: %s %q 不是合法 URL: %v", addr, name, raw, err)
+				continue
+			}
+			if u.Hostname() != "10.9.8.7" || u.Port() != wantPort {
+				t.Errorf("addr %q: %s = %q, want host 10.9.8.7 port %s", addr, name, raw, wantPort)
+			}
+		}
 	}
 }

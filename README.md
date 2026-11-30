@@ -7,7 +7,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-639-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
@@ -208,8 +208,8 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 268 / 33,700+ (non-test Go, `wc -l`, measured 2026-11-29) |
-| Tests / benchmarks | 639 / 35 (`^func Test` / `^func Benchmark`, measured 2026-11-29) |
+| Go files / LOC | 269 / 34,300+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-11-30) |
+| Tests / benchmarks | 641 / 35 (`^func Test` / `^func Benchmark`, measured 2026-11-30) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
