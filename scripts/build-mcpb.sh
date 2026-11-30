@@ -102,7 +102,7 @@ EOF
 # 冒烟只打 x64 一个包;全量打两个架构
 ARCHES="x64 arm64"
 [ "$MODE" = "--smoke" ] && ARCHES="x64"
-echo "[mcpb] version=$VERSION mode=${MODE#-} arches=$(echo $ARCHES) out=$OUT"
+echo "[mcpb] version=$VERSION mode=${MODE#--} arches=$(echo $ARCHES) out=$OUT"
 
 for arch in $ARCHES; do
   EXT="$WORK/$arch"
