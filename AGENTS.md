@@ -131,6 +131,7 @@ reins/
 ├── deploy/             # 部署配置(Helm/OpenAPI/systemd)
 ├── Dockerfile.relay    # Relay Docker 镜像
 ├── Dockerfile.agent    # Agent Docker 镜像
+├── Dockerfile.mcp      # MCP Server Docker 镜像(stdio;CI 的 docker-mcp 任务对镜像跑 introspection 检查)
 ├── .goreleaser.yaml    # 跨平台发布
 ├── .golangci.yml       # 代码检查
 ├── .github/workflows/  # CI/CD

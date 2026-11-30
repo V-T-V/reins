@@ -16,3 +16,21 @@ MANUAL.html
 reins-windows.zip
 reins-nginx-deploy.tar.gz
 build-relay.bat
+# 本地产物与测试用大文件:三个 Dockerfile 的 Go 构建与 go:embed(relay/web、console/web)
+# 都用不到;不排除的话本机构建上下文会多出 GB 级的 *.bin / dist / deploy-out
+*.bin
+*.test.exe
+dist/
+deploy-out/
+dl/
+.zcode/
+# 本机凭据与配置:构建上下文会整体发给 Docker daemon(用远程 builder 即外发),不该带上。
+# 递归匹配——与 .gitignore 里列为「本地配置(含 token/key,不入库)」的几类对齐;Go 构建与
+# go:embed 都不读它们
+.env
+**/.env
+**/.env.*
+config.json
+**/*.local.json
+**/*.pem
+**/*.key

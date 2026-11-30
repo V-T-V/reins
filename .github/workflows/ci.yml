@@ -56,6 +56,37 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
 
+  # MCP Server 镜像:构建 + introspection 检查
+  #
+  # Dockerfile.mcp 产出的是 MCP 目录站点收录时运行的形态——它们要求镜像
+  # 「能启动并响应 introspection 请求」。这里对着真实构建出的镜像断言这一点,
+  # 而只交叉编译二进制是不够的:基础镜像拉取、apk 源、ENTRYPOINT、非 root 下的
+  # stdio 行为都在覆盖范围内。输入与期望见 e2e/mcp-image/。
+  docker-mcp:
+    runs-on: ubuntu-latest
+    needs: build-test
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MCP server image
+        run: docker build -f Dockerfile.mcp -t reins-mcp:ci .
+      - name: Introspection check (no Relay configured)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # stdin 关闭后容器必须自行退出;超时即视为挂起(-k:TERM 被无视 5 秒后 KILL)。
+          # --network none:introspection 不需要网络,结果不依赖 runner 的网络环境。
+          rc=0
+          timeout -k 5 30 docker run -i --rm --network none reins-mcp:ci \
+            < e2e/mcp-image/introspect.jsonl > out.jsonl 2> stderr.log || rc=$?
+          # 无论成败都把现场打出来:此前 set -e 在 docker run 非零退出时直接终止,两份输出文件都不打印
+          echo "stdout lines: $(grep -c '' out.jsonl)"
+          echo "--- container stdout ---"; cat out.jsonl
+          echo "--- container stderr ---"; cat stderr.log
+          if [ "$rc" -ne 0 ]; then echo "docker run 以 $rc 退出(124 = 超时)"; exit "$rc"; fi
+          # 断言脚本不依赖第三方包;本地可用同一份脚本对二进制的会话输出做同样检查
+          node e2e/mcp-image/check.cjs out.jsonl stderr.log
+
   # 交叉编译验证(确保多平台可构建)
   cross-compile:
     runs-on: ubuntu-latest
