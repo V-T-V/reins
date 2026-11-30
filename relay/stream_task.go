@@ -29,7 +29,8 @@ import (
 //	event: task_result
 //	data: {"task_id":"...","success":true,"stdout":"..."}
 func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	req, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
@@ -45,6 +46,19 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	if !proto.IsValidTaskType(task.Type) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("未知任务类型: %s", task.Type)))
 		return
+	}
+	// 2026 租户加固:目标 Agent 归属校验(与 POST /api/tasks 同一道闸)
+	if !r.requireAgentAccess(w, id, task.AgentID) {
+		return
+	}
+	if !r.requireTaskTypeRole(w, id, task.Type) {
+		return
+	}
+	if r.store != nil {
+		if existing, _ := r.store.GetTask(task.TaskID); existing != nil {
+			writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+			return
+		}
 	}
 
 	// 策略校验
@@ -79,7 +93,7 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	// 持久化
 	now := time.Now().UnixMilli()
 	if r.store != nil {
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now})
+		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
 	}
 
 	// 投递
@@ -121,13 +135,13 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			if !ok {
 				return
 			}
-			// 只推当前 task 的事件
-			// 从 Payload 解析 task_id
+			// 只推当前 task 的事件,且上报者必须是该任务的目标 Agent:
+			// 只按 task_id 匹配的话,别人(别的连接)伪造的同 ID 事件会直接终止受害者的流。
 			var p struct {
 				TaskID string `json:"task_id"`
 			}
 			json.Unmarshal(ev.Payload, &p)
-			if p.TaskID != task.TaskID {
+			if p.TaskID != task.TaskID || ev.AgentID != task.AgentID {
 				continue
 			}
 			// 推送

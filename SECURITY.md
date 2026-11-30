@@ -46,12 +46,90 @@ Binaries are built by GitHub Actions from the tagged commit (`.github/workflows/
 
 - Agents connect **outbound only** (reverse WebSocket); no inbound ports are required on managed hosts.
 - Optional **mTLS** with a built-in CA; per-device client certificates; CRL-based revocation (`POST /api/agents/revoke`).
-- Command policy enforced on both Relay and Agent (including offline-cached tasks — a blacklisted command targeted at an offline agent is rejected at submission with 403, never cached for later delivery).
-- Multi-tenant RBAC tokens (`tenant:role:secret`) with organization enable/quota enforcement (fail-closed).
-- Append-only **hash-chained audit log** with SIEM export (CEF/Syslog/JSON) and session recording (asciinema v2).
-- Secrets are reference-based with TTL and one-time semantics; secret values are never written to the audit log.
+- **A credential always maps to one server-side identity.** The Relay compares only the secret; the tenant and role come from the Relay's own configuration entry, never from what the caller claims (see [Credentials](#credentials-and-identity)).
+- **Object-level tenant isolation.** Every agent ID is bound the first time it registers — to the tenant whose credential registered it, or to an admin-domain class (global admin credential / deployment token / certificate-only) — and the binding is persisted. Agents, tasks, batches, DAGs, cron rules, scripts, secrets, audit records and the live event stream are scoped to that ownership on read, write and subscribe paths. Writes keyed by a caller-chosen ID (cancelling or resubmitting a task, agent result frames) are checked against the stored record, not against what the request says.
+- **Roles are enforced, not advisory.** `viewer` is read-only by default-deny and cannot connect to the agent channel at all; admin-only operations (revocation, power, self-update, secret management, enrollment tokens) cannot be reached through side endpoints — the power/update gate applies to every path that creates a task (single, sync/async batch, DAG nodes, cron, streaming, script library).
+- Command policy enforced on both Relay and Agent (including offline-queued tasks — a blacklisted command targeted at an offline agent is rejected at submission with 403, never queued for later delivery). The script library passes through the same policy.
+- Append-only **hash-chained audit log** with SIEM export (CEF/Syslog/JSON) and session recording (asciinema v2). The chain continues across Relay restarts. See [Known limits](#known-limits) for what it cannot detect.
+- Secrets are a short-lived store (`POST`/`GET`/`DELETE /api/secrets`) with TTL and one-time semantics, scoped to the creator's tenant; secret values are never written to the audit log. Tasks do **not** resolve secret references — there is no `secret_ref` substitution anywhere in Relay or Agent.
 
-Known limits (documented, by design): the default command blacklist is best-effort — strict environments should enable allow-only mode (`-policy-allow` on the relay, `policy_allow` in agent config). See [README.zh-CN.md](./README.zh-CN.md#安全与负责任使用).
+## Trust model
+
+**One Relay is one trust domain.** Whoever operates the Relay (holds its configuration and data directory) is trusted for everything on it. Tenant isolation keeps *credentialed users* of a shared Relay apart from each other; it is not a hard boundary between mutually untrusting parties. To separate customers, departments with different clearance levels, or production from everything else, **deploy separate Relays**.
+
+### Credentials and identity
+
+The Relay's `-token` (or `REINS_RELAY_TOKEN`) holds one credential or a comma-separated list:
+
+| Form | Meaning |
+|---|---|
+| `secret` (no comma in the setting) | a single global **admin** credential — the legacy format, unchanged |
+| `tenant:role:secret` (no comma in the setting) | a single credential bound to that tenant and role |
+| `:admin:s1,acme:operator:s2,globex:viewer:s3` | a list. **Every entry must be written in full**; the global admin entry is `:admin:secret` |
+
+- The secret is the only thing that authenticates. Callers may present `s2`, `acme:operator:s2` or even `victim:admin:s2` — the identity is always the Relay's entry for `s2` (here `acme` / `operator`). Dropping or forging the prefix grants nothing.
+- Listing a bare secret among comma-separated entries is rejected at startup: it is indistinguishable from a legacy single token that happens to contain a comma being split in two.
+- Also rejected at startup: an **empty secret** (`:admin:` — presented as `x:y:` its secret segment is empty too and would compare equal to every such presentation), a **tenant-less `operator`/`viewer`** (`:operator:s` — object filtering is by tenant, so a tenant-less role of any kind would act across all tenants), a secret that **contains `:`** inside a list (it could never be presented bare), a secret containing whitespace or control characters, and a duplicate secret. The startup error names the offending entry by label (`acme:operator:***`) and never prints a secret.
+- Configuration is validated before the Relay starts listening: `-mtls` without `-tls-cert`/`-tls-key` is refused instead of silently falling back to plain HTTP.
+- Organizations for every tenant in the list are provisioned at startup. To remove a tenant, remove its credential and restart. (There is currently no runtime API for disabling an organization; `SetOrgEnabled` exists in the tenant manager but is not exposed over HTTP.)
+- Bearer header and the same-origin `reins_token` cookie go through the same authentication and the same authorization. There is no client that yields a different role for the same credential.
+
+### Roles
+
+| Role | Can | Cannot |
+|---|---|---|
+| global `admin` (bare secret or `:admin:s`) | everything | — |
+| tenant admin (`tenant:admin:s`) | every admin action **within its own tenant's objects**; read tenant-scoped secrets | touch other tenants' agents/tasks/secrets; write the Relay-wide update repository (`POST /api/updates/upload`); enumerate or remove agent bindings |
+| `operator` | run tasks, shells, transfers, tunnels, scripts, cron, DAG/batch; read secrets scoped to its tenant | revoke agents, power operations, self-update, manage secrets, mint enrollment tokens, unbind agents |
+| `viewer` | read-only endpoints; submit `monitor` tasks | everything else, by default-deny (a new endpoint is invisible to `viewer` until explicitly allow-listed). A `viewer` credential is refused at the `/agent` WebSocket handshake — registering an agent, reporting results and pushing terminal output are all writes. |
+
+`sysinfo`, `service` and `proc` in the CLI are wrappers over PowerShell tasks, so they are not available to `viewer`: the Relay cannot tell "list services" from an arbitrary command.
+
+### Agent ownership
+
+- Every agent ID is bound the **first time it registers** and the binding is persisted (`agent_tenants`), as soon as the configuration contains at least one tenant credential. A single-admin deployment writes no bindings (behaviour unchanged). Tags an agent reports about itself (including a `tenant` tag) are display data and never authorize anything.
+- A connection may register an ID only if its identity equals the binding: the same tenant for tenant credentials; the same credential class for the admin domain (an ID registered by the global admin credential cannot be taken over by the deployment token, and vice versa). A tenant credential cannot claim an ID that is already registered in the admin domain.
+- The **global admin credential is not bound** — but it cannot displace a non-admin connection that is currently online for that ID, and registering a tenant's agent while it is offline does not change ownership: the tenant still sees and addresses its agent.
+- Result frames (`task_result`, `task_ack`, `task_nack`, `task_progress`) are accepted only for tasks whose stored target is the reporting connection's agent. Heartbeats apply only to the registered agent. Frames sent before `register` are dropped.
+- Data-plane connections (`/agent?data=N`) must present the same credential class and tenant as the agent's main connection; otherwise they are not attached to the agent's transfer pool.
+- Tasks queued for an offline agent are only ever dispatched over a connection of the same tenant (enforced centrally in the dispatch path).
+- Bindings have a management exit for the global admin: `GET /api/agents/bindings` lists them, `POST /api/agents/unbind` removes one (the ID is then "never seen" again and the next registration re-binds it).
+- In mTLS mode the certificate authenticates the agent ID; the tenant still comes from a credential presented alongside it (certificates carry no tenant). A certificate-only registration binds the ID to the certificate-only class.
+
+### Deployment token (`-install-token`)
+
+`/install.ps1` is served without authentication and embeds this token, so **treat it as public**. It can:
+
+- register **new** agent IDs (they land in the admin domain, bound to the deployment-token class), and reconnect agents it registered before, and
+- answer "is agent X online" for one ID at a time (`GET /api/agents?agent_id=X`) — nothing more: no listing, no hostnames, tags or capabilities.
+
+It reaches no other endpoint, cannot register an ID bound to another class or tenant, and cannot attach itself to another agent's transfer pool. Enable it for a deployment window and rotate it; on internet-facing Relays prefer mTLS enrollment.
+
+### Other surfaces
+
+- `/metrics` accepts the dedicated `-metrics-token` or the global admin credential; tenant credentials cannot scrape Relay-wide metrics.
+- `GET /api/bootstrap` echoes only the caller's own credential. It never returns the credential list.
+- Startup and structured logs never contain credentials: the configuration type redacts itself for `slog`, the startup banner prints no fragment of the token, and startup errors about invalid credentials print labels only. (`-h` still prints defaults taken from environment variables — do not put real credentials in the environment of a shell you log.)
+- Update packages: `version` is restricted to `[A-Za-z0-9._-]` on upload and download, so an update can no longer be written to or read from outside the repository directory; uploading requires the **global** admin credential.
+
+## Known limits
+
+These are deliberate or documented trade-offs, not oversights:
+
+- **Not a hard multi-tenant boundary.** All tenants on a Relay share one process, one command policy, one update repository (writes are global-admin only) and Relay-wide aggregate counters. The Relay operator can do anything. Use separate Relays for hard separation.
+- **Non-mTLS mode:** the credential on each agent *is* that agent's identity. Anyone holding a credential that is valid on the Relay can register agents within its scope.
+- **Deployment token = public registration** for new agent IDs in non-mTLS mode (see above).
+- **`-mtls` requires the Relay to terminate TLS itself.** Do not put a TLS-terminating reverse proxy in front of an `-mtls` Relay; client certificates must reach the Relay.
+- **Offline-queued tasks have no expiry.** They run when the agent reconnects — possibly much later. Cancel them explicitly if that is not what you want.
+- **Upgrade window.** An agent that was registered before tenant bindings existed stays unbound until it reconnects once; until then a tenant credential can still register that ID. Admin-domain agents get their binding on their first reconnect after the upgrade.
+- **The audit chain has no external anchor.** It detects edits to a record, deletion/insertion/reordering in the middle of the file, truncation without a restart and a torn tail. It cannot detect: the tail being cut and the Relay restarted, a forged self-consistent tail written before a restart, or the whole file being replaced or rolled back. Export the latest hash to a system you trust separately.
+- **IDs are not secrets.** Agent IDs are `agent-<hostname>-<8 hex>` and task IDs are chosen by clients (the CLI and SDK derive them from timestamps). Authorization never depends on keeping an ID unknown — it is checked against stored ownership — but IDs do show up in listings, audit records and events visible to the same tenant.
+- **Events.** Tenant subscribers only receive events for agents bound to their tenant; events without an agent ID are not delivered to tenants (the Relay no longer produces any in normal operation).
+- **Not exposed over HTTP yet:** disabling an organization at runtime (`SetOrgEnabled` exists but has no endpoint). To stop a tenant, remove its credential and restart.
+- **Readable by every authenticated identity, including `viewer`:** the update repository listing and download endpoints (`GET /api/updates`, `/latest`, `/download`), `/api/version`, `/api/tools` and Relay-wide aggregate counters in `/api/metrics` and `/healthz` (only `agents_online` / `agents` are per-tenant).
+- **Debug surfaces:** `-debug-pprof` serves pprof without authentication; `-h` prints flag defaults taken from environment variables.
+- **Windows:** tenant IDs are case-sensitive but NTFS directories are not, so tenants `Acme` and `acme` would share a script-library namespace. Use lowercase tenant IDs.
+- The default command blacklist is best-effort — strict environments should enable allow-only mode (`-policy-allow` on the relay, `policy_allow` in agent config). See [README.zh-CN.md](./README.zh-CN.md#安全与负责任使用).
 
 ## Responsible use
 

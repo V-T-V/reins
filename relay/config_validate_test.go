@@ -32,10 +32,15 @@ func TestRelayConfigValidateMTLSWithCert(t *testing.T) {
 	}
 }
 
+// TestRelayConfigValidateShortToken 短 secret 只告警、不阻断启动(旧部署的短 token 不该因一条
+// "建议 ≥8 字符"就起不来);长度建议按每条 secret 计,由 weakSecrets 在启动时点名。
 func TestRelayConfigValidateShortToken(t *testing.T) {
 	c := Config{Addr: ":7780", Token: "abc"}
-	if err := c.Validate(); err == nil {
-		t.Error("token < 8 字符应报错")
+	if err := c.Validate(); err != nil {
+		t.Errorf("短 secret 不应阻断启动: %v", err)
+	}
+	if got := c.weakSecrets(); len(got) != 1 || got[0] != "admin:***" {
+		t.Errorf("短 secret 应被 weakSecrets 点名(不回显 secret),得到 %v", got)
 	}
 }
 

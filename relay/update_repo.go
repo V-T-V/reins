@@ -141,12 +141,32 @@ func (r *UpdateRepo) readSHA(version string) string {
 	return strings.TrimSpace(string(data))
 }
 
+// validVersion 版本号白名单:字母数字与 `. _ -`,1..64 字符,不以 `.` 开头、不含 `..`。
+// version 直接拼进落盘路径:此前 `?version=..\..\x` 能把 .exe 写到仓库目录之外——包括公开下发、
+// 被 install.ps1 无校验下载并装成服务的 /dl/reins-agent.exe;下载端点同理可读主机上任意 .exe。
+func validVersion(v string) bool {
+	if v == "" || len(v) > 64 || v[0] == '.' || strings.Contains(v, "..") {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		allowed := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+		if !allowed {
+			return false
+		}
+	}
+	return true
+}
+
 // Save 保存上传的二进制 + 计算 SHA256。
 // 返回 (version, sha256, error)。显式 dev 版本拒收(未版本化构建推上生产
 // = 版本比较/防降级全部失效,线上实测就有 agent 跑在 dev 上)。
 func (r *UpdateRepo) Save(version string, reader io.Reader) (string, string, error) {
 	if version == "" {
 		version = "v" + time.Now().Format("20060102-150405")
+	}
+	if !validVersion(version) {
+		return "", "", fmt.Errorf("非法的版本号 %q(仅允许字母数字与 . _ -,且不以 . 开头)", version)
 	}
 	if version == "dev" {
 		return "", "", fmt.Errorf("拒绝 dev 版本(未注入版本号的构建):用 -ldflags -X main.version=vX.Y.Z 构建或显式传有意义版本")
@@ -174,6 +194,9 @@ func (r *UpdateRepo) Save(version string, reader io.Reader) (string, string, err
 
 // BinPath 返回指定版本二进制的完整路径。
 func (r *UpdateRepo) BinPath(version string) string {
+	if !validVersion(version) {
+		return ""
+	}
 	// 尝试 .exe 和 .agent
 	for _, ext := range []string{".exe", ".agent"} {
 		p := filepath.Join(r.dir, version+ext)
@@ -200,8 +223,11 @@ func (r *Relay) handleUpdateList(w http.ResponseWriter, req *http.Request) {
 
 // handleUpdateUpload POST /api/updates/upload?version=v1.2.0 —— 上传新版本二进制。
 // body = 原始二进制(stream-through 落盘 + SHA256)。
+// 路由上是 RequireGlobalAdmin("update.push"):更新仓库是全 Relay 共享的,上传的二进制会被
+// 所有租户开了 auto_update 的 Agent 拉取——租户级 admin 不应能向里写。
 func (r *Relay) handleUpdateUpload(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	req, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
@@ -212,11 +238,11 @@ func (r *Relay) handleUpdateUpload(w http.ResponseWriter, req *http.Request) {
 	version := req.URL.Query().Get("version")
 	savedVersion, sha, err := r.updateRepo.Save(version, req.Body)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("保存失败: %w", err)))
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("保存失败: %w", err)))
 		return
 	}
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "agent_version_uploaded", Detail: savedVersion + " sha=" + sha[:16]})
+		r.audit.Log(AuditEntry{Event: "agent_version_uploaded", Operator: id.auditLabel(), Detail: savedVersion + " sha=" + sha[:16], Tenant: id.Tenant})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": savedVersion,
@@ -322,7 +348,8 @@ func (r *Relay) handleUpdateDownload(w http.ResponseWriter, req *http.Request) {
 //     (2026-08-18 实测:v4.5.1 推送连续 context deadline exceeded)。
 //   - inline(遗留): 从仓库读二进制 base64 内联(仅适合小体积/低延迟链路)。
 func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	req, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
@@ -341,6 +368,10 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 	}
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, errMap(err))
+		return
+	}
+	// 2026 租户加固:自更新替换目标机二进制——目标 Agent 归属校验
+	if !r.requireAgentAccess(w, id, body.AgentID) {
 		return
 	}
 	if body.Mode == "" {
@@ -419,14 +450,14 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 	}
 	if r.store != nil {
 		now := time.Now().UnixMilli()
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now})
+		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
 	}
 	if err := r.dispatchTask(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("下发 update 任务失败: %w", err)))
 		return
 	}
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "agent_update_triggered", AgentID: body.AgentID, TaskID: taskID, Detail: body.Version})
+		r.audit.Log(AuditEntry{Event: "agent_update_triggered", AgentID: body.AgentID, TaskID: taskID, Operator: id.auditLabel(), Detail: body.Version, Tenant: id.Tenant})
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"agent_id":    body.AgentID,
