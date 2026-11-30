@@ -66,6 +66,17 @@ jobs:
           version: latest
           args: check
 
+      - name: MCPB bundle smoke
+        # reins-mcp 的 .mcpb 安装包(Claude Desktop 一键安装;官方 MCP Registry 与 Smithery 只认这个格式)。
+        # 用 release.yml 同一条脚本打一个 x64 包,解包后拿 e2e/mcp-image/introspect.jsonl 跑包里的
+        # linux 二进制,再把生成的 server.json 交给官方校验器——打包坏了或对方规范变了,在 PR 上
+        # 就红,而不是发版时才发现。校验不需要登录。
+        run: |
+          set -euo pipefail
+          scripts/build-mcpb.sh 0.0.0-ci build/mcpb --smoke
+          go run github.com/modelcontextprotocol/registry/cmd/publisher@latest validate \
+            build/mcpb/reins-mcp-0.0.0-ci.server.json
+
   # MCP Server 镜像:构建 + introspection 检查
   #
   # Dockerfile.mcp 产出的是 MCP 目录站点收录时运行的形态——它们要求镜像
