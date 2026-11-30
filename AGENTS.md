@@ -2,7 +2,7 @@
 
 ## 项目内容(What)
 
-Go 实现的**企业级零信任远程访问平台**(v4.9.2)——通过反向 WebSocket 中继,让 CLI / Web 控制台远程驱动 Agent 执行全维度运维操作。对标 Teleport / Tailscale。
+Go 实现的**企业级零信任远程访问平台**(v5.0.0)——通过反向 WebSocket 中继,让 CLI / Web 控制台远程驱动 Agent 执行全维度运维操作。对标 Teleport / Tailscale。
 
 ### 三组件架构
 
@@ -59,7 +59,7 @@ SDK (Go client)                ├ bbolt/Redis 持久化                  ├ sc
 3. **PowerShell 为 Windows 核心执行器**:-EncodedCommand(UTF16LE),命令策略黑名单 + Agent 侧二次校验。
 4. **bbolt 单文件为默认持久化**:Redis 后端可选(TaskStore interface 切换)。
 
-## 项目结构(v4.9.2)
+## 项目结构(v5.0.0)
 
 ```
 reins/
@@ -138,9 +138,11 @@ reins/
 └── Makefile            # 世界级构建系统(15 targets)
 ```
 
-## 指标(v4.9.2,2026-11-24 租户隔离加固口径刷新)
+## 指标(v5.0.0,2026-11-24 租户隔离加固口径刷新)
 
-> v4.9.2 tag 后的未发布轮次(2026-11-13 UI 打磨+打包分发+发布纪律 / 11-14 性能优化轮 / 11-16 死码收口 / 11-17 F5 批 C+verify 技能 / 11-18 本轮)账目见 CHANGELOG.md 各 `[未发布]` 节;下一版候选 v5.0.0(产物已预打包于 dist/release/v5.0.0/,tag 未打)。
+> v5.0.0 已于 2026-11-30 发布(tag `v5.0.0` → f17bfde;Release 含 22 个包 + SBOM,校验用 `checksums.txt`)。v4.9.2 → v5.0.0 之间的各轮(2026-11-13 UI 打磨+打包分发+发布纪律 / 11-14 性能优化轮 / 11-16 死码收口 / 11-17 F5 批 C+verify 技能 / 11-18 债务收口 / 11-24 与 11-29 租户隔离两轮加固 / 11-29 MCP 镜像)账目见 CHANGELOG.md 的 `[v5.0.0]` 节;发版当天的收尾(发版脚本两处缺陷、goreleaser 配置迁移)见其上的 `[未发布]` 节。
+>
+> ⚠ **镜像包是私有的(2026-11-30 实测)**:Release 工作流会把 `ghcr.io/v-t-v/reins-relay` / `reins-agent` 推到 ghcr.io,但这两个 package 的可见性是 Private——匿名读清单 403(对照:公开 package 匿名 200),`docker pull` 需要登录且有读权限。对外文案不要写「docker pull ghcr.io/v-t-v/…」;要公开须所有者在 GitHub Packages 设置里改可见性,`deploy/helm/reins/values.yaml` 的默认镜像(`ghcr.io/qiushichang/…:2.2.0`)更是早已失效。
 
 | 项目 | 数值 |
 |------|------|
@@ -157,7 +159,7 @@ reins/
 
 ---
 
-## 模块完成度(v4.9.2)
+## 模块完成度(v5.0.0)
 
 每个核心包的功能完成度与成熟度。✅ 生产就绪 / 🟡 骨架/接口先行 / ⏳ 预留未实现。
 
@@ -191,7 +193,7 @@ reins/
 
 ---
 
-## 测试覆盖(v4.9.2,2026-11-24 复测)
+## 测试覆盖(v5.0.0,2026-11-24 复测)
 
 639 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 634 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
 

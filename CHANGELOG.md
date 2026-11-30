@@ -2,15 +2,57 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
-## [未发布] — v5.0.0 升级须知（从 v4.9.2 升级先看这里）
+## [未发布] — 2026-11-30 v5.0.0 发版收尾（发版脚本两处缺陷 + goreleaser 配置迁移 + 版本号同步）
+
+v5.0.0 已于 2026-11-30 发布：tag `v5.0.0` → f17bfde（annotated，message 是由 CHANGELOG 各 `[未发布]` 节生成的发版说明 + 四个交付包的 SHA256），Release「reins 5.0.0」含 22 个包 + 22 个 SBOM + `checksums.txt`，并标记为 Latest。本节记发版当天在发版链路上发现并修掉的问题，以及只能在 tag 之后做的版本号同步——**都不在 v5.0.0 的产物里**。
+
+### 发布过程与验证
+
+- **资产完整性**：`checksums.txt` 里 44 个文件的构建时哈希与 GitHub 服务端保存的 sha256 摘要逐条相等（44/44）——不把 67 MB 全部下载下来，也能证明线上资产与构建产物逐字节一致；已下载的 9 个文件本地重算全对。
+- **运行冒烟**（发布前，用 Release 附件里的二进制）：Windows CLI `reins version` → `reins 5.0.0`；Windows MCP Server 跑完整的 introspection 会话通过（`reins-mcp@5.0.0`，14 个工具）；Windows Agent `-h` 正常；Linux Relay 在 WSL 里 loopback 真启动——`/healthz` 200、无凭据 401（错误体与 e2e 契约逐字一致）、带凭据 200、启动日志里 token 显示为 `***`，并带着 v5.0.0 的启动校验（无租户的 `:operator:` 凭据、缺证书的 `-mtls` 都拒绝启动，报错不回显 secret）。
+- **未验证**：darwin / arm64 的发布二进制没有运行环境，只验证了哈希；容器镜像没有拉取过（本机无 Docker，gh 令牌没有 `read:packages`），只有工作流日志里的推送记录。
+
+### 修复（发版链路：`scripts/release-tag.ps1` 首次真用 `-Apply`）
+
+- **两处缺陷**（dry-run 走不到打 tag 的分支，此前只跑过 dry-run）：
+  1. 喂给 `git tag -F` 的 notes 文件带 UTF-8 BOM，BOM 原样进入 tag message 首行（GBK 控制台里 `git tag -n1` 显示成「锘縭eins」）；
+  2. `git tag` 默认 `--cleanup=strip` 把以 `#` 开头的行当注释删除——notes 里的 Markdown 标题（升级须知、各节标题、产物校验和）全部丢失，正文首尾相接。dry-run 打印到屏幕的是完整 notes，所以看不出来。
+- **修法**：喂给 git 的是「无 BOM + LF 行尾」的副本并显式 `--cleanup=verbatim`；打完把 tag 对象经 `StandardOutput.BaseStream` 读回原始字节，与副本逐字节比对，不一致就删除刚打的本地 tag 并以非零退出。
+- v5.0.0 的 tag 是修复后重打的；带 BOM、丢标题的两个中间版本只在本地存在过，从未推送。
+- 临时仓验证：修好的脚本打出的 message 与 notes 逐字节一致（41620 字节 = 降级前的 41587 + 33 个 `#`）；去掉 `--cleanup=verbatim` 的变异体被读回校验拦下（tag 里 39895 字节 / notes 41620 字节），tag 被删除、退出码 1。
+- notes 里节内的小标题跟着降一级（`###` → `####`，代码围栏内的行不动）：节标题已降为 `###`，小标题不降就与节标题同级。v5.0.0 的 tag message 是修复前生成的，小标题与节标题同级；Release 页面正文已按正确层级整理。
+
+### goreleaser 配置迁移 + CI 预检
+
+- `.goreleaser.yaml`：`archives[].builds` → `ids`，`format_overrides[].format` → `formats`。goreleaser v2.20.3 已把这两个属性标记为 deprecated：`release` 只告警、照常构建（v5.0.0 的 Release 工作流就是这样跑过的，产物不受影响），`check` 则直接失败。
+- CI `build-test` 增加 `goreleaser check`：Release 工作流用的 goreleaser 是 `latest`，配置是否仍被最新版接受此前没有任何门禁——这次是发版前手动跑 `check` 才发现的。
+
+### 版本号同步（只能在 tag 之后做）
+
+- CHANGELOG：v4.9.2 之后的 8 个 `[未发布]` 节并为一个 `[v5.0.0]` 节，原节标题降为 `###`、节内小标题降为 `####`。改写用脚本完成并做了往返核对（标题降级可逆，其余行逐字节不变）。11-13 节标题里的「（工作区待审）」去掉——已随版发布。
+- AGENTS.md 的版本口径 `(v4.9.2)` → `(v5.0.0)`；落地页下载按钮、`docs/mcp.md` 构建示例、`BENCHMARK.md` 指向的 CHANGELOG 节。
+
+### 发版时发现、不在这个版本里的问题
+
+- **镜像包是私有的**：Release 工作流把 `ghcr.io/v-t-v/reins-relay` / `reins-agent` 推到 ghcr.io，但两个 package 的可见性是 Private——匿名读清单 403（对照：公开 package 匿名 200），`docker pull` 需要登录和读权限。要公开须所有者在 GitHub Packages 设置里改可见性。Release 正文因此不列镜像。
+- `deploy/helm/reins/values.yaml` 的默认镜像是 `ghcr.io/qiushichang/reins-relay:2.2.0`（chart 版本 2.2.0）——改名前的旧地址，早已失效。
+- `GET /api/bootstrap` 的兜底分支用 `strings.TrimPrefix(cfg.Addr, ":")` 取端口，`-addr` 带主机名时（如 DEPLOYMENT.md 里 nginx 反代一节的 `-addr 127.0.0.1:7780`）拼出的 `server_url` 是 `http://<本机 IP>:127.0.0.1:7780`。v4.2（2026-07-31）起就有，与本次加固无关；默认的 `-addr :7780`、容器镜像、compose、systemd 单元、Helm 都不受影响。
+
+### 验证
+
+- `scripts/check-docs.sh` 通过；`goreleaser check`（v2.20.3）通过；`.github/workflows/ci.yml` 与 `.goreleaser.yaml` 可解析；`release-tag.ps1` 通过 PowerShell 语法解析，并在临时仓里跑过上面两组对照。
+
+## [v5.0.0] — 2026-11-30 租户隔离加固(凭据绑定身份 + 对象级授权)+ MCP Server 镜像;含 v4.9.2 之后的全部轮次(11-13 ~ 11-29)
+
+### v5.0.0 升级须知（从 v4.9.2 升级先看这里）
 
 本版包含租户隔离的两轮加固（见下面两节）与 MCP Server 镜像。**以下变更会让旧配置或旧用法失效**，升级前逐条核对；单组织自托管（只有一条 admin token）同样受第 1、2、9 条影响。
 
-### 为什么建议升级
+#### 为什么建议升级
 
 v4.9.2 及更早版本在**共享 Relay**上没有真正的隔离：知道共享 secret 的人可以自称任意租户 / admin，也没有对象级授权（知道 `agent_id` / `task_id` 就能跨租户操作）。用多凭据部署的请优先升级；只用一条 admin token 的部署不涉及租户问题，但同样受益于启动校验与日志脱敏（此前启动日志会把凭据明文写出）。完整的信任模型与仍然存在的边界见 [SECURITY.md](SECURITY.md)。
 
-### 凭据配置（`-token` / `REINS_RELAY_TOKEN`）启动即校验，以下写法现在直接拒绝启动
+#### 凭据配置（`-token` / `REINS_RELAY_TOKEN`）启动即校验，以下写法现在直接拒绝启动
 
 - 含逗号的旧式单 token——逗号现在是凭据分隔符，请更换（不能靠转义保留）。
 - secret 含空格或控制字符。
@@ -20,7 +62,7 @@ v4.9.2 及更早版本在**共享 Relay**上没有真正的隔离：知道共享
 
 报错只报凭据标签（如 `acme:operator:***`），不回显 secret；secret 短于 8 字符只告警。
 
-### 其它行为变更
+#### 其它行为变更
 
 - **`-mtls` 必须同时配 `-tls-cert` / `-tls-key`**，否则拒绝启动（此前静默退回明文 HTTP，而 `/agent` 因 CA 已加载完全跳过鉴权）。
 - **viewer 凭据不能接入 Agent 通道**（`/agent` 握手 403），也不能执行任何写操作；只能读、提交 `monitor` 任务。
@@ -33,7 +75,7 @@ v4.9.2 及更早版本在**共享 Relay**上没有真正的隔离：知道共享
 - **离线排队任务现在真正落盘**并在 Agent 上线后执行（此前返回 202「已缓存」但任务从未落盘）；没有过期时间，不需要的请显式取消。
 - Agent 回传的结果只接受目标为本 Agent 的任务；未注册的连接发的帧一律丢弃。
 
-### 升级步骤
+#### 升级步骤
 
 1. 先看上面的凭据规则，必要时改 `-token`，再用新二进制启动——启动失败会说明是哪一条凭据标签有问题。
 2. 配了 `-mtls` 的确认证书路径仍然有效。
@@ -41,34 +83,34 @@ v4.9.2 及更早版本在**共享 Relay**上没有真正的隔离：知道共享
 4. 升级后让存量 Agent 重连一次：归属绑定在首次注册时写入，尚未重连的 admin 域 Agent 在此之前仍未绑定（见 SECURITY.md「Known limits」）。
 5. 持有 viewer / operator 凭据的同事需要知道自己的权限变了。
 
-## [未发布] — 2026-11-29 MCP Server 镜像(`Dockerfile.mcp`)+ CI introspection 检查
+### 2026-11-29 MCP Server 镜像(`Dockerfile.mcp`)+ CI introspection 检查
 
 MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdio 形态跑起来的 Dockerfile,由站点自己构建、启动、投递 introspection 请求。此前仓库只有 Relay 与 Agent 的 Dockerfile,没有 MCP Server 的。
 
-### 新增
+#### 新增
 
 - **`Dockerfile.mcp`**:两阶段构建(`golang:1.26-alpine` → `alpine:3.22`),`CGO_ENABLED=0` 静态二进制,非 root 用户运行,`ENTRYPOINT` 即 `reins-mcp`(不监听端口,stdio 即协议通道)。版本号走构建参数 `REINS_MCP_VERSION`(默认 `dev`)——`.git/` 在 `.dockerignore` 里,构建阶段取不到 `git describe`。
 - **CI `docker-mcp` 任务**:真的 `docker build`,再把 `e2e/mcp-image/introspect.jsonl`(`initialize` / `initialized` 通知 / 三个 list / 一次 `tools/call`)喂进容器,用 `e2e/mcp-image/check.cjs` 断言——stdout 恰 5 条带 id 的 JSON-RPC 响应、`initialize` 带 `protocolVersion` + `serverInfo.name`、`tools/list` 非空且每个工具 `name` / `description` / `inputSchema` 齐全、`resources/list` 与 `prompts/list` 以数组应答、无 Relay 时 `tools/call` 以 `isError:true` 或 JSON-RPC error 作答、stderr 无崩溃迹象。断言脚本零第三方依赖。
 - `docs/mcp.md`「Docker」节:构建 / 运行、`-i` 必带、容器内 `host.docker.internal` 的含义、在 Claude Desktop 配置里直接用容器。
 
-### 变更
+#### 变更
 
 - **`reins-mcp` 的 `resources/list` / `prompts/list` 回空数组**(`{"resources":[]}` / `{"prompts":[]}`),不再回 `-32601 method not found`。目录站点的 introspection 会把三个 list 逐个调一遍;回 `-32601` 虽然合规,却把「检查能不能过」押在对方实现如何处理 method not found 上。`initialize` 的 `capabilities` 仍只声明 `tools`。原 `TestMCPPingAndUnknownMethod` 改为 `TestMCPProtocolBasics`(未知方法样本换成 `no/such_method`;没有新增 `func Test`,README 徽章口径不变)。
 
-### 其他
+#### 其他
 
 - `.dockerignore` 补两类规则:
   - 本地产物与测试用大文件——`*.bin` / `*.test.exe` / `dist/` / `deploy-out/` / `dl/` / `.zcode/`,三个 Dockerfile 的 Go 构建与 `go:embed` 都用不到,本机构建上下文因此多出 GB 级;
   - 本机凭据与配置——`.env` / `config.json` / `*.pem` / `*.key`(仅仓库根目录下)。构建上下文会整体发给 Docker daemon,用远程 builder 即外发。
 
-### 验证
+#### 验证
 
 - 本机没有 Docker,镜像构建与容器内 introspection 由 CI 的 `docker-mcp` 任务验证。本地侧:按 `.dockerignore` 规则裁出约 330 个文件的构建上下文,用 Dockerfile 同样的参数交叉编译出静态二进制,在 WSL 干净环境(`env -i`)下跑 `introspect.jsonl`,`check.cjs` 通过(14 个工具,三个 list 全部应答,无 Relay 的 `tools/call` 回 `isError`)。
 - `check.cjs` 变异守护:用真会话派生 15 个坏输出——缺响应 / stdout 混入日志 / 通知回包 / 重复 id / 调用被答成成功 / 空工具表 / 缺 `inputSchema` / 缺 `serverInfo` / `resources/list` 回 `-32601` / 缺 `prompts` 键 / `resources` 为 null / `prompts` 为对象 / stderr 崩溃迹象 / 空 stdout——全部被拒;真会话通过;缺参数退出码 2。
 - `resources/list` 红绿锚定:旧 `main.go` 上新测试报 `-32601 method not found: resources/list` 失败,改后 `cmd/reins-mcp` 8 个测试全过。
 - 如实边界:CI 断言的是「不配 Relay 也能启动并应答 introspection」,不覆盖容器内连接真实 Relay 的工具调用。Glama 的构建 / 检查流程没有公开到能逐条对齐的程度——其方法页只说明用的是「维护者签入仓库的 Dockerfile,或 Glama 推断的 Dockerfile」,镜像在隔离的 microVM 里跑三个 list——本镜像按这几点准备,是否收录以站点的实际结果为准。
 
-### 审查后补充(合并前独立审查:可合并,两处应修)
+#### 审查后补充(合并前独立审查:可合并,两处应修)
 
 - **`.dockerignore` 的凭据规则改为递归**(`**/.env` / `**/.env.*` / `**/*.local.json` / `**/*.pem` / `**/*.key`):此前只挡仓库根目录,`.gitignore` 里列为「本地配置(含 token/key)」的 `*.local.json`、`.env.local` 照样进构建上下文。最终镜像只 COPY 二进制,不受影响;但上下文会整体发给 Docker daemon 并留在 builder 层缓存里。
 - **镜像平台与二进制一致**:构建阶段 `FROM --platform=$BUILDPLATFORM`,交叉编译目标由 `TARGETOS` / `TARGETARCH` 决定(buildx 自动注入;经典 `docker build` 回退 `linux/amd64`)。此前 `GOARCH=amd64` 写死,在 arm64 主机上不带 `--platform` 构建会得到「平台标签 linux/arm64、里面是 x86-64 二进制」的镜像——交给目录站点在自己的基础设施上构建,架构未知。需要 BuildKit(Docker 23+ 默认启用);CI 只在 amd64 runner 上验证过。
@@ -78,11 +120,11 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - `docs/mcp.md`:多行构建命令注明仅限 POSIX shell,补 PowerShell / cmd 的单行写法;对第三方检查流程的表述由「用的就是这一点」改为「通常要求」。
 - 验证:本地按 Dockerfile 参数交叉编译 + WSL `env -i` 跑新的 `introspect.jsonl`,`check.cjs` 通过(`tools=14; resources=0 prompts=0 templates=0`);变异守护 16 个坏输出全部被拒(新增 `templates/list` 回 `-32601`、`templates` 为对象两例);`cmd/reins-mcp` 8 个测试全过。
 
-## [未发布] — 2026-11-29 合并前深度审查的第二轮加固
+### 2026-11-29 合并前深度审查的第二轮加固
 
 对 2026-11-24 那一轮租户隔离加固做了合并前审查:四路独立只读审查 + 13 组探针在真实 HTTP / WebSocket / bbolt 栈上以攻击者身份逐条实测 + 把 95 处守卫逐个失效跑验收测试(35 处无测试变红)。查出 5 条严重、十余条重要问题,**全部先实测复现再修**。回归 `relay/tenant_hardening2_test.go`(29 个测试):在修复前的 `de7e348` 上 19 个失败,修复后全绿。
 
-### 严重(合并前必须修)
+#### 严重(合并前必须修)
 
 - **未注册的 Agent 连接可向全租户注入事件、伪造任务结果**。握手后不发 `register` 直接发 `shell_output` / `shell_close` / `task_result`,别租户的控制台原样收到、受害任务的结果被替换——只读 viewer 乃至烘焙在公开 `install.ps1` 里的部署 Token 都能做。现在注册前的帧一律丢弃;`task_result` / `task_ack` / `task_nack` / `task_progress` 只接受目标为本连接注册 Agent 的任务(此前任何 Agent 连接——租户 operator 自己就能起一条——可以给别家任务回伪造结果、覆盖已完成任务的输出);心跳只作用于本连接的 Agent(此前按载荷里自报的 `agent_id` 更新注册表);SSE 对租户不投空 `AgentID` 的事件。
 - **admin 域的 Agent 可被任意租户凭据认领、顶替,且不可逆**。只有租户凭据注册的 Agent 才落绑定,全局 admin 凭据 / 部署 Token / 仅证书注册的全部机器永远「未绑定」:任何租户凭据(含 viewer)注册同一个 ID 即可接走 admin 下发的任务并回假结果;用部署 Token 装的真机被认领一次后永久被拒。现在多租户部署下**任何身份首次注册都落绑定**,admin 域按凭据类别区分(`@admin` / `@mtls` / 部署 Token)且互不通用——公开部署 Token 也不能顶替 admin 凭据接入的 Agent。单 admin 部署不写绑定,行为不变。
@@ -91,7 +133,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **更新包 `version` 可带路径**:`POST /api/updates/upload?version=..\..\x` 把 `.exe` 写到仓库目录之外(包括公开下发、被 `install.ps1` 无校验下载执行的 `/dl/`),下载端点同理可读主机上任意 `.exe`。现在 `version` 白名单 `[A-Za-z0-9._-]`;上传再收窄到**全局 admin**(租户级 admin 的角色虽是 admin,但更新仓库是全 Relay 共享的)。
 - **空 secret 条目通过启动校验**:`:admin:` 这类手滑条目被接受后,出示 `x:y:` 时 Secret 段也是空串、常量时间比较相等——等于一条谁都能用的全局 admin。现在空 secret、凭据列表为空一律启动 Fatal;匹配环节对空出示串也直接拒。
 
-### 重要
+#### 重要
 
 - **以 `task_id` 为键的写操作以存储记录为准**:此前取消任务校验的是请求体自带的 `agent_id`、改状态却用自带的 `task_id`——填自己的 agent + 他人的 task_id 即可取消别家任务;`SaveTask` 无条件覆盖,用他人的 task_id 提交一次就把对方记录划进自己租户、随后读到对方的任务输出。现在跨租户取消 404、`agent_id` 须与记录相符(否则 400)、同 `task_id` 再提交 409;`/api/tasks/stream` 的事件匹配加上报 Agent。
 - **高危任务类型(`power` / `update`)的 admin 门槛覆盖全部入口**:此前只有 `POST /api/tasks` 检查,同步批量、异步批量、DAG 节点、cron、stream 五个入口对 operator 放行(Agent 实际收到 update / power 任务)。脚本库运行此前也绕过 Relay 命令策略。
@@ -106,7 +148,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **agent ID 无字符校验 + CEF/Syslog 只转义 Detail**:注册一个含 `|` 或换行的 ID 就能往 SIEM 的全局导出里塞伪造记录。现在注册时校验(字母数字与 `-_.:@`,≤128 字符),导出全字段转义。
 - 隧道四个端点此前完全没有审计(补 open / close)。
 
-### 行为变更
+#### 行为变更
 
 - `viewer` 凭据不能接入 `/agent`(握手 403);租户级 admin 不能上传更新包、不能解绑。
 - 跨租户取消任务 404(原 403);同 `task_id` 重复提交 409;取消时 `agent_id` 与任务记录不符 400。
@@ -115,25 +157,25 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - `power.restart` 这条没有任何端点使用的禁用项删除(电源操作统一由 `power.shutdown` 把关)。
 - 审计新增事件:`task_frame_rejected`、`data_join_rejected`、`secret_deleted`、`tunnel_opened` / `tunnel_closed`、`agent_unbound`。
 
-### 仍然存在的边界(SECURITY.md「Known limits」)
+#### 仍然存在的边界(SECURITY.md「Known limits」)
 
 - 升级后尚未重连的存量 admin 域 Agent,在首次重连前仍未绑定。
 - 审计链无外部锚点:截尾后重启、整体替换发现不了。
 - 没有运行期禁用组织的 HTTP 接口。
 - Windows 上 `Acme` 与 `acme` 两个租户共用脚本库目录。
 
-### 验证
+#### 验证
 
 - `go test ./... -count=1` 14 包全绿:634 PASS + 1 既有 SKIP(函数口径 610 → 639);`go test -race` relay + taskstore 零竞争;`go vet ./...` 干净;golangci-lint v2.12.2 对 relay / taskstore 0 issues(本机 CRLF 检出造成的 gofmt 假红除外);`scripts/check-docs.sh` 四项 ok。
 - 红绿锚定:新回归测试在修复前的 `de7e348` 上 19 / 29 失败(其余 10 个是给变异实验暴露的缺口补的守卫,旧代码本就通过)。
 - 变异实验重跑:修复后的树上 113 个变异体(每处租户 / 归属 / 角色守卫逐个失效)。第一轮暴露的 15 处真实缺口现已全部有断言,并逐处做了定向验证(关掉守卫 → 对应测试变红);定向验证还逮出两例「因别的原因碰巧同码」的断言——电源端点的跨租户 403 原先来自 `power_allowed` 标签白名单而不是归属检查(换成带标签的目标 Agent),越界下载的 404 原先只是文件碰巧不存在(先把文件真实放到越界位置再断言)。仍存活的变异体均为等价变异(日志行、空值防护、被后一道检查兜住的双保险),逐条核对过。
 - 真实二进制回路(第二轮之后重跑,单凭据旧格式部署):仓内 verify 技能 6/6——Relay 在启动校验接入后正常启动、`/healthz` 深浅双形状、错 token 401 错误体逐字段、Agent 经反向 WS 上线、真实 PowerShell 任务执行、审计链衔接;Relay 自己的日志与启动横幅里 token 为 `***`(0 处出现)。多凭据真实实例(第一轮的 37/37)本轮没有重跑,多租户路径由回归测试在真实 HTTP / WS / bbolt 栈上覆盖。
 
-## [未发布] — 2026-11-24 租户隔离加固(凭据绑定身份 + 对象级授权)
+### 2026-11-24 租户隔离加固(凭据绑定身份 + 对象级授权)
 
 起因:一次外部只读安全审查(针对 `d739e85`)的结论——**共享 Relay 的租户隔离没有贯穿实际接口**。本条把隔离做成真的,并如实列出顺带修掉的既有缺陷。信任模型的权威表述见 [SECURITY.md](SECURITY.md)。
 
-### 变更前的问题(源码确认,验收测试在旧代码上逐条跑红)
+#### 变更前的问题(源码确认,验收测试在旧代码上逐条跑红)
 
 - **凭据与身份脱钩(P0)**:`authorize` 只比较 secret,tenant/role 取请求方**自称**的前缀。知道共享 secret 的低权限用户省略前缀即得全局 admin(旧代码上裸 secret 调 `secret.put` 返回 201)。
 - **cookie 路径恒 admin(P1)**:角色守卫只读 Authorization 头,经 cookie 过鉴权的请求一律被当成 admin。
@@ -141,7 +183,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **审计查询/导出/SSE 跨租户可见(P1)**;**Secret 引用无归属校验**,部署 Token 可拉全局 Agent 清单。
 - 角色矩阵形同虚设:只有 6 个端点调用 `CanPerform`,viewer 能开 shell、建 cron,`/api/updates/apply` 绕过 update.push。
 
-### 安全
+#### 安全
 
 - **凭据绑定身份**:Relay 维护「凭据 → 固定身份」索引,身份一律取服务端配置条目;出示时的前缀不参与判定。Bearer 与 cookie 走同一套鉴权与授权(cookie 补 URL 解码)。
 - **多凭据**:`-token` 支持逗号分隔列表。**语法无歧义**:不含逗号 = 单凭据(旧格式纯 secret 行为不变);含逗号 = 列表,**每条必须写全** `[:tenant:]role:secret`,全局 admin 写 `:admin:secret`。角色/租户 ID 非法、secret 复用、列表里出现裸条目 → 启动即报错。
@@ -154,7 +196,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **部署 Token** 收窄为 `GET /api/agents?agent_id=X` 单机探活,只回 `agent_id`;`install.ps1` 已适配。
 - **Secret 归属**:绑定创建者租户,读取须 operator 及以上;归属校验在消费 one-time 之前(被拒不烧)。admin 可在创建时指定 `tenant` 把凭据放进某租户作用域。
 
-### 修复(加固过程中发现的既有缺陷,均非本次引入)
+#### 修复(加固过程中发现的既有缺陷,均非本次引入)
 
 - **启动日志明文写出全部凭据**:`slog.Info(..., "config", cfg)` 把 Config **结构体**交给 JSON handler,`Token`/`InstallToken`/`MetricsToken` 原样序列化进日志。现由 `Config.LogValue` 在类型层面脱敏。
 - **`GET /api/bootstrap` 回显整个 `cfg.Token`**(单凭据时代无害;多凭据下等于任何低权限凭据都能换走 admin secret)。现只回显调用者自己那条。
@@ -162,7 +204,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **审计 hash chain 每次重启自断**:`OpenAuditLog` 以追加模式打开却不回放末条哈希,重启后首条记录 `prev_hash` 为空。现打开时回放尾部续链(已断的旧链不掩盖)。
 - `/metrics` 的凭据比较改为常量时间;多凭据下接受任一无租户条目。
 
-### 行为变更(升级前请看)
+#### 行为变更(升级前请看)
 
 - 含逗号的旧式单 token **不再合法**(会被当成凭据列表)。请更换,或写成列表语法。
 - 单凭据 `tenant:role:secret` 部署下,省略前缀出示 secret 得到的是该条目的租户身份,**不再是 admin**。需要 admin 请单独配一条 admin 凭据。
@@ -170,7 +212,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - 部署 Token 无 `agent_id` 访问 `/api/agents` 由 200 变为 403。
 - 离线提交的任务现在会真正排队并在 Agent 上线后执行(无过期时间;不需要请显式取消)。
 
-### 验证
+#### 验证
 
 - 新增验收 `relay/tenant_isolation_test.go`:真实 WS Agent + bbolt + HTTP,双租户 × admin/operator/viewer 共 15 个场景。该文件只用加固前后都存在的 API——**在旧代码(`1e1d265`)上原样运行 7/7 失败,加固后全绿**(红绿锚定)。
 - 单元断言 `relay/tenant_units_test.go`、`internal/taskstore/tenant_store_test.go`:bbolt 与内存两个存储实现逐条对拍(租户过滤、绑定 insert-if-absent、并发首注册)、注册准入规则(三种存储形态)、投递中央闸、审计旧格式链兼容与跨重启续链、脚本库命名空间、配置守卫、结构化日志脱敏。
@@ -178,32 +220,32 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - 真实二进制回路(loopback):仓内 verify 技能 6/6(单凭据旧格式部署零回归:401 错误体逐字段保留、真实 PowerShell 任务执行、审计链衔接);另起真实 Relay + 两个真实 Agent 的多凭据实例 37/37(启动日志无 secret、清单隔离、伪造前缀提不了权、跨租户拒绝、bootstrap 不泄漏、部署 Token 收窄、顶替被拒并入审计)。
 - 测试函数口径 `^func Test`:585 → 610。
 
-### 文档
+#### 文档
 
 - SECURITY.md:新增「信任模型」(一个 Relay = 一个信任域;硬隔离请分部署)、凭据语法、角色、Agent 归属、部署 Token、已知边界。
 - DEPLOYMENT.md:多凭据与租户配置;README 双语安全表述改为与实际强制行为一致。
 
-## [未发布] — 2026-11-18 债务收口战役(文档口径 + 门禁修复 + 补账)
+### 2026-11-18 债务收口战役(文档口径 + 门禁修复 + 补账)
 
-### 补账(v4.9.2 之后三笔提交未入 CHANGELOG)
+#### 补账(v4.9.2 之后三笔提交未入 CHANGELOG)
 
 - **F5 批 C 真死收口**(6ad06a7,2026-11-17):删 win32 三对零消费输入 API——`MoveTo`/`GetCursorPos`/`TypeText`(Windows 实现+非 Windows stub 两份),guiclick 执行器只消费 `ClickAt`;连带收走其私用机械(sendKeys/keyboardInput/inputKeyboard/keyeventf* 常量/两 proc 变量/inputUnion)。**修正下方 2026-11-16 节的「未动(产品裁决留所有者)」口径**——三件套已于次日按 owner 裁决删除,textinput 半成品能力位一并消失。
 - docs/mcp.md 顶部「另见」行指向 TypeScript 参考实现 reins-mcp(41159ff,2026-11-17)。
 - verify-go-rmm 仓内验证技能入库(bd1c2ac,2026-11-17):loopback relay+agent 真实回路探针,doctor/launch/probe all/cleanup 四步自证。
 
-### 修复(本轮)
+#### 修复(本轮)
 
 - **check-docs.sh 门禁静默死**:`set -e` 下裸 `grep -qF`/`[ ]` 失败会在 `check` 打印 FAIL **之前**杀掉脚本——徽章漂移被逮住时表现为 exit 1 且**零输出**,门禁形同虚设还误导排查。判失败一律改走 if/else 收集退出码再交 `check` 汇总。
 - **README 双语 tests 徽章漂移 13**:569 → 582(门禁 grep `^func Test` 全仓实测口径;运行口径 577 PASS + 1 既有 SKIP=非 Windows 守卫,见下)。v4.9.2 后四轮(商业化深推 +13/性能优化轮 +4/死码收口/F5 批 C)只记提交未回写徽章——正是 B8 门禁要防的「README 停在旧测试数」事故复发,而门禁自身静默死没拦住。
 - AGENTS.md 口径刷新:Go 文件 256→264、测试 569→582、代码行 49K→50.8K、各包测试分布表重测、BENCHMARK.md 头部补「最新一轮见 CHANGELOG」指针(本文停在 v3.9.0 仅作历史基线)。
 
-### 验证
+#### 验证
 
 - `go test ./... -count=1` 14 包全绿:577 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)+ 0 FAIL;`go vet ./...` 全清;`gofmt -l` 仅既有 CRLF 假红,本轮编辑文件全干净。
 - `scripts/check-docs.sh` 修复后四项全 ok、exit 0(修复前:exit 1 零输出)。
 - `scripts/release-tag.ps1 -Version v5.0.0` dry-run 验证:CHANGELOG 多节 `[未发布]` 全量并入 notes(脚本对每个未发布头 continue、只在版本化头 break——多轮堆叠不丢节),零 git 写操作。
 
-## [未发布] — 2026-11-16 死码收口(agent-census 首扫真死桶)
+### 2026-11-16 死码收口(agent-census 首扫真死桶)
 
 出处:`AGENT_CENSUS_SWEEP_2026-11-16.md`(工作区根,agent-census v0.1.0 首扫)——go-rmm F5 真死 11 处发现/7 函数,本轮收口 4 函数:
 
@@ -214,11 +256,11 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **未动(产品裁决留所有者)**:win32 输入注入三件套 `MoveTo`/`GetCursorPos`/`TypeText`(真死但属"能力在库不在链"裁决面——textinput 任务类型半成品能力位,接线或删待定)。
 - 验证:`go build ./...`+`go vet ./...` 清;`go test ./... -count=1` 14 包全绿(577 PASS/0 FAIL/1 SKIP——SKIP 为非 Windows 守卫平台条件跳过,既有)。gofmt -l 告警均为既有 CRLF 假红(AGENTS 已有坑位实录),本轮 5 个编辑文件全 LF 干净。
 
-## [未发布] — 2026-11-14 性能优化轮(基准驱动 5 热路径)
+### 2026-11-14 性能优化轮(基准驱动 5 热路径)
 
 前兵遗留 `relay/perf_bench_test.go`(写到一半)续跑收口:修复编译(`ackCtx` declared-and-not-used)后成套。基准落盘 `build/perf/`(baseline/opt1..5/A-B/final)。
 
-### 基准套件(9 基准 × 5 热路径,全真实代码路径)
+#### 基准套件(9 基准 × 5 热路径,全真实代码路径)
 
 1. **WS 中继转发吞吐**(真实环回:httptest+websocket.Dial,agent→serveAgent→EventBus;预 marshal 单帧重复发送剥离 agent 侧噪声;事件丢失即 Fatal 防假绿)
 2. **心跳全路径环回 RTT**(agent→TouchWithStats→ack 回读)+ **纯管线**(marshal 口径)两口径
@@ -226,7 +268,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 4. **审计 hash chain 追加**(writeEntry 全工作量:双 marshal+sha256+落盘)
 5. **tasks/audit 查询过滤分页**(handler 全路径,2000 任务/20000 审计规模)
 
-### 基准表(前=首轮基线,后=收尾轮;allocs/B 确定性,ns 受环境噪声见坑位)
+#### 基准表(前=首轮基线,后=收尾轮;allocs/B 确定性,ns 受环境噪声见坑位)
 
 | 基准 | ns/op 前→后 | B/op 前→后 | allocs/op 前→后 |
 |---|---|---|---|
@@ -240,7 +282,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 | AuditQueryNoFilter | 574ms→噪声带内 | 57.0MB→**23.9MB** | 280115→**260091** |
 | HeartbeatPipeline(对照,路径未改) | 35µs→62µs | 1603→1603 | 27→27 |
 
-### 优化账(5 项全部实测保留,无回退)
+#### 优化账(5 项全部实测保留,无回退)
 
 1. **审计查询单遍扫描** `queryAuditFile`(audit_query.go):旧 readAuditFile 三宗罪——`strings.Split(string(data))` 整文件转 string+逐行 `[]byte(line)` 双拷贝、无过滤也全量 unmarshal(profile:checkValid+decode ~45% CPU)、append 无预分配。新路径 splitLines 零切分行+**必要条件子串预筛**(精确匹配 agent_id/event 的行必含该值子串→子串不命中免整行 unmarshal,20000 条只解 4000)+结果预分配。**FilterPage allocs -81%/B -70%**;NoFilter B -58%(纯拷贝消除)。**预筛只对 JSON 安全串生效**(可打印 ASCII 无引号反斜杠)——等价性测试当场逮住首版 bug:混合安全/不安全 event 值时,不安全值的行必不含安全 needle,整体禁用该维预筛才是正确回退。
 2. **task_result 重复 marshal 消除**(server.go):广播载荷 `mustMarshal(res)` 改 `env.Payload` 原始字节(与 TaskProgress 同语义)——Decode 后不必再全量 marshal 一遍 stdout。顺带把 case 体抽成 `onTaskResult` 单入口,**基准从镜像改直调真实代码**(防基准与实现漂移的假绿)。B/op -31%(4281→2952),allocs 22→18。
@@ -248,29 +290,29 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 4. **wsx done channel 池化**(internal/wsx):WriteControl/WriteData 每消息 `make(chan error,1)` 改 sync.Pool 复用。**池化纪律:取→投递→收→还;ctx 先到期未收到不还池**(writer goroutine 迟到写入会污染下一个使用者——宁可丢给 GC);投递失败(writer 没见过)安全还池。心跳 RTT allocs 55→54、-111B/op(任务分发路径同受益,基准未覆盖如实注明)。
 5. **审计 writeEntry 锁整合+缓冲复用**(audit.go):两段锁(读 prev→算 hash→写 prev)合并整条单锁——**修复理论链分叉**(两并发 writeEntry 可读到同一 prev 各自成链;现唯一调用方 writeLoop 串行不触发,单锁后并发也不可能分叉);sha256 实例+行编码缓冲(持久 json.Encoder,输出与 Marshal+`\n` 逐字节一致,hash 输入不变链校验兼容)复用。B/op -32%(897→609),allocs 8→7;同会话 A/B min 341µs→84µs。
 
-### 调查不修(如实)
+#### 调查不修(如实)
 
 - **心跳环回 RTT 1.3-2ms**:profile 56% runtime.cgocall(websocket writeFrame 的写 syscall)——OS/库层延迟,应用侧无可修项(coder/websocket 依赖不动)。alloc 侧已由 wsx 池化收 1。
 - **TasksQueryStatusPage allocs 持平(31.7k)**:status 索引路径 1980 条全命中,预筛无从跳过,unmarshal bound——该路径的优化(F1 状态索引)是前一轮的功,本轮如实记"无增量"。
 - **NoFilter 审计查询 ns 带内**:无过滤时预筛不生效,剩余成本=全量 unmarshal+文件读,方向性优化已到"换缓存架构"的门槛(mtime 缓存),收益/风险比不划算,未做。
 
-### 坑位实录
+#### 坑位实录
 
 - **本机 ns/op 噪声 ±2-5x**(Ryzen 4750U/Win11,疑似 Defender/文件系统):两条**未改代码的对照基准**同会话波动 2.3x(WSForward min 389µs vs 169µs)。对策:结论以 allocs/op·B/op(确定性)为准;ns 只报同会话 A/B(git stash 定向回退 audit.go/wsx.go 同状态对拍)的 min-of-5;跨时段基线 ns 仅参考。
 - git stash 往返把工作区改写 CRLF→gofmt 全线假红,`gofmt -w` 收口;stash -u 会把未跟踪的基准文件一并收走,定向 A/B 用 `git checkout HEAD -- <path>` 替代。
 - **并发跑测试+基准互相污染**:全套测试曾假绿红(executors PowerShell 10s 超时×2)——重跑即绿;本机验证必须串行。
 - 临时备份 .go 副本放进 build/ 会让 `go vet ./...` 报"两 package main"(vet 扫全部目录)——备份要么删要么改非 .go 后缀。
 
-### 测试
+#### 测试
 
 - +4 测试:审计单遍扫描等价性(9 组过滤器×含 JSON 非安全值回退)+截断语义;ListTasksQuery 等价性(bbolt/MemoryStore×9 组)+Limit 口径。
 - `go test ./... -count=1` **14 包全绿**;`go vet ./...` 全清;relay -race 28s 绿、wsx/taskstore -race 绿。
 
-## [未发布] — 2026-11-13 UI 打磨与打包分发 + 发布纪律收口(工作区待审)
+### 2026-11-13 UI 打磨与打包分发 + 发布纪律收口
 
 完整推进实录见 `docs/UI-PACKAGING-2026-11-13.md`。
 
-### 发布纪律收口:checksum + Linux agent 包 + tag 脚本(收掉 UI 轮诚实清单 ③④)
+#### 发布纪律收口:checksum + Linux agent 包 + tag 脚本(收掉 UI 轮诚实清单 ③④)
 
 - **SHA256SUMS.txt 随产物自动生成**:`release-package.ps1` 打包完成后对全部 zip/tar.gz 出校验和(小写十六进制+双空格,`sha256sum -c` 兼容;ASCII 落盘防 BOM/宽字符破坏校验)。INSTALL.md 增"第零步:校验产物完整性"(PowerShell Get-FileHash 逐行比对 / certutil / sha256sum -c 三环境)。
 - **Linux Agent 交付包** `reins-agent-linux-<ver>.tar.gz`:GOOS=linux GOARCH=amd64 CGO=0 交叉编译,内含 reins-agent + `reins-agent-linux.service`(systemd 单元样例)+ `AGENT-LINUX-SETUP.md`(一页安装+**能力分账表**)+ config.example.json。能力分账如实标注:script(sh)/file/monitor(/proc)/update/shell(bash)/传输全链在 Linux 可用;powershell/screenshot/guiclick/watchdog 不可用(执行器按平台注册,Relay 据能力路由不误派);**power 执行器代码内有 Linux 分支但注册仅 Windows——如实标注不硬编**,Linux 电源操作走 script。验证边界如实声明:交叉编译+SHA256+WSL2 Ubuntu-24.04 真机 loopback 冒烟,未做裸机发行版矩阵端到端。
@@ -278,18 +320,18 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **`scripts/tarpack.go` 交付 tar 打包辅助(根治执行位坑)**:Windows 侧 tar 打出的 Linux 包所有条目 0644——二进制解压后无执行位,`systemctl start` 直接 permission denied(上轮 relay 包靠 deploy 脚本 chmod 兜住,agent 包无此层)。System32 bsdtar 不支持 `--mode`,Git Bash GNU tar 又有 `D:\` 冒号坑——tarpack 纯标准库 archive/tar,模式位定死(二进制/.sh 0755,其余 0644,ustar 最广兼容,gzip 零 mtime 重打包字节稳定)。两个 linux tar 全部改走 tarpack,WSL 解压实测:无需 chmod,`./reins-agent version` 直接执行。
 - `release-package.ps1` 七步化:Linux relay/agent 同块交叉编译;tar 失败由 WARN 升级为 ERROR(防"静默半套产物"过 checksum 关);汇总清单含 SHA256SUMS.txt 并指路 release-tag.ps1。
 
-### 修复(UI 打磨轮)
+#### 修复(UI 打磨轮)
 - **Web 控制台在 `-token` 模式下完全不可用**(生产标准形态即灭):前端从未实现凭证传递,所有 API/SSE 401 静默。修复:URL `?token=` 引导(消费后从地址栏抹掉)+ localStorage + 401 提示重试;SSE/下载/导出走新增的**同源 cookie `reins_token` 鉴权回退**——EventSource 无法带 Authorization header,而 query token 已被 H4 有意拒绝(防日志/Referer 泄漏);`authorize` 与 `authorizeRBAC` 两处统一为 header > cookie,后者顺带移除遗留的 query 回退泄漏面。+2 测试(含"header 错误时不得回落 cookie");原 H4 锚定测试保持通过。
 - 审计注释承诺的 `/api/audit/tail` SSE 从未注册(文档承诺未兑现)——注释修正,由新查询端点接棒。
 - 侧栏版本号双 v 显示;三份 web 拷贝漂移(`web/`、`console/web/` 落后 `relay/web/`)统一同步。
 
-### 新增
+#### 新增
 - **任务历史/审计日志控制台页**:Tab 布局(概览/任务执行/任务历史/审计日志),任务历史支持状态/类型/Agent 筛选+分页+行展开详情(结果按类型渲染:screenshot 出图/file 解内容/命令出 stdout·stderr);审计日志支持时间范围/事件/Agent 筛选+分页+行展开(hash chain 字段可核对)+SIEM 导出;侧栏 Agent 增 tags/在线时长。
 - **`GET /api/audit/query`**:审计 JSON 查询端点(过滤+分页+新的在前+hash chain 透出);**`GET /api/tasks` 增强**:status(状态索引)/agent_id/type 过滤+offset 分页+total。OpenAPI 同步。+4 测试。
 - **打包分发**:`scripts/release-package.ps1`(版本化构建+打包前全量测试门禁→server/agent zip+linux tar.gz)、`scripts/start-relay.ps1`(前台/开机自启计划任务+防火墙+-UseTLS 自签 HTTPS)、`scripts/service-install.ps1`(Agent 服务 install/uninstall/start/stop/restart/status/**upgrade 探活回滚**/rollback)、`cmd/reins-gencert`(纯标准库自签证书工具,SAN 自动枚举网卡,+3 测试)、`docs/INSTALL.md`+`docs/AGENT-SETUP.md`(客户从零到能用一页说明,随包分发)。
 - 打包产物验收:zip 原样解压→relay 起服务→agent 连上→CLI 任务真实执行→审计 hash chain 完整(2026-11-13 本机 loopback 实录)。
 
-### 已知坑位(打包脚本实录)
+#### 已知坑位(打包脚本实录)
 - Windows PowerShell 5.1 把无 BOM UTF-8 .ps1 按 GBK 解析,中文字符串切碎致命令解析错误——三个 .ps1 加 UTF-8 BOM(与 installscript.go 记录的 PS 5.1 双坑同源)。
 - Git Bash GNU tar 把 `D:\…` 解析为远程主机(host:file 语法)——Windows 下显式调用 System32 bsdtar。
 - **`WriteAllLines` 在 Windows 写 CRLF,GNU `sha256sum -c` 不剥 `\r`——首版 SHA256SUMS.txt 四条全 "FAILED open or read"**(声称"sha256sum -c 兼容"实为假绿,真机校验逮住);改 `WriteAllText` 显式 LF。
