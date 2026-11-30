@@ -31,6 +31,7 @@ type trackedBatch struct {
 	result    *BatchResult // 分发结束后填充(投递层聚合;任务执行结果经 task result 查询)
 	done      chan struct{}
 	createdAt time.Time
+	tenant    string // 2026 租户加固:启动者租户(status/progress 端点归属校验)
 }
 
 // handleBatchStart POST /api/batch —— 异步启动带重试与进度跟踪的批量分发。
@@ -38,7 +39,8 @@ type trackedBatch struct {
 // 请求体: {"tag":"env=prod","type":"powershell","payload":{...},"timeout":30,"max_retries":2}
 // 响应 202: {"batch_id":"b-...","total":N}
 func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	req, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
@@ -61,18 +63,22 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("未知的任务类型: %s", body.Type)))
 		return
 	}
+	if !r.requireTaskTypeRole(w, id, body.Type) {
+		return
+	}
 	// 策略校验(与 handleBatchTask 同款,批量是策略绕过的高危面)
 	if err := r.policy.CheckCommandPayload(body.Type, body.Payload); err != nil {
 		log.Printf("[policy] 异步批次被拦截 tag=%s type=%s: %v", body.Tag, body.Type, err)
 		metrics.Inc("blocked")
 		if r.audit != nil {
-			r.audit.Log(AuditEntry{Event: "task_blocked", Type: body.Type, Detail: "batch-async:" + body.Tag + " " + err.Error()})
+			r.audit.Log(AuditEntry{Event: "task_blocked", Type: body.Type, Operator: id.auditLabel(), Detail: "batch-async:" + body.Tag + " " + err.Error(), Tenant: id.Tenant})
 		}
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
 	}
 
-	agentIDs := r.agents.FindByTag(body.Tag)
+	// 2026 租户加固:目标解析收口到本租户可见集(admin 全量)
+	agentIDs := r.agents.FindByTagForTenant(body.Tag, id.Tenant)
 	if len(agentIDs) == 0 {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("无带标签 %s 的在线 Agent", body.Tag)))
 		return
@@ -80,13 +86,16 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 
 	batchID := fmt.Sprintf("b-%d-%s", time.Now().UnixNano(), randSuffix(4))
 	progress := newBatchProgress(batchID, len(agentIDs))
-	tb := &trackedBatch{progress: progress, done: make(chan struct{}), createdAt: time.Now()}
+	tb := &trackedBatch{progress: progress, done: make(chan struct{}), createdAt: time.Now(), tenant: id.Tenant}
 	r.batches.Store(batchID, tb)
 	r.gcBatches()
 
+	owner, submitter := id.Tenant, id.auditLabel()
 	// 异步执行:引擎主体接受外部 progress,查询端点从启动起即可拿到进度。
 	go func() {
-		d := newBatchDispatcher(r.dispatchForBatch)
+		d := newBatchDispatcher(func(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
+			return r.dispatchForBatch(ctx, agentID, task, owner, submitter)
+		})
 		br := d.dispatchWithRetryTracked(context.Background(), BatchRequest{
 			BatchID:    batchID,
 			AgentIDs:   agentIDs,
@@ -101,7 +110,7 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 	}()
 
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "task_submitted", Type: body.Type, Detail: fmt.Sprintf("batch-async:%s targets=%d retries=%d", body.Tag, len(agentIDs), body.MaxRetries)})
+		r.audit.Log(AuditEntry{Event: "task_submitted", Type: body.Type, Operator: id.auditLabel(), Detail: fmt.Sprintf("batch-async:%s targets=%d retries=%d", body.Tag, len(agentIDs), body.MaxRetries), Tenant: id.Tenant})
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"batch_id":    batchID,
@@ -112,11 +121,13 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 }
 
 // dispatchForBatch 单目标投递函数(供 batchDispatcher 引擎):持久化 + WS 投递。
-func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
+// tenant / submitted 是批次的归属与提交者:此前落盘不带这两项,租户的异步批次任务成了 admin 域
+// 记录——租户在自己的任务列表里查不到,也不受投递中央闸约束,审计里也无主。
+func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto.TaskRequest, tenant, submitted string) (string, error) {
 	_ = ctx
 	now := time.Now().UnixMilli()
 	if r.store != nil {
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now})
+		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: submitted, Tenant: tenant})
 	}
 	conn := r.agents.Conn(agentID)
 	if conn == nil {
@@ -131,12 +142,18 @@ func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto
 
 // handleBatchStatus GET /api/batch/{id} —— 进度快照(轮询用)。
 func (r *Relay) handleBatchStatus(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	_, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
 	tb, ok := r.lookupBatch(req.PathValue("id"))
 	if !ok {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("批次不存在或已过期")))
+		return
+	}
+	// 2026 租户加固:非本租户的批次按不存在处理(404,不泄漏存在性)
+	if id.Tenant != "" && tb.tenant != id.Tenant {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("批次不存在或已过期")))
 		return
 	}
@@ -146,12 +163,18 @@ func (r *Relay) handleBatchStatus(w http.ResponseWriter, req *http.Request) {
 // handleBatchProgressSSE GET /api/batch/{id}/progress —— SSE 实时进度。
 // 每秒推送一帧 snapshot;终态后推送 done 事件(带聚合结果)并关闭流。
 func (r *Relay) handleBatchProgressSSE(w http.ResponseWriter, req *http.Request) {
-	if err := r.authorize(req); err != nil {
+	_, id, err := r.authenticateCtx(req)
+	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
 	tb, ok := r.lookupBatch(req.PathValue("id"))
 	if !ok {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("批次不存在或已过期")))
+		return
+	}
+	// 2026 租户加固:非本租户的批次按不存在处理(404,不泄漏存在性)
+	if id.Tenant != "" && tb.tenant != id.Tenant {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("批次不存在或已过期")))
 		return
 	}
