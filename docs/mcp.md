@@ -12,6 +12,8 @@
 go install github.com/V-T-V/reins/cmd/reins-mcp@latest
 ```
 
+**Claude Desktop 一键安装（MCPB）**：带 `.mcpb` 附件的 Release 里有 `reins-mcp-<版本>-<x64|arm64>.mcpb`。按 CPU 架构选一个双击，客户端会让你填 Relay 地址和一条凭据，不用手改配置文件。包里是 win32 / linux / darwin 三份预编译的 `reins-mcp`；构建与格式见 `scripts/build-mcpb.sh`，进官方 Registry 的发布步骤见文末。
+
 ## 配置
 
 环境变量(与 CLI 同名):`REINS_RELAY`(默认 `http://127.0.0.1:7780`)、`REINS_TOKEN`。
@@ -130,3 +132,20 @@ MCP 是接入层,`.reins/rules.md` 的 ack 校验在**执行层**(Agent 侧):变
 ```
 
 日志走 stderr(stdout 是协议通道);工具内部错误按 MCP 语义回 `isError:true`。
+
+## 发布到官方 MCP Registry(维护者)
+
+官方 Registry(`registry.modelcontextprotocol.io`)的包来源里没有 Go 模块,Go 版 `reins-mcp` 以 **MCPB 包**登记。每次发版,`scripts/build-mcpb.sh` 会随 Release 上传:
+
+- `reins-mcp-<版本>-x64.mcpb` 与 `reins-mcp-<版本>-arm64.mcpb`:安装包(MCPB 只区分操作系统,所以按架构拆成两个);
+- `reins-mcp-<版本>.sha256`:两个包的哈希;
+- `reins-mcp-<版本>.server.json`:登记文件,两个包各一条,`fileSha256` 已填好。
+
+登记只要两条命令,都要本人登录(GitHub OAuth;命名空间是 `io.github.V-T-V/*`):
+
+```bash
+go run github.com/modelcontextprotocol/registry/cmd/publisher@latest login github
+go run github.com/modelcontextprotocol/registry/cmd/publisher@latest publish reins-mcp-<版本>.server.json
+```
+
+`server.json` 的校验(`validate`)不需要登录,CI 每次都跑;发版流水线在上传前也会校验,不合规就停。Smithery 接受同一个 `.mcpb`:`smithery mcp publish reins-mcp-<版本>-<架构>.mcpb -n <org/server>`(先 `smithery auth login`)。
