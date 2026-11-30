@@ -149,7 +149,7 @@ reins/
 | Go 文件 | 269 |
 | 代码行 | 33,700+(非测试 .go,`wc -l`,2026-11-24 实测;此前的 50,800+ 基准无法复现,不再沿用) |
 | Go 包 | 7 核心包(relay/agent/cmd/client/proto/console/executors) |
-| 测试用例 | 639(函数口径,门禁/徽章同源;运行口径 634 PASS + 1 既有 SKIP=非 Windows 守卫——2026-11-29 实测) |
+| 测试用例 | 641(函数口径,门禁/徽章同源;运行口径 636 PASS + 1 既有 SKIP=非 Windows 守卫——2026-11-30 实测) |
 | 基准测试 | 35 |
 | CLI 命令 | 50+ |
 | API 端点 | 40+ |
@@ -195,7 +195,7 @@ reins/
 
 ## 测试覆盖(v5.0.0,2026-11-24 复测)
 
-639 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 634 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
+641 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 636 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
 
 | 包 | 测试数 | _test 文件 | 重点场景 |
 |----|--------|--------|----------|

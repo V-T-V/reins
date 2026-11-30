@@ -127,7 +127,7 @@ systemctl enable --now reins-relay
 
 # 验证
 curl http://127.0.0.1:7780/healthz
-# → {"relay":"ok","store":"ok"}
+# → {"status":"ok"}   (不带凭据只回这一项;带凭据时回 relay / store / agents 等明细)
 ```
 
 ### 方式 C:Docker
@@ -238,6 +238,12 @@ server {
         client_max_body_size 0;
     }
 }
+```
+
+Relay 要知道自己的对外地址:`/api/bootstrap` 给出的一行安装命令、`/install.ps1` 里烘焙的地址都按 `-external-url` 生成。nginx 以 `/rmm/` 前缀反代,转发给 Relay 的请求只带主机名、不带前缀——不配这个参数,这两处给出的地址都不是对外可达的那个。
+
+```bash
+reins-relay -addr 127.0.0.1:7780 -external-url https://your-domain.com/rmm -token "<TOKEN>"
 ```
 
 ```bash

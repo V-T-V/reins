@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -127,6 +128,34 @@ func TestInstallScriptXForwardedProto(t *testing.T) {
 	}
 	if strings.Contains(s, "__REINS_") {
 		t.Errorf("占位符应全部被替换,仍残留 __REINS_")
+	}
+}
+
+// TestInstallScriptHostlessRequestUsesListenPort 请求不带 Host(HTTP/1.0 形态)时兜底为
+// 「本机 IP + 监听端口」,端口取自 -addr——带 host 的写法("127.0.0.1:7780" / "[::]:9000")
+// 也要取对。与 TestBootstrapListenAddrForms 是同一处漏修:这里也各写了一遍
+// TrimPrefix(Addr, ":"),10-27 给启动横幅修同款 bug 时没带上。
+func TestInstallScriptHostlessRequestUsesListenPort(t *testing.T) {
+	cases := map[string]string{
+		":7780":          "7780",
+		"127.0.0.1:7780": "7780",
+		"[::]:9000":      "9000",
+	}
+	for addr, wantPort := range cases {
+		r := newInstallScriptRelay("", "")
+		r.cfg.Addr = addr
+
+		serverURL, relayURL := r.externalURLs(&http.Request{})
+		for name, raw := range map[string]string{"serverURL": serverURL, "relayURL": relayURL} {
+			u, err := url.Parse(raw)
+			if err != nil {
+				t.Errorf("addr %q: %s %q 不是合法 URL: %v", addr, name, raw, err)
+				continue
+			}
+			if u.Hostname() != getLocalIP() || u.Port() != wantPort {
+				t.Errorf("addr %q: %s = %q, want host %s port %s", addr, name, raw, getLocalIP(), wantPort)
+			}
+		}
 	}
 }
 
