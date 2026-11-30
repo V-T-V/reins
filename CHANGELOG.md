@@ -2,6 +2,45 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — v5.0.0 升级须知（从 v4.9.2 升级先看这里）
+
+本版包含租户隔离的两轮加固（见下面两节）与 MCP Server 镜像。**以下变更会让旧配置或旧用法失效**，升级前逐条核对；单组织自托管（只有一条 admin token）同样受第 1、2、9 条影响。
+
+### 为什么建议升级
+
+v4.9.2 及更早版本在**共享 Relay**上没有真正的隔离：知道共享 secret 的人可以自称任意租户 / admin，也没有对象级授权（知道 `agent_id` / `task_id` 就能跨租户操作）。用多凭据部署的请优先升级；只用一条 admin token 的部署不涉及租户问题，但同样受益于启动校验与日志脱敏（此前启动日志会把凭据明文写出）。完整的信任模型与仍然存在的边界见 [SECURITY.md](SECURITY.md)。
+
+### 凭据配置（`-token` / `REINS_RELAY_TOKEN`）启动即校验，以下写法现在直接拒绝启动
+
+- 含逗号的旧式单 token——逗号现在是凭据分隔符，请更换（不能靠转义保留）。
+- secret 含空格或控制字符。
+- 含两个冒号的旧式单 token 会被解析成 `tenant:role:secret`，角色名不合法时报错；恰好形如 `x:admin:y` 的会被当成租户 `x` 的 admin 凭据。
+- 多凭据列表里：裸 secret（全局 admin 必须写 `:admin:secret`）、空 secret、无租户的 `:operator:` / `:viewer:`（它们是跨租户范围，不受支持）、列表内 secret 含冒号、两条凭据复用同一 secret。
+- 单凭据 `tenant:role:secret` 部署下，省略前缀出示裸 secret 得到的不再是 admin——需要 admin 请单独配一条 admin 凭据。
+
+报错只报凭据标签（如 `acme:operator:***`），不回显 secret；secret 短于 8 字符只告警。
+
+### 其它行为变更
+
+- **`-mtls` 必须同时配 `-tls-cert` / `-tls-key`**，否则拒绝启动（此前静默退回明文 HTTP，而 `/agent` 因 CA 已加载完全跳过鉴权）。
+- **viewer 凭据不能接入 Agent 通道**（`/agent` 握手 403），也不能执行任何写操作；只能读、提交 `monitor` 任务。
+- **operator 不再能**调用 `/api/updates/upload|apply`，也不能经批量 / DAG / cron / 流式任务下发 `power` / `update` 类型。
+- **租户级 admin**（`tenant:admin:s`）的 admin 动作只对自己租户内的对象有效：不能上传更新包（更新仓库是全 Relay 共享的）、不能解绑 Agent、不能操作别家的 Agent / 任务 / 凭据。
+- **Agent 归属在首次注册时绑定并持久化**：其它租户、部署 Token 不能再注册已绑定的 `agent_id`，租户凭据也不能认领 admin 域已接入的 Agent。机器转手或绑错时，用全局 admin 调 `POST /api/agents/unbind`（`GET /api/agents/bindings` 可枚举）。全局 admin 不能顶掉正在线的非 admin 连接。
+- **HTTP 语义**：跨租户取消任务返回 404；同一个 `task_id` 重复提交返回 409（此前会覆盖已有记录）；取消时 `agent_id` 与任务记录不符返回 400；更新包 `version` 只接受字母数字与 `. _ -`。
+- **部署 Token**（`-install-token`）只能注册新 Agent、重连它注册过的 Agent、按 `agent_id` 单机探活；`GET /api/agents` 不带 `agent_id` 返回 403（此前返回全局清单）。`install.ps1` 已适配。
+- **`GET /api/bootstrap` 只回显调用者自己的凭据**（此前回显整串 `-token`）。给租户装机器要把该租户的凭据写进 Agent 配置；配了 `-install-token` 时 bootstrap 给出的是零参数安装命令，装出来的 Agent 落在 admin 域。
+- **离线排队任务现在真正落盘**并在 Agent 上线后执行（此前返回 202「已缓存」但任务从未落盘）；没有过期时间，不需要的请显式取消。
+- Agent 回传的结果只接受目标为本 Agent 的任务；未注册的连接发的帧一律丢弃。
+
+### 升级步骤
+
+1. 先看上面的凭据规则，必要时改 `-token`，再用新二进制启动——启动失败会说明是哪一条凭据标签有问题。
+2. 配了 `-mtls` 的确认证书路径仍然有效。
+3. 核对 HTTP 语义变化对自己脚本的影响（尤其是重复使用 `task_id` 的自动化）。
+4. 升级后让存量 Agent 重连一次：归属绑定在首次注册时写入，尚未重连的 admin 域 Agent 在此之前仍未绑定（见 SECURITY.md「Known limits」）。
+5. 持有 viewer / operator 凭据的同事需要知道自己的权限变了。
+
 ## [未发布] — 2026-11-29 MCP Server 镜像(`Dockerfile.mcp`)+ CI introspection 检查
 
 MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdio 形态跑起来的 Dockerfile,由站点自己构建、启动、投递 introspection 请求。此前仓库只有 Relay 与 Agent 的 Dockerfile,没有 MCP Server 的。
@@ -41,7 +80,7 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 
 ## [未发布] — 2026-11-29 合并前深度审查的第二轮加固
 
-对上一节(2026-11-24 租户隔离加固)做了合并前审查:四路独立只读审查 + 13 组探针在真实 HTTP / WebSocket / bbolt 栈上以攻击者身份逐条实测 + 把 95 处守卫逐个失效跑验收测试(35 处无测试变红)。查出 5 条严重、十余条重要问题,**全部先实测复现再修**。回归 `relay/tenant_hardening2_test.go`(29 个测试):在修复前的 `de7e348` 上 19 个失败,修复后全绿。
+对 2026-11-24 那一轮租户隔离加固做了合并前审查:四路独立只读审查 + 13 组探针在真实 HTTP / WebSocket / bbolt 栈上以攻击者身份逐条实测 + 把 95 处守卫逐个失效跑验收测试(35 处无测试变红)。查出 5 条严重、十余条重要问题,**全部先实测复现再修**。回归 `relay/tenant_hardening2_test.go`(29 个测试):在修复前的 `de7e348` 上 19 个失败,修复后全绿。
 
 ### 严重(合并前必须修)
 
@@ -59,8 +98,8 @@ MCP 目录站点(Glama 等)收录时要求仓库里有一份能把服务以 stdi
 - **`DELETE /api/secrets/{ref}` 无归属、无审计**:租户级 admin 按 ref 可删任何租户的 secret。
 - **异步批量的任务落盘不带 Tenant / Submitted**:租户查不到自己的任务,这些任务也不在投递中央闸的范围内。
 - **审计归属不全**:35 处审计条目有 14 处没带操作者——文件上传/下载、直连票据、更新包上传、全部策略拦截事件。`task_result` 现在带任务的租户(租户在自己的审计里看得到任务结果)。
-- **`install.ps1` 零参数部署回归**:上一节写「已适配」只对带 `-AgentId` 的分支成立;预检不带 `agent_id` 得 403、上线确认立即返回无权限,主推的零参数路径永远到不了成功横幅。现在部署 Token 下从 Agent 的 `config.json` 读出生成的 `agent_id` 再单机探活;读不到时给「部署完成、未能自动确认上线」而不是五条排查步骤。
-- **启动失败报错回显凭据原文**:上一节引导的迁移写法「旧 secret,新条目」正好触发,旧 admin secret 被写进日志。现在报错只报凭据标签。横幅与 `Config.String()` 也不再回显 token 前缀(短 secret 等于整串)。
+- **`install.ps1` 零参数部署回归**:2026-11-24 那一轮写的「已适配」只对带 `-AgentId` 的分支成立;预检不带 `agent_id` 得 403、上线确认立即返回无权限,主推的零参数路径永远到不了成功横幅。现在部署 Token 下从 Agent 的 `config.json` 读出生成的 `agent_id` 再单机探活;读不到时给「部署完成、未能自动确认上线」而不是五条排查步骤。
+- **启动失败报错回显凭据原文**:2026-11-24 那一轮引导的迁移写法「旧 secret,新条目」正好触发,旧 admin secret 被写进日志。现在报错只报凭据标签。横幅与 `Config.String()` 也不再回显 token 前缀(短 secret 等于整串)。
 - **`-mtls` 没配证书时退回明文 HTTP,而 `/agent` 因 CA 已加载完全跳过鉴权**;`Config.Validate()` 从未被启动路径调用。现在启动即校验(`-mtls` 缺证书拒绝启动);短 secret 只告警不阻断。
 - **无租户的 `:operator:` / `:viewer:` 是跨租户凭据**:`operator` 能看到全部 Agent / 任务 / 审计,经审计里的 ref 读出任意租户的 secret 明文,对任意 Agent 开 shell。现在启动即拒:租户用户一律写 `tenant:role:secret`。
 - **绑定只增不删**:绑错租户、机器转手只能停机手改 bbolt。新增 `GET /api/agents/bindings`(枚举)与 `POST /api/agents/unbind`(解除),仅全局 admin。

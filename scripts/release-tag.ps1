@@ -52,11 +52,30 @@ if ($dirty) {
 $changelog = Join-Path $RepoRoot "CHANGELOG.md"
 $lines = [System.IO.File]::ReadAllLines($changelog)
 $inSection = $false
+$skipLeadBlank = $false
 $body = @()
 foreach ($ln in $lines) {
-    if ($ln -match '^## \[未发布\]') { $inSection = $true; continue }
+    if ($ln -match '^## \[未发布\]') {
+        # 一次发版收多轮时 CHANGELOG 里有多个 [未发布] 节:各节正文不能首尾相接——
+        # 「见下面两节」「对上一节…」这类指代会失去落点。节与节之间加分隔线,
+        # 并把节标题(去掉「[未发布] —」前缀)降一级保留在说明里。
+        if ($inSection) {
+            while ($body.Count -gt 0 -and $body[-1].Trim() -eq "") { $body = $body[0..($body.Count - 2)] }
+            $body += ""; $body += "---"; $body += ""
+        }
+        $inSection = $true
+        if ($ln -match '^## \[未发布\]\s*[—-]+\s*(.+?)\s*$' -and $Matches[1].Trim()) {
+            $body += "### " + $Matches[1].Trim()
+            $skipLeadBlank = $true # 标题后面紧跟的节首空行不再重复
+        }
+        continue
+    }
     if ($inSection -and $ln -match '^## \[') { break }
-    if ($inSection) { $body += $ln }
+    if ($inSection) {
+        if ($skipLeadBlank -and $ln.Trim() -eq "") { $skipLeadBlank = $false; continue }
+        $skipLeadBlank = $false
+        $body += $ln
+    }
 }
 if (-not $body -or -not ($body | Where-Object { $_.Trim() -ne "" })) {
     Write-Host "[ERROR] CHANGELOG.md 里没找到有内容的 '## [未发布]' 节——先补 CHANGELOG 再谈发布。" -ForegroundColor Red
