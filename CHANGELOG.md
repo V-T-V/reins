@@ -2,6 +2,18 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-01 覆盖率上传 Coveralls（awesome-go 投稿的前置）
+
+### 变更
+
+- CI 的测试步骤把覆盖率落成 profile 文件（`-covermode=atomic -coverprofile=coverage.out`，atomic 是配合 `-race` 的推荐写法），并上传到 Coveralls；两个 README 的徽章栏加 Coverage Status。
+- 为什么：给 [awesome-go](https://github.com/avelino/awesome-go) 投稿时，它的自动检查会从 PR 正文里取覆盖率服务链接（coveralls.io 或 codecov.io）并检查可达，缺了打 `needs-coverage` 标签。此前 CI 算了覆盖率但没上传到任何服务。顺带的好处是覆盖率从此有处可查。
+- 公开仓库用 GitHub Actions 自带的令牌即可上传，没有申请也不需要任何 Coveralls 的 token；上传步骤设了 `continue-on-error`，Coveralls 自己出故障时不拖红 CI。
+
+### 验证
+
+- 见本 PR 的 CI 实跑与 `https://coveralls.io/github/V-T-V/reins`。
+
 ## [未发布] — 2026-11-30 v5.0.0 发版收尾（发版脚本两处缺陷 + bootstrap / install.ps1 端口推导漏修 + goreleaser 配置迁移 + 版本号同步）
 
 v5.0.0 已于 2026-11-30 发布：tag `v5.0.0` → f17bfde（annotated，message 是由 CHANGELOG 各 `[未发布]` 节生成的发版说明 + 四个交付包的 SHA256），Release「reins 5.0.0」含 22 个包 + 22 个 SBOM + `checksums.txt`，并标记为 Latest。本节记发版当天在发版链路上发现并修掉的问题，以及只能在 tag 之后做的版本号同步——**都不在 v5.0.0 的产物里**。
