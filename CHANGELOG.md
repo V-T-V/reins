@@ -2,11 +2,12 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
-## [未发布] — 2026-12-01 Glama 维护者声明（`glama.json`）
+## [未发布] — 2026-12-01 Glama 收录收尾（`glama.json` 维护者声明 + README 徽章）
 
 ### 新增
 
 - 仓库根目录加 `glama.json`，把 `V-T-V` 与 `ModeYapu` 列为 Glama 上的维护者。
+- 两个 README 的徽章栏加 Glama 徽章（`glama.ai/mcp/servers/V-T-V/reins/badges/score.svg`）。awesome-mcp-servers 的维护者要求收录的仓库在 README 里回链 Glama 的收录页，并在 PR 里说明。
 - 背景：Glama 收录页 <https://glama.ai/mcp/servers/V-T-V/reins> 已于 2026-12-01 提交（这是 [awesome-mcp-servers#20431](https://github.com/punkpeye/awesome-mcp-servers/pull/20431) 的唯一卡点）。Glama 的管理页——指定构建用的 Dockerfile（本仓库有三个：`Dockerfile.mcp` 才是 MCP 服务器）、读构建日志、看分析数据——只对仓库所有者或 `glama.json` 里列出的账号开放，仅有协作者写权限不够。`ModeYapu` 是仓库的写权限协作者（同日添加），用于完成这次收录。
 - `glama.json` 的规范只有一个字段（`maintainers`，GitHub 用户名数组），见 <https://glama.ai/mcp/schemas/server.json>。
 
