@@ -39,9 +39,20 @@ jobs:
         run: go vet ./...
 
       - name: Test (with coverage)
-        run: go test -cover -race -count=1 ./...
+        # 覆盖率落成 profile 文件供下一步上传;atomic 模式是配合 -race 的推荐写法
+        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
         env:
           CGO_ENABLED: "1"
+
+      # 覆盖率上传 Coveralls:让覆盖率有处可查,也是 awesome-go 投稿要求里的「覆盖率服务链接」
+      # (它的 CI 会从 PR 正文取 coveralls.io / codecov.io 的链接并检查可达)。公开仓库用
+      # GitHub Actions 自带的令牌即可,不需要另申请 Coveralls 的 repo token。
+      # continue-on-error:Coveralls 自己出故障时不该把整个 CI 拖红。
+      - name: Coveralls
+        continue-on-error: true
+        uses: coverallsapp/github-action@v2
+        with:
+          file: coverage.out
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
