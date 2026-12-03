@@ -63,6 +63,14 @@ for (const t of tools) {
   if (!t.name || !t.description || !t.inputSchema) {
     fail("工具缺 name / description / inputSchema: " + JSON.stringify(t).slice(0, 200));
   }
+  // MCP 规范:inputSchema.required 是 string[](可缺省)。Go 零必填工具的 nil slice
+  // 会带上 "required":null — TS SDK 1.32 的 zod 校验拒收(Glama 构建检查实测
+  // MCP error -32603 path tools.*.inputSchema.required)。本检查当初只查了键存在性,
+  // 让 null 形状漏了过去;这里对着解析后的值断言。
+  const req = t.inputSchema.required;
+  if (req !== undefined && (!Array.isArray(req) || req.some((x) => typeof x !== "string"))) {
+    fail(`${t.name} inputSchema.required 非字符串数组(实际: ${JSON.stringify(req)}): ` + JSON.stringify(t).slice(0, 200));
+  }
 }
 
 // ---- resources/list、prompts/list、resources/templates/list:本服务没有这些,但要以列表应答 ----

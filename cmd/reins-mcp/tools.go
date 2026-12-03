@@ -17,12 +17,18 @@ type mcpTool struct {
 }
 
 // schema 构造 object 型 JSON Schema 的简写。
+// 无必填参数时不写 required 键:MCP 规范里它是 string[],Go 零值 nil slice
+// 会序列化成 "required":null — TS SDK 的 zod 校验直接拒(Glama 构建检查实测,
+// MCP error -32603 path tools.*.inputSchema.required)。
 func schema(props map[string]any, required ...string) map[string]any {
-	return map[string]any{
+	s := map[string]any{
 		"type":       "object",
 		"properties": props,
-		"required":   required,
 	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
 }
 
 func prop(desc, typ string, def any) map[string]any {
