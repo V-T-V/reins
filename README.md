@@ -2,6 +2,7 @@
 
 > **Take the reins — then hand them to your AI agent, safely.** Self-hosted remote operations for Windows/Linux fleets: one Go binary, zero inbound ports, your data never leaves your network. Your AI agent reaches a server only after passing the rules gate.
 
+[![GitHub Stars](https://img.shields.io/github/stars/V-T-V/reins?style=social)](https://github.com/V-T-V/reins/stargazers)
 [![Go](https://img.shields.io/badge/go-1.26+-00ADD8?logo=go)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
@@ -234,6 +235,10 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 ## Contributing
 
 Issues and PRs welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md). Monthly release cadence.
+
+## Star this project
+
+If Reins saves you maintaining fleets behind NAT — or lets your AI agent safely operate real machines — please [★ star the repo](https://github.com/V-T-V/reins/stargazers). Stars are how people find it, and they tell us the project is worth investing in.
 
 ## License
 
