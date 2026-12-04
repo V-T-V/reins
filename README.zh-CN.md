@@ -2,6 +2,7 @@
 
 > **缰绳在你手里——也可以安全地交到 AI 代理手上。** 自托管零信任远程运维平台:单个 Go 二进制,零入站端口,数据不出内网;AI 代理先过规则门禁,再碰服务器。
 
+[![GitHub Stars](https://img.shields.io/github/stars/V-T-V/reins?style=social)](https://github.com/V-T-V/reins/stargazers)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
@@ -675,5 +676,9 @@ info, _ := c.Sysinfo("agent-1")
 ## 参与贡献
 
 Issue 与 PR 欢迎,见 [CONTRIBUTING.md](./CONTRIBUTING.md)。月度发版节奏。
+
+## ⭐ 给个 Star
+
+如果 Reins 帮你搞定了 NAT 后的机器运维,或让你的 AI 代理安全地操作真实机器——欢迎 [★ 点个 Star](https://github.com/V-T-V/reins/stargazers)。Star 是别人找到这个项目的途径,也是我们继续投入的信号。
 
 ## 📜 License: MIT
