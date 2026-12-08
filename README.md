@@ -64,7 +64,7 @@ iex (((irm 'http://<relay-host>:7780/install.ps1') -replace '^\uFEFF'))
 
 The Agent dials *out* to the Relay over WebSocket, so the Windows machine needs no inbound port — home and office networks just work.
 
-**3. Wire your AI client.** Download `reins-mcp` from the [latest release](https://github.com/V-T-V/reins/releases/latest) (six platforms) or `go install github.com/V-T-V/reins/cmd/reins-mcp@latest`; an npm-installable TypeScript reference implementation lives at [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp). Add it to Claude Desktop / Cursor / any MCP client:
+**3. Wire your AI client.** Download `reins-mcp` from the [latest release](https://github.com/V-T-V/reins/releases/latest) (six platforms) or `go install github.com/V-T-V/reins/cmd/reins-mcp@latest`; an npm-installable TypeScript reference implementation lives at [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp). On Claude Desktop you can skip the config: in a release that carries one, double-click the `reins-mcp-<version>-<x64|arm64>.mcpb` bundle (one-click install; it asks for the relay URL and a credential). Otherwise add it to Claude Desktop / Cursor / any MCP client:
 
 ```json
 {

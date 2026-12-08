@@ -29,6 +29,24 @@
 ### 验证
 
 - 见本 PR 的 CI 实跑与 `https://coveralls.io/github/V-T-V/reins`。
+## [未发布] — 2026-11-30 reins-mcp 的 MCPB 安装包（Claude Desktop 一键安装；进官方 MCP Registry / Smithery 的入口）
+
+### 新增
+
+- **`.mcpb` 安装包**：`scripts/build-mcpb.sh` 把 `reins-mcp` 打成 MCPB（MCP Bundle：`manifest.json` + 预编译二进制的 zip）。支持它的桌面客户端（如 Claude Desktop）双击即可安装，安装时填 Relay 地址和凭据，不用手改配置。发版流水线在 goreleaser 之前运行它，产物经 `release.extra_files` 随 Release 上传：`reins-mcp-<版本>-x64.mcpb`、`reins-mcp-<版本>-arm64.mcpb`、`reins-mcp-<版本>.sha256`、`reins-mcp-<版本>.server.json`。MCPB 的 `platform_overrides` 只区分操作系统，所以按架构拆成两个包，每个包含 win32 / linux / darwin 三份二进制。清单模板在 `scripts/mcpb/manifest.template.json`。
+- **为什么做**：官方 MCP Registry 的包来源只有 npm / PyPI / NuGet / crates / OCI / MCPB 六种，没有 Go 模块；Smithery 现在也只接受远程 URL 或 MCPB。Go 版 `reins-mcp` 要进这两家，MCPB 是共同的前置。
+- **`server.json`**：官方 Registry 的登记文件，随 Release 一起产出（每个架构的包一条，`fileSha256` 已填）。发布步骤写在 `docs/mcp.md` 文末——维护者本人登录后两条命令。
+
+### 门禁
+
+- CI `build-test` 增加「MCPB bundle smoke」：用发版同一条脚本打一个 x64 包，解包后拿 `e2e/mcp-image/introspect.jsonl` 跑包里的 linux 二进制，再把生成的 `server.json` 交给官方校验器（`go run github.com/modelcontextprotocol/registry/cmd/publisher@latest validate`，不需要登录）。打包坏了或对方规范变了，在 PR 上就红。
+- 发版流水线上传前同样校验 `server.json`，不合规就停。打包工具固定为 `@anthropic-ai/mcpb@2.1.2`，不用 `latest`。
+
+### 验证
+
+- 本地（Windows）跑全量构建：两个架构的包各含三份二进制与清单（版本号、架构路径已替换，无残留占位符）；x64 包里的 Windows 二进制跑 introspection 通过，Linux 二进制在 WSL 里跑通过（均为 `reins-mcp@5.0.0`，14 个工具）；`server.json` 官方校验通过；`sha256` 文件与登记文件里的哈希逐条对得上。
+- 未验证：macOS 与 arm64 的二进制只确认能编译进包，没有运行环境；`release.extra_files` 的上传只能在下一个真实 tag 上验证（本机不能演练 `goreleaser release --clean`——它会清空 `dist/`）；脚本的 `--smoke` 整条路径由 CI 的 ubuntu 跑，本机的 WSL 里 Go 版本太旧编不了。
+- 现有的 v5.0.0 Release **没有** `.mcpb`，所以 README 与接入指南的措辞是「带这个附件的 Release」。
 
 ## [未发布] — 2026-11-30 v5.0.0 发版收尾（发版脚本两处缺陷 + bootstrap / install.ps1 端口推导漏修 + goreleaser 配置迁移 + 版本号同步）
 

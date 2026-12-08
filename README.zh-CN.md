@@ -107,7 +107,7 @@ iex (((irm 'http://<relay-host>:7780/install.ps1') -replace '^\uFEFF'))
 
 Agent 纯出站反向 WebSocket 拨号,被控 Windows 机器**零入站端口**——家庭/办公网络直接可用。
 
-**3. 接上你的 AI 客户端。** 从[最新 Release](https://github.com/V-T-V/reins/releases/latest) 下载 `reins-mcp`(六平台齐备),或 `go install github.com/V-T-V/reins/cmd/reins-mcp@latest`;npm 可安装的 TypeScript 参考实现在 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。配进 Claude Desktop / Cursor / 任何 MCP 客户端:
+**3. 接上你的 AI 客户端。** 从[最新 Release](https://github.com/V-T-V/reins/releases/latest) 下载 `reins-mcp`(六平台齐备),或 `go install github.com/V-T-V/reins/cmd/reins-mcp@latest`;npm 可安装的 TypeScript 参考实现在 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。用 Claude Desktop 的可以不写配置:在带 `.mcpb` 附件的 Release 里双击 `reins-mcp-<版本>-<x64|arm64>.mcpb` 一键安装,按提示填 Relay 地址和凭据。其余情况配进 Claude Desktop / Cursor / 任何 MCP 客户端:
 
 ```json
 {
