@@ -2,12 +2,14 @@
 
 > **Take the reins — then hand them to your AI agent, safely.** Self-hosted remote operations for Windows/Linux fleets: one Go binary, zero inbound ports, your data never leaves your network. Your AI agent reaches a server only after passing the rules gate.
 
+[![GitHub Stars](https://img.shields.io/github/stars/V-T-V/reins?style=social)](https://github.com/V-T-V/reins/stargazers)
 [![Go](https://img.shields.io/badge/go-1.26+-00ADD8?logo=go)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
 [![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
+[![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
 
@@ -234,6 +236,10 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 ## Contributing
 
 Issues and PRs welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md). Monthly release cadence.
+
+## Star this project
+
+If Reins saves you maintaining fleets behind NAT — or lets your AI agent safely operate real machines — please [★ star the repo](https://github.com/V-T-V/reins/stargazers). Stars are how people find it, and they tell us the project is worth investing in.
 
 ## License
 

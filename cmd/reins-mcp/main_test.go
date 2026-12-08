@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -86,6 +87,42 @@ func TestMCPToolsList(t *testing.T) {
 	for _, want := range []string{"reins_run_command", "reins_list_agents", "reins_power"} {
 		if !names[want] {
 			t.Fatalf("缺关键工具 %s", want)
+		}
+	}
+}
+
+// TestMCPToolsListRequiredSchema 锚住线上形状:inputSchema.required 只能是字符串数组或不存在。
+// MCP 规范里 required 是 string[];TS SDK 1.32 的 zod 校验对 null 直接拒(
+// Glama 构建检查实测:MCP error -32603 Invalid result for tools/list,
+// path tools.0.inputSchema.required — Go 零必填工具的 nil slice 序列化成 "required":null)。
+// 断言对着 JSON 字节做:map 里的 nil 与"键不存在"在 JSON 往返后才分得清。
+func TestMCPToolsListRequiredSchema(t *testing.T) {
+	resp := call(t, client.New("http://127.0.0.1:1", ""), "tools/list", map[string]any{}, "9")
+	raw, err := json.Marshal(resp.Result)
+	if err != nil {
+		t.Fatalf("marshal tools/list: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`"required":null`)) {
+		t.Fatalf("tools/list 线上 JSON 含 \"required\":null — TS SDK zod 校验会拒: %s", raw)
+	}
+	// 反向锚:修复不许把 required 一刀切删掉——有必填参数的工具仍要带数组 required
+	if !bytes.Contains(raw, []byte(`"required":[`)) {
+		t.Fatalf("tools/list 线上 JSON 没有任何 required 数组 — 有必填参数的工具丢了 required: %s", raw)
+	}
+	var out struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Required *[]string `json:"required"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, tl := range out.Tools {
+		if tl.InputSchema.Required != nil && len(*tl.InputSchema.Required) == 0 {
+			t.Fatalf("%s required 为空数组 — 规范允许但约定写法:无必填就不带键", tl.Name)
 		}
 	}
 }

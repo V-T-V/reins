@@ -2,17 +2,19 @@
 
 > **缰绳在你手里——也可以安全地交到 AI 代理手上。** 自托管零信任远程运维平台:单个 Go 二进制,零入站端口,数据不出内网;AI 代理先过规则门禁,再碰服务器。
 
+[![GitHub Stars](https://img.shields.io/github/stars/V-T-V/reins?style=social)](https://github.com/V-T-V/reins/stargazers)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
+[![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/)
+**让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/zh/)
 
 ![demo](./docs/demo/demo-overview.svg)
 
@@ -675,5 +677,9 @@ info, _ := c.Sysinfo("agent-1")
 ## 参与贡献
 
 Issue 与 PR 欢迎,见 [CONTRIBUTING.md](./CONTRIBUTING.md)。月度发版节奏。
+
+## ⭐ 给个 Star
+
+如果 Reins 帮你搞定了 NAT 后的机器运维,或让你的 AI 代理安全地操作真实机器——欢迎 [★ 点个 Star](https://github.com/V-T-V/reins/stargazers)。Star 是别人找到这个项目的途径,也是我们继续投入的信号。
 
 ## 📜 License: MIT
