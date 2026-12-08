@@ -1,12 +1,21 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Reins — 缰绳在你手里 · 自托管零信任远程运维平台</title>
-<meta name="description" content="Reins:单个 Go 二进制的自托管零信任远程运维平台。零入站端口穿透 NAT,mTLS+RBAC+防篡改审计链,AI 代理先读规则再碰服务器。Teleport/MeshCentral 开源替代。">
+<title>Reins — Take the reins of your fleet · Self-hosted zero-trust remote operations</title>
+<meta name="description" content="Reins: a self-hosted zero-trust remote operations platform in a single Go binary. Zero inbound ports through NAT, mTLS+RBAC+tamper-evident audit chain, AI agents read the rules before touching your servers. Open-source Teleport/MeshCentral alternative.">
 <meta property="og:title" content="Reins — Take the reins of your fleet">
 <meta property="og:description" content="Self-hosted zero-trust remote operations. One Go binary, zero inbound ports.">
+<meta property="og:image" content="https://v-t-v.github.io/reins/og.png">
+<meta property="og:url" content="https://v-t-v.github.io/reins/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://v-t-v.github.io/reins/og.png">
+<link rel="canonical" href="https://v-t-v.github.io/reins/">
+<link rel="alternate" hreflang="en" href="https://v-t-v.github.io/reins/">
+<link rel="alternate" hreflang="zh-CN" href="https://v-t-v.github.io/reins/zh/">
+<link rel="alternate" hreflang="x-default" href="https://v-t-v.github.io/reins/">
 <style>
 :root{--bg:#0d1117;--fg:#e6edf3;--dim:#9198a1;--accent:#4cc38a;--accent2:#58a6ff;--line:#21262d;--card:#161b22;--mono:ui-monospace,'Cascadia Code',Consolas,monospace}
 *{margin:0;padding:0;box-sizing:border-box}
@@ -23,7 +32,7 @@ nav .links a{margin-left:22px;color:var(--dim);font-size:14px}
 .hero h1{font-size:44px;font-weight:800;letter-spacing:-.5px;margin-bottom:14px}
 .hero h1 em{color:var(--accent);font-style:normal}
 .hero .en{color:var(--dim);font-size:18px;margin-bottom:8px;font-family:var(--mono)}
-.hero p.sub{color:var(--dim);font-size:17px;max-width:720px;margin:0 auto 30px}
+.hero p.sub{color:var(--dim);font-size:17px;max-width:760px;margin:0 auto 30px}
 .cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin-bottom:20px}
 .btn{padding:12px 26px;border-radius:8px;font-size:15px;font-weight:600;border:1px solid transparent}
 .btn.primary{background:var(--accent);color:#0d1117}
@@ -35,12 +44,13 @@ nav .links a{margin-left:22px;color:var(--dim);font-size:14px}
 section{padding:56px 0;border-top:1px solid var(--line)}
 h2{font-size:26px;margin-bottom:8px}
 h2 .en{color:var(--dim);font-size:14px;font-weight:400;margin-left:10px}
-.lead{color:var(--dim);margin-bottom:34px;max-width:760px}
+.lead{color:var(--dim);margin-bottom:34px;max-width:780px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px}
 .card h3{font-size:16px;margin-bottom:8px}
 .card p{color:var(--dim);font-size:14px}
 .card .icon{font-size:22px;margin-bottom:10px}
+.tbl{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--dim);font-weight:600}
@@ -57,150 +67,153 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
     <div class="logo">Re<span>ins</span> · 缰绳</div>
     <div class="links">
       <a href="https://github.com/V-T-V/reins">GitHub</a>
-      <a href="https://github.com/V-T-V/reins/releases">下载</a>
-      <a href="https://github.com/V-T-V/reins/blob/main/README.zh-CN.md">文档</a>
+      <a href="https://github.com/V-T-V/reins/releases">Download</a>
+      <a href="https://github.com/V-T-V/reins/blob/main/README.md">Docs</a>
       <a href="#ai-agent">AI Agent</a>
-      <a href="#quickstart">快速开始</a>
+      <a href="#quickstart">Quickstart</a>
+      <a href="/zh/">中文</a>
     </div>
   </nav></div>
 </header>
 
 <div class="hero wrap">
-  <h1>缰绳，在你<em>手里</em>。</h1>
-  <div class="en">Take the reins of your fleet.</div>
-  <p class="sub">自托管零信任远程运维平台——单个 Go 二进制，零入站端口，数据不出内网。<br><strong>把 Claude / Cursor 接上你真实的 Windows 舰队</strong>——AI 代理先过规则门禁，再碰服务器。</p>
+  <h1>The reins, <em>in your hands</em>.</h1>
+  <div class="en">Self-hosted zero-trust remote operations — one Go binary.</div>
+  <p class="sub">A self-hosted remote operations platform: a single Go binary, zero inbound ports, data never leaves your network.<br><strong>Put Claude / Cursor on your real Windows fleet</strong> — AI agents pass a rules gate before they touch a server.</p>
   <div class="cta">
-    <a class="btn primary" href="#ai-agent">🤖 AI Agent 接入</a>
-    <a class="btn ghost" href="https://github.com/V-T-V/reins/releases">⬇ 下载 v5.0.0</a>
-    <a class="btn ghost" href="https://github.com/V-T-V/reins">★ GitHub Star</a>
+    <a class="btn primary" href="#ai-agent">🤖 Wire up an AI agent</a>
+    <a class="btn ghost" href="https://github.com/V-T-V/reins/releases">⬇ Download v5.0.0</a>
+    <a class="btn ghost" href="https://github.com/V-T-V/reins/stargazers">★ Star on GitHub</a>
   </div>
   <div class="badges">
+    <a href="https://github.com/V-T-V/reins/stargazers"><img src="https://img.shields.io/github/stars/V-T-V/reins?style=social" alt="stars"></a>
     <a href="https://github.com/V-T-V/reins/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/V-T-V/reins/ci.yml" alt="CI"></a>
     <img src="https://img.shields.io/badge/tests-641-brightgreen" alt="tests">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   </div>
   <div class="terminal">
-    <div class="bar">reins — 60 秒接管你的第一台机器</div>
-<pre><span class="c"># ① 服务端(任意一台 Linux/Windows/Docker)</span>
+    <div class="bar">reins — take over your first machine in 60 seconds</div>
+<pre><span class="c"># ① the server (any Linux/Windows/Docker box)</span>
 <span class="g">$</span> ./reins-relay -addr :7780
-<span class="b">║  reins 服务端已启动!  Token: 8f3a...  ║</span>
+<span class="b">║  reins relay is up!  Token: 8f3a...  ║</span>
 
-<span class="c"># ② 被控端 Windows —— 一行命令,自动 UAC/上线确认</span>
+<span class="c"># ② the managed Windows box — one line, auto UAC / enroll confirm</span>
 <span class="g">PS&gt;</span> iex (((irm <span class="y">'http://your-server:7780/install.ps1'</span>) -replace <span class="y">'^\uFEFF'</span>))
 
-<span class="c"># ③ 你的电脑</span>
+<span class="c"># ③ your laptop</span>
 <span class="g">$</span> reins --relay http://your-server:7780 --token &lt;token&gt; agent list
-<span class="b">agent-WS-KIOSK-01   windows/amd64   9 executors   在线</span>
+<span class="b">agent-WS-KIOSK-01   windows/amd64   9 executors   online</span>
 <span class="g">$</span> reins task run -a agent-WS-KIOSK-01 -c <span class="y">"hostname"</span>
-<span class="g">✅ 成功(1.4s)</span> WS-KIOSK-01</pre>
+<span class="g">✅ ok (1.4s)</span> WS-KIOSK-01</pre>
   </div>
 </div>
 
 <section id="ai-agent">
   <div class="wrap">
-    <h2>AI Agent 远程操控 Windows<span class="en">AI agents on your fleet · MCP</span></h2>
-    <p class="lead">把 <code>reins-mcp</code> 配进 Claude Desktop / Cursor / 任何 MCP 客户端，你的 AI 代理就能远程操作真实的 Windows 机器：跑 PowerShell、管服务、截图、浏览器自动化、批量分发——14 个 MCP 工具走标准协议，不是解析 CLI 文本。</p>
+    <h2>AI agents on your real Windows fleet<span class="en">MCP · Claude Desktop / Cursor / any MCP client</span></h2>
+    <p class="lead">Add <code>reins-mcp</code> to Claude Desktop, Cursor or any MCP client, and your AI agent operates real Windows machines behind NAT: run PowerShell, manage services, take screenshots, drive a browser, fan out batch jobs — 14 MCP tools over the standard protocol, not CLI-text parsing.</p>
     <div class="terminal">
-      <div class="bar">Claude Desktop × reins-mcp — 真实 Windows 机器，NAT 之后</div>
-<pre><span class="c">你:</span> 列出我的机器，在那台 Windows 上查 App 服务状态，顺便截个屏
+      <div class="bar">Claude Desktop × reins-mcp — a real Windows box, behind NAT</div>
+<pre><span class="c">you:</span> list my machines, check the App service on that Windows box, grab a screenshot
 <span class="b">Claude</span> <span class="c">(reins-mcp)</span>
-  ⚙ reins_list_agents            → agent-WS-KIOSK-01   windows/amd64   在线
+  ⚙ reins_list_agents            → agent-WS-KIOSK-01   windows/amd64   online
   ⚙ reins_run_command            → Get-Service App    <span class="g">Running</span>
   ⚙ reins_task_run (screenshot)  → <span class="g">✅</span> screen.png
 
-<span class="c">你:</span> 把 kiosk 外壳进程杀掉
-<span class="b">Claude</span>  <span style="color:#f85149">✖ 被规则门禁拒绝</span>——.reins/rules.md 写着「营业时间不得杀 kiosk 外壳进程」。
-        规则一改旧 ack 立即失效，我必须重读规则才能继续变更操作。</pre>
+<span class="c">you:</span> kill the kiosk shell process
+<span class="b">Claude</span>  <span style="color:#f85149">✖ blocked by the rules gate</span> — .reins/rules.md says "do not kill the kiosk shell
+        during business hours". Changing the rules invalidates old acks instantly: the agent
+        must re-read the rules before any further change operation.</pre>
     </div>
     <div class="grid" style="margin-top:26px">
-      <div class="card"><div class="icon">🔌</div><h3>三步接入</h3><p>起 Relay → Windows 一行装 Agent → mcpServers 配 reins-mcp（六平台二进制随 Release 分发；npm 参考实现 V-T-V/reins-mcp）。</p></div>
-      <div class="card"><div class="icon">🛡️</div><h3>规则门禁，换客户端不换闸</h3><p>.reins/rules.md 内容指纹 ack 在执行层校验——MCP、SDK、CLI 同一道闸；拒绝响应不回显指纹，重放 ack 走不通。</p></div>
-      <div class="card"><div class="icon">👀</div><h3>AI 干的每件事都有账可查</h3><p>mTLS 一机一证 + 命令黑白名单 Relay/Agent 双侧强制 + hash chain 审计链 + 会话录屏。</p></div>
+      <div class="card"><div class="icon">🔌</div><h3>Three steps to wire up</h3><p>Start a Relay → one-line Agent install on Windows → add reins-mcp to mcpServers (binaries for six platforms ship with the Release; the npm reference implementation lives at V-T-V/reins-mcp).</p></div>
+      <div class="card"><div class="icon">🛡️</div><h3>One rules gate for every client</h3><p>A content-hash ack of .reins/rules.md is enforced at the execution layer — MCP, SDK and CLI all pass the same gate; denial responses never echo the hash, so replayed acks go nowhere.</p></div>
+      <div class="card"><div class="icon">👀</div><h3>Everything the AI does is on the record</h3><p>mTLS one-cert-per-device + command allow/deny lists enforced on both Relay and Agent + a hash-chained audit log + session recording.</p></div>
     </div>
-    <p style="margin-top:18px;color:var(--dim)">完整接入指南（Claude Desktop / Cursor 配置、14 工具清单）见 <a href="https://github.com/V-T-V/reins/blob/main/docs/mcp.md">docs/mcp.md</a>。</p>
+    <p style="margin-top:18px;color:var(--dim)">Full guide (Claude Desktop / Cursor configuration, the 14-tool list): <a href="https://github.com/V-T-V/reins/blob/main/docs/mcp.md">docs/mcp.md</a>.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>Windows 远程操作 · 一等公民<span class="en">First-class Windows operations</span></h2>
-    <p class="lead">Reins 从 Windows 运维场景中长出来:Agent 是原生 Windows 服务(开机自启/崩溃自恢复),自带一整套 Linux 优先工具没有的能力。</p>
+    <h2>First-class Windows operations<span class="en">not a Linux tool with a Windows port</span></h2>
+    <p class="lead">Reins grew out of real Windows operations work: the Agent is a native Windows service (auto-start, crash recovery) and ships capabilities Linux-first tools simply lack.</p>
     <div class="grid">
-      <div class="card"><div class="icon">⚡</div><h3>远程 PowerShell</h3><p>-EncodedCommand 执行防乱码;.ps1 本地文件 BOM+上传+执行一步到位;多机并行 exec。</p></div>
-      <div class="card"><div class="icon">🖥️</div><h3>服务/进程/计划任务</h3><p>SCM 服务管控;Job Object 进程树击杀(孙进程不留僵尸);Register-ScheduledTask 全流程。</p></div>
-      <div class="card"><div class="icon">🪟</div><h3>屏幕与 GUI</h3><p>PrintWindow 定窗截图;视觉定位+SendInput 点击(授权部署,全程录屏+审计);chromedp 浏览器自动化。</p></div>
-      <div class="card"><div class="icon">🔄</div><h3>自更新不停机</h3><p>两步 rename 换 exe+SCM 重启,健康自检失败自动回滚——扛文件锁与 Defender 扫描。</p></div>
-      <div class="card"><div class="icon">📥</div><h3>一行安装</h3><p>iex (irm '.../install.ps1')——自动 UAC 提权、Token 探测、上线确认,目标机零预置。</p></div>
-      <div class="card"><div class="icon">🎥</div><h3>全程留痕</h3><p>交互式会话录屏(asciinema 可回放)+ hash chain 审计 + 电源操作白名单——操作可追责。</p></div>
+      <div class="card"><div class="icon">⚡</div><h3>Remote PowerShell</h3><p>-EncodedCommand execution that survives encodings; local .ps1 files upload+run in one step; parallel multi-machine exec.</p></div>
+      <div class="card"><div class="icon">🖥️</div><h3>Services / processes / scheduled tasks</h3><p>SCM service control; Job-Object process-tree kills (no zombie grandchildren); full Register-ScheduledTask flow.</p></div>
+      <div class="card"><div class="icon">🪟</div><h3>Screen &amp; GUI</h3><p>PrintWindow per-window screenshots; vision-locate + SendInput clicks (opt-in, recorded and audited end to end); chromedp browser automation.</p></div>
+      <div class="card"><div class="icon">🔄</div><h3>Self-update, no downtime</h3><p>Two-step exe swap + SCM restart with health-check rollback — survives file locks and Defender scans.</p></div>
+      <div class="card"><div class="icon">📥</div><h3>One-line install</h3><p>iex (irm '.../install.ps1') — auto UAC elevation, token probing, enrollment confirmation; zero pre-provisioning on the target.</p></div>
+      <div class="card"><div class="icon">🎥</div><h3>Full audit trail</h3><p>Interactive session recording (asciinema-replayable) + hash-chain audit + power-action allowlist — every operation attributable.</p></div>
     </div>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>为什么是 Reins<span class="en">Why Reins</span></h2>
-    <p class="lead">Teleport 换了许可证、MeshCentral 的 Agent 总被杀软盯上、TacticalRMM 是套 Python 全家桶——你需要一个真开源、单二进制、企业级安全原语齐全的远程运维平面。</p>
+    <h2>Why Reins<span class="en">the honest comparison</span></h2>
+    <p class="lead">Teleport changed its license, MeshCentral's agent keeps getting flagged by antivirus, TacticalRMM is a ten-piece Python stack — you deserve a truly open-source, single-binary remote operations plane with enterprise-grade security primitives.</p>
     <div class="grid">
-      <div class="card"><div class="icon">🔒</div><h3>零入站端口</h3><p>Agent 反向 WebSocket 出站连接穿透 NAT。你的主机对互联网完全不可达——这是 NIST 800-207 说的"消除隐式网络信任"。</p></div>
-      <div class="card"><div class="icon">🐴</div><h3>单二进制</h3><p>Relay 是一个静态 Go 二进制(bbolt 持久化,零外部依赖;Redis 可选水平扩展)。不是 Docker Compose 十件套。</p></div>
-      <div class="card"><div class="icon">🪪</div><h3>每设备一个身份</h3><p>mTLS + 内置 CA + CRL 吊销;多租户 RBAC(admin/operator/viewer)+ 组织配额隔离;命令黑/白名单 Relay 与 Agent 双侧执行。</p></div>
-      <div class="card"><div class="icon">📜</div><h3>审计链防篡改</h3><p>hash chain 审计日志 + CEF/Syslog SIEM 导出 + 会话录屏(asciinema)。这正是 CISA AA23-025A 要求企业盘点的 approved-RMM 该有的样子。</p></div>
-      <div class="card"><div class="icon">🤖</div><h3>AI 代理的缰绳</h3><p>被管项目在仓库根写 .reins/rules.md 运维规则——AI/自动化必须先 rules read 读规则并携带内容指纹 ack,规则一改旧 ack 立即失效。先读规则,再碰服务器。</p></div>
-      <div class="card"><div class="icon">⚙️</div><h3>运维而非远控桌面</h3><p>批量分发(重试+SSE 进度)、DAG 编排(失败级联跳过)、部署 playbook、进程守护、快照 diff、网络诊断、日志聚合——50+ CLI 命令一个终端管一个舰队。</p></div>
+      <div class="card"><div class="icon">🔒</div><h3>Zero inbound ports</h3><p>Agents dial out over a reverse WebSocket, so NAT just works and your hosts are unreachable from the internet — NIST 800-207's "eliminate implicit network trust" in practice.</p></div>
+      <div class="card"><div class="icon">🐴</div><h3>One binary</h3><p>The Relay is a static Go binary (bbolt persistence, zero external deps; optional Redis for horizontal scale). Not a ten-piece Docker Compose.</p></div>
+      <div class="card"><div class="icon">🪪</div><h3>An identity per device</h3><p>mTLS + built-in CA + CRL revocation; multi-tenant RBAC (admin/operator/viewer) + per-org quotas; command deny/allow lists enforced on both Relay and Agent.</p></div>
+      <div class="card"><div class="icon">📜</div><h3>Tamper-evident audit chain</h3><p>Hash-chained audit log + CEF/Syslog SIEM export + session recording. What CISA AA23-025A tells enterprises an approved-RMM tool should look like.</p></div>
+      <div class="card"><div class="icon">🤖</div><h3>Reins for AI agents</h3><p>Write ops rules in .reins/rules.md at the repo root — AI and automation must rules-read first and carry a content-hash ack; any rule change invalidates old acks instantly. Read the rules, then touch the server.</p></div>
+      <div class="card"><div class="icon">⚙️</div><h3>Operations, not remote desktop</h3><p>Batch distribution (retries + SSE progress), DAG orchestration (failure cascade skips), deploy playbooks, process supervision, snapshot diff, network diagnostics, log aggregation — 50+ CLI commands, one terminal for the whole fleet.</p></div>
     </div>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>与同类对比<span class="en">Comparison</span></h2>
-    <table>
+    <h2>How it compares<span class="en">Comparison</span></h2>
+    <div class="tbl"><table>
       <tr><th></th><th>Reins</th><th>MeshCentral</th><th>TacticalRMM</th><th>Teleport</th><th>RustDesk</th></tr>
-      <tr><td>License</td><td class="yes">MIT 真开源</td><td>Apache-2.0</td><td class="warn">source-available¹</td><td>AGPL-3.0</td><td>AGPL-3.0</td></tr>
-      <tr><td>服务端形态</td><td class="yes">Go 单二进制</td><td>Node.js</td><td class="warn">Django+Vue+Go+MQ</td><td>Go(较重)</td><td>Rust</td></tr>
-      <tr><td>完整 RMM(批量/DAG/监控)</td><td class="yes">✅</td><td class="warn">部分</td><td>✅(MSP 向)</td><td class="no">✖ 访问平面</td><td class="no">✖ 桌面远控</td></tr>
-      <tr><td>mTLS+CA+CRL 设备身份</td><td class="yes">✅</td><td class="warn">部分</td><td class="warn">部分</td><td>✅</td><td class="no">✖</td></tr>
-      <tr><td>审计链+SIEM 导出</td><td class="yes">✅</td><td class="no">✖</td><td class="no">✖</td><td>✅</td><td class="no">✖</td></tr>
-      <tr><td>AI 代理规则门禁</td><td class="yes">✅ 独家</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td></tr>
-    </table>
-    <p style="color:var(--dim);font-size:13px;margin-top:10px">¹ Tactical RMM License v1.0(AmidaWare):source-available,非 OSI 认可的开源许可证。</p>
+      <tr><td>License</td><td class="yes">MIT, OSI open source</td><td>Apache-2.0</td><td class="warn">source-available¹</td><td>AGPL-3.0</td><td>AGPL-3.0</td></tr>
+      <tr><td>Server footprint</td><td class="yes">single Go binary</td><td>Node.js</td><td class="warn">Django+Vue+Go+MQ</td><td>Go (heavy)</td><td>Rust</td></tr>
+      <tr><td>Full RMM (batch/DAG/monitoring)</td><td class="yes">✅</td><td class="warn">partial</td><td>✅ (MSP-oriented)</td><td class="no">✖ access plane</td><td class="no">✖ desktop remote control</td></tr>
+      <tr><td>mTLS+CA+CRL device identity</td><td class="yes">✅</td><td class="warn">partial</td><td class="warn">partial</td><td>✅</td><td class="no">✖</td></tr>
+      <tr><td>Audit chain + SIEM export</td><td class="yes">✅</td><td class="no">✖</td><td class="no">✖</td><td>✅</td><td class="no">✖</td></tr>
+      <tr><td>Rules gate for AI agents</td><td class="yes">✅ unique</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td></tr>
+    </table></div>
+    <p style="color:var(--dim);font-size:13px;margin-top:10px">¹ Tactical RMM License v1.0 (AmidaWare): source-available, not an OSI-approved open-source license.</p>
   </div>
 </section>
 
 <section id="quickstart">
   <div class="wrap">
-    <h2>快速开始<span class="en">Quickstart</span></h2>
-    <p class="lead">Docker Compose 一键起 Relay(内嵌 Web 控制台);被控端一行命令装 Agent。</p>
+    <h2>Quickstart<span class="en">60 seconds, really</span></h2>
+    <p class="lead">Docker Compose brings up the Relay (embedded web console); managed machines install the Agent with one line.</p>
     <div class="terminal">
       <div class="bar">bash</div>
 <pre><span class="g">$</span> git clone https://github.com/V-T-V/reins && cd reins
 <span class="g">$</span> echo <span class="y">"REINS_TOKEN=change-me"</span> &gt; .env && docker compose up -d
-<span class="b">reins-relay  |  ✅ HTTP 监听 :7780</span>
+<span class="b">reins-relay  |  ✅ HTTP listening on :7780</span>
 
-<span class="c"># Windows 被控端(PowerShell,一行):</span>
+<span class="c"># on the managed Windows box (PowerShell, one line):</span>
 <span class="g">PS&gt;</span> iex (((irm <span class="y">'http://your-server:7780/install.ps1'</span>) -replace <span class="y">'^\uFEFF'</span>))</pre>
     </div>
-    <p style="margin-top:18px;color:var(--dim)">生产部署(Nginx TLS 终端/Helm/systemd/自更新)见 <a href="https://github.com/V-T-V/reins/blob/main/DEPLOYMENT.md">部署指南</a>。</p>
+    <p style="margin-top:18px;color:var(--dim)">Production deployments (Nginx TLS termination / Helm / systemd / self-update): see the <a href="https://github.com/V-T-V/reins/blob/main/DEPLOYMENT.md">deployment guide</a>.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>零信任对照<span class="en">NIST 800-207 mapping</span></h2>
-    <table>
-      <tr><th>NIST 800-207 概念</th><th>Reins 机制</th></tr>
-      <tr><td>消除隐式网络信任</td><td>Agent 仅出站反向 WS;主机零入站端口</td></tr>
-      <tr><td>每请求/每设备身份</td><td>mTLS 客户端证书(内置 CA 签发,一机一证)</td></tr>
-      <tr><td>动态最小权限</td><td>tenant:role:secret RBAC + 命令白名单交集语义</td></tr>
-      <tr><td>持续评估留痕</td><td>hash chain 审计 + CRL 吊销即断链 + 会话录屏</td></tr>
-    </table>
+    <h2>Zero-trust, mapped<span class="en">NIST 800-207 mapping</span></h2>
+    <div class="tbl"><table>
+      <tr><th>NIST 800-207 concept</th><th>Reins mechanism</th></tr>
+      <tr><td>Eliminate implicit network trust</td><td>Agents make outbound-only reverse-WS connections; hosts expose zero inbound ports</td></tr>
+      <tr><td>Per-request / per-device identity</td><td>mTLS client certificates (built-in CA, one cert per device)</td></tr>
+      <tr><td>Dynamic least privilege</td><td>tenant:role:secret RBAC + command allowlist intersection semantics</td></tr>
+      <tr><td>Continuous evaluation &amp; logging</td><td>hash-chain audit + CRL revocation cuts the connection + session recording</td></tr>
+    </table></div>
   </div>
 </section>
 
 <footer>
   <div class="wrap">
-    <p><strong>Reins</strong> — Take the reins of your fleet. · <a href="https://github.com/V-T-V/reins">GitHub</a> · MIT License © 2026</p>
-    <p style="margin-top:8px">仅用于管理你拥有或获书面授权管理的设备。杀软误报处置见 <a href="https://github.com/V-T-V/reins/blob/main/docs/antivirus.md">docs/antivirus.md</a>;漏洞报告见 SECURITY.md。</p>
+    <p><strong>Reins</strong> — Take the reins of your fleet. · <a href="https://github.com/V-T-V/reins">GitHub</a> · <a href="https://github.com/V-T-V/reins/stargazers">★ Star the project</a> · <a href="/zh/">中文</a> · MIT License © 2026</p>
+    <p style="margin-top:8px">Only manage devices you own or are authorized to manage in writing. Antivirus false-positive guidance: <a href="https://github.com/V-T-V/reins/blob/main/docs/antivirus.md">docs/antivirus.md</a>; vulnerability reports: SECURITY.md.</p>
   </div>
 </footer>
 </body>

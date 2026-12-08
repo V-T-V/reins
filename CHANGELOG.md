@@ -2,6 +2,22 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-03 修复 reins-mcp tools/list 的 `"required":null`（Glama 构建检查实测拒收）
+
+### 修复
+
+- **协议层不合规**：零必填参数的工具（`reins_list_agents` / `reins_status` / `reins_task_list` / `reins_cron_list` / `reins_list_relay_tools` 共 5 个）的 `inputSchema.required` 被序列化成 `null`——`cmd/reins-mcp/tools.go` 的 `schema()` 把 Go 零值 nil slice 直接放进结果 map。MCP 规范里 `required` 是字符串数组（可缺省）；TypeScript SDK 1.32 的 zod 校验对 `null` 直接拒收（`MCP error -32603: Invalid result for tools/list, path tools.0.inputSchema.required`）。修法：`len(required) > 0` 才写键，无必填不带键。
+- **发现路径**：Glama 收录页的 Dockerfile 构建检查（2026-12-03 首次跑通，镜像构建 41.1s 成功、服务器启动、mcp-proxy 握手成功）在 introspection 阶段以该错误失败——这是第一个用「TS SDK 真客户端 + zod 校验」逐字段校验 tools/list 的消费方；仓内 83 个测试与 CI 的 `docker-mcp` introspection 检查都只查了键存在性，`null` 形状从眼皮底下过去。
+- **门禁补齐**：`cmd/reins-mcp` 新增 `TestMCPToolsListRequiredSchema`（对着线上 JSON 字节断言：不含 `"required":null`、有必填工具仍带数组 `required`、无空数组写法）；`e2e/mcp-image/check.cjs` 的 tools/list 断言同步补上 `required` 必须是字符串数组的检查——CI `docker-mcp` 从此对这类形状回归红。
+
+## [未发布] — 2026-12-01 Glama 收录收尾（`glama.json` 维护者声明 + README 徽章）
+
+### 新增
+
+- 仓库根目录加 `glama.json`，把 `V-T-V` 与 `ModeYapu` 列为 Glama 上的维护者。
+- 两个 README 的徽章栏加 Glama 徽章（`glama.ai/mcp/servers/V-T-V/reins/badges/score.svg`）。awesome-mcp-servers 的维护者要求收录的仓库在 README 里回链 Glama 的收录页，并在 PR 里说明。
+- 背景：Glama 收录页 <https://glama.ai/mcp/servers/V-T-V/reins> 已于 2026-12-01 提交（这是 [awesome-mcp-servers#20431](https://github.com/punkpeye/awesome-mcp-servers/pull/20431) 的唯一卡点）。Glama 的管理页——指定构建用的 Dockerfile（本仓库有三个：`Dockerfile.mcp` 才是 MCP 服务器）、读构建日志、看分析数据——只对仓库所有者或 `glama.json` 里列出的账号开放，仅有协作者写权限不够。`ModeYapu` 是仓库的写权限协作者（同日添加），用于完成这次收录。
+- `glama.json` 的规范只有一个字段（`maintainers`，GitHub 用户名数组），见 <https://glama.ai/mcp/schemas/server.json>。
 ## [未发布] — 2026-11-30 reins-mcp 的 MCPB 安装包（Claude Desktop 一键安装；进官方 MCP Registry / Smithery 的入口）
 
 ### 新增
