@@ -50,6 +50,7 @@ h2 .en{color:var(--dim);font-size:14px;font-weight:400;margin-left:10px}
 .card h3{font-size:16px;margin-bottom:8px}
 .card p{color:var(--dim);font-size:14px}
 .card .icon{font-size:22px;margin-bottom:10px}
+.tbl{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--dim);font-weight:600}
@@ -165,7 +166,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
 <section>
   <div class="wrap">
     <h2>与同类对比<span class="en">Comparison</span></h2>
-    <table>
+    <div class="tbl"><table>
       <tr><th></th><th>Reins</th><th>MeshCentral</th><th>TacticalRMM</th><th>Teleport</th><th>RustDesk</th></tr>
       <tr><td>License</td><td class="yes">MIT 真开源</td><td>Apache-2.0</td><td class="warn">source-available¹</td><td>AGPL-3.0</td><td>AGPL-3.0</td></tr>
       <tr><td>服务端形态</td><td class="yes">Go 单二进制</td><td>Node.js</td><td class="warn">Django+Vue+Go+MQ</td><td>Go(较重)</td><td>Rust</td></tr>
@@ -173,7 +174,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
       <tr><td>mTLS+CA+CRL 设备身份</td><td class="yes">✅</td><td class="warn">部分</td><td class="warn">部分</td><td>✅</td><td class="no">✖</td></tr>
       <tr><td>审计链+SIEM 导出</td><td class="yes">✅</td><td class="no">✖</td><td class="no">✖</td><td>✅</td><td class="no">✖</td></tr>
       <tr><td>AI 代理规则门禁</td><td class="yes">✅ 独家</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td></tr>
-    </table>
+    </table></div>
     <p style="color:var(--dim);font-size:13px;margin-top:10px">¹ Tactical RMM License v1.0(AmidaWare):source-available,非 OSI 认可的开源许可证。</p>
   </div>
 </section>
@@ -198,13 +199,13 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
 <section>
   <div class="wrap">
     <h2>零信任对照<span class="en">NIST 800-207 mapping</span></h2>
-    <table>
+    <div class="tbl"><table>
       <tr><th>NIST 800-207 概念</th><th>Reins 机制</th></tr>
       <tr><td>消除隐式网络信任</td><td>Agent 仅出站反向 WS;主机零入站端口</td></tr>
       <tr><td>每请求/每设备身份</td><td>mTLS 客户端证书(内置 CA 签发,一机一证)</td></tr>
       <tr><td>动态最小权限</td><td>tenant:role:secret RBAC + 命令白名单交集语义</td></tr>
       <tr><td>持续评估留痕</td><td>hash chain 审计 + CRL 吊销即断链 + 会话录屏</td></tr>
-    </table>
+    </table></div>
   </div>
 </section>
 

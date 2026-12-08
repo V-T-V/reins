@@ -50,6 +50,7 @@ h2 .en{color:var(--dim);font-size:14px;font-weight:400;margin-left:10px}
 .card h3{font-size:16px;margin-bottom:8px}
 .card p{color:var(--dim);font-size:14px}
 .card .icon{font-size:22px;margin-bottom:10px}
+.tbl{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--dim);font-weight:600}
@@ -166,7 +167,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
 <section>
   <div class="wrap">
     <h2>How it compares<span class="en">Comparison</span></h2>
-    <table>
+    <div class="tbl"><table>
       <tr><th></th><th>Reins</th><th>MeshCentral</th><th>TacticalRMM</th><th>Teleport</th><th>RustDesk</th></tr>
       <tr><td>License</td><td class="yes">MIT, OSI open source</td><td>Apache-2.0</td><td class="warn">source-available¹</td><td>AGPL-3.0</td><td>AGPL-3.0</td></tr>
       <tr><td>Server footprint</td><td class="yes">single Go binary</td><td>Node.js</td><td class="warn">Django+Vue+Go+MQ</td><td>Go (heavy)</td><td>Rust</td></tr>
@@ -174,7 +175,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
       <tr><td>mTLS+CA+CRL device identity</td><td class="yes">✅</td><td class="warn">partial</td><td class="warn">partial</td><td>✅</td><td class="no">✖</td></tr>
       <tr><td>Audit chain + SIEM export</td><td class="yes">✅</td><td class="no">✖</td><td class="no">✖</td><td>✅</td><td class="no">✖</td></tr>
       <tr><td>Rules gate for AI agents</td><td class="yes">✅ unique</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td><td class="no">✖</td></tr>
-    </table>
+    </table></div>
     <p style="color:var(--dim);font-size:13px;margin-top:10px">¹ Tactical RMM License v1.0 (AmidaWare): source-available, not an OSI-approved open-source license.</p>
   </div>
 </section>
@@ -199,13 +200,13 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
 <section>
   <div class="wrap">
     <h2>Zero-trust, mapped<span class="en">NIST 800-207 mapping</span></h2>
-    <table>
+    <div class="tbl"><table>
       <tr><th>NIST 800-207 concept</th><th>Reins mechanism</th></tr>
       <tr><td>Eliminate implicit network trust</td><td>Agents make outbound-only reverse-WS connections; hosts expose zero inbound ports</td></tr>
       <tr><td>Per-request / per-device identity</td><td>mTLS client certificates (built-in CA, one cert per device)</td></tr>
       <tr><td>Dynamic least privilege</td><td>tenant:role:secret RBAC + command allowlist intersection semantics</td></tr>
       <tr><td>Continuous evaluation &amp; logging</td><td>hash-chain audit + CRL revocation cuts the connection + session recording</td></tr>
-    </table>
+    </table></div>
   </div>
 </section>
 
