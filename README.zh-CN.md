@@ -13,7 +13,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/)
+**让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/zh/)
 
 ![demo](./docs/demo/demo-overview.svg)
 
