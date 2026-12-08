@@ -87,3 +87,6 @@ data/
 # 发布策略与发帖剧本(私存于仓外,不入公开树)
 docs/launch/
 docs/PROMOTION_PLAN.md
+
+# 官网分享卡（docs/site 随 Pages 部署，需要入库）
+!docs/site/og.png
