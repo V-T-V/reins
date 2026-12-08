@@ -194,12 +194,12 @@ steps:
       script: "var d = document.getElementById('audit-detail-row'); !!(d && d.textContent.indexOf('prev_hash') >= 0 && d.textContent.indexOf('this_hash') >= 0)"
       timeoutMs: 15000
 
-  # ---- 9. hash chain 衔接核对：页内带凭证 fetch /api/audit/query，逐位比对最新两条 ----
+  # ---- 9. 审计记录就绪后，读取 API 并断言最新两条的 hash chain 衔接 ----
   #    entries[0]=task_result(最新)、entries[1]=task_submitted：
   #    同一 task_id 且 entries[0].prev_hash === entries[1].this_hash（HMAC 链衔接）
   - target: web
     action:
-      type: waitForCondition
+      type: evaluate
       name: hash chain prev/this 衔接一致(apiFetch 同源鉴权)
       script: |
         (async function () {
@@ -216,6 +216,7 @@ steps:
             && typeof e[0].prev_hash === 'string' && e[0].prev_hash.length >= 32
             && e[0].prev_hash === e[1].this_hash;
         })()
+      expectTruthy: true
       timeoutMs: 20000
 
   # ---- 10. 留证截图（审计页终态）----
