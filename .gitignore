@@ -88,5 +88,6 @@ data/
 docs/launch/
 docs/PROMOTION_PLAN.md
 
-# 官网分享卡（docs/site 随 Pages 部署，需要入库）
+# 官网分享卡与控制台演示素材（docs/site 随 Pages 部署，需要入库）
 !docs/site/og.png
+!docs/site/console-*.png

@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-642-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -18,6 +18,10 @@
 **Put your AI agent on a real Windows box:** bring up a Relay, install the Agent on an authorized Windows machine (outbound-only — no inbound port, NAT just works), add `reins-mcp` to Claude Desktop or Cursor, then ask your agent to run `hostname` on it. [AI-agent quickstart](#ai-agent-quickstart--claude-on-a-real-windows-box) · [Ops quickstart](#quickstart) · [Watch the demo](https://v-t-v.github.io/reins/)
 
 ![demo](./docs/demo/demo-overview.svg)
+
+![Reins web console, recorded](./docs/site/console-demo.gif)
+
+*The embedded web console, recorded on a local demo with real v5.0.0 binaries (three agents on one host): sign in with the admin credential and the sidebar lists every machine it may manage — hostname, OS, version, time online, capabilities, tags — then run a read-only PowerShell command, batch to every machine tagged `env=prod`, open the audit log, and sign back in as a tenant operator who sees only that tenant's two machines. Captions were added; IDs and hostnames are sample values.*
 
 reins lets a small team run remote operations on a fleet of Windows/Linux machines from one terminal: command execution, file transfer, interactive shell, port forwarding, multi-step deploy orchestration, batch dispatch, monitoring — over **reverse WebSocket connections** that traverse NAT without opening a single inbound port on your hosts.
 
@@ -141,6 +145,7 @@ Linux agent: `./reins-agent run -relay ws://<relay>:7780/agent -token <token>` (
 | Monitoring | `monitor top` (glances-style TUI: CPU/mem/disk/net/GPU), snapshots + diff, smart scheduling picks the least-loaded agent, Prometheus `/metrics`, webhook alerts |
 | Diagnostics | remote `net ping/dns/trace/ports/check`, `logs tail/search`, `find name/grep/du`, `sysinfo`, fleet `topology`/`diagnose`/`compare` |
 | Fleet admin | agent enroll/revoke, service/proc/power management, process watchdog, cron, self-update with health check & automatic rollback |
+| Web console | embedded four-tab console. The sidebar lists exactly the machines the signed-in credential may manage, each with hostname, OS, version, time online, capabilities and tags. Overview (runtime metrics + live result stream over SSE) · Task execution (run PowerShell, scripts, file transfers or screenshots from the browser; fan one command out to every machine with a tag, per-target progress; interactive terminal; large-file transfer) · Task history (filter by status, type or agent; click a row to load its result) · Audit log (browse the hash chain, click a row for the full record, CEF/Syslog SIEM export). `?token=` or same-origin cookie login goes through the same server-bound credential gate as CLI/MCP |
 | Security | mTLS + CA + CRL, multi-credential RBAC with server-bound identities (admin/operator/viewer), object-level tenant isolation, org enable/disable flag (fail-closed; not yet exposed over HTTP), command policy (32-entry blacklist default, optional allow-only, enforced Relay- *and* Agent-side), audit hash chain + CEF/Syslog/JSON SIEM export, secrets (TTL, one-time), script library with path-traversal protection |
 
 Full CLI reference: run `reins` (50+ commands, exit codes 0–5). API contract: [deploy/openapi.yaml](./deploy/openapi.yaml) (40+ endpoints).
@@ -212,7 +217,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 | | |
 |---|---|
 | Go files / LOC | 269 / 34,300+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-11-30) |
-| Tests / benchmarks | 641 / 35 (`^func Test` / `^func Benchmark`, measured 2026-11-30) |
+| Tests / benchmarks | 642 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-16) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
@@ -223,6 +228,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 - **Single Relay is the default deployment**; multi-relay failover and the Redis TaskStore/EventBus federation exist and are tested, but production-hardening continues.
 - **Tenant isolation is not a hard multi-tenant boundary.** Everyone on a Relay shares one process, one command policy and one update repository, and the Relay operator can do anything. Isolate customers or clearance levels with separate Relays.
 - Command blacklist is best-effort by design; enable allow-only mode (`-policy-allow` on Relay, `policy_allow` on Agent) for strict environments.
+- **The web console UI is Chinese-language only.** Its labels, buttons and messages have not been localized, and part of the CLI's output is Chinese as well.
 
 ## Documentation
 
