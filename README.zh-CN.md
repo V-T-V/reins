@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-642-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -17,6 +17,10 @@
 **让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/zh/)
 
 ![demo](./docs/demo/demo-overview.svg)
+
+![Reins Web 控制台实录](./docs/site/console-demo.gif)
+
+*内嵌 Web 控制台的本地演示实录（真实的 v5.0.0 二进制，三个 Agent 跑在同一台主机上）：管理员凭据登录，左侧列出它有权管理的每一台机器——主机名、系统、版本、在线时长、能力、标签；接着执行一条只读 PowerShell 命令、按标签 `env=prod` 批量下发、查看审计日志，最后换成租户 operator 登录，只看得到该租户的两台机器。字幕为后期添加，ID 与主机名是示例值。*
 
 远程运维 **Windows(一等公民)** 与 Linux 主机:命令执行、文件传输、交互式 Shell、端口转发、多步编排、批量分发、系统监控、告警、自更新。通过**反向 WebSocket** 中继穿透 NAT——被控端**零入站端口**,Relay 单二进制自托管,mTLS + 内置 CA + 多租户 RBAC + 防篡改审计链,并为 AI 代理提供**规则门禁**(操作前必读项目运维规则)。
 
@@ -215,6 +219,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | 能力 | 说明 |
 |------|------|
 | **多租户 RBAC** | `tenant:role:secret` 凭据,租户与角色由 **Relay 配置绑定**(请求方自称的前缀不参与判定);对象级租户隔离(Agent/任务/审计/事件流/Secret);组织按凭据自动建立、bbolt 持久化,禁用即失效(跨重启保持) |
+| **Web 控制台** | Relay 内嵌,四个页签:概览(运行指标 + SSE 实时结果流)/ 任务执行(浏览器里执行 PowerShell、脚本、文件传输、截图;按标签批量分发并逐台显示进度;交互式终端;大文件传输)/ 任务历史(按状态、类型、Agent 筛选,点一行加载结果)/ 审计日志(浏览 hash chain,点一行看完整记录,CEF/Syslog 导出)。侧栏只列出当前凭据有权管理的机器,每张卡片带 ID、主机名、系统、版本、在线时长、能力、标签 |
 | **审计防篡改** | hash chain + SIEM 导出(CEF/Syslog/JSON) |
 | **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch` |
 | **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`) |
@@ -651,7 +656,7 @@ info, _ := c.Sysinfo("agent-1")
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 641(`^func Test` 全仓口径,2026-11-30) |
+| 测试用例 | 642(`^func Test` 全仓口径,2026-12-16) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
@@ -662,6 +667,7 @@ info, _ := c.Sysinfo("agent-1")
 - **单 Relay 是默认部署形态**;多 Relay 故障切换与 Redis TaskStore/EventBus 联邦已实现并有测试,生产硬化持续中。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
+- **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。
 
 ---
 
