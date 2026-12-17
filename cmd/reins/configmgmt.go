@@ -76,17 +76,17 @@ func configSet(cfg config, args []string) error {
 
 	linux := isLinuxAgent(cfg, agentID)
 	// 1. 备份:失败就不动原文件
-	var stdout string
 	var err error
 	if linux {
-		stdout, err = runOpsScript(cfg, agentID, configBackupSh(filePath), 5)
+		_, err = runOpsScript(cfg, agentID, configBackupSh(filePath), 5)
 	} else {
-		stdout, err = runOpsTask(cfg, agentID, configBackupPS(filePath), 5)
+		_, err = runOpsTask(cfg, agentID, configBackupPS(filePath), 5)
 	}
 	if err != nil {
 		return fmt.Errorf("备份失败,未修改 %s: %w", filePath, err)
 	}
 	// 2. 修改
+	var stdout string
 	if linux {
 		stdout, err = runOpsScript(cfg, agentID, configSetSh(filePath, key, val), 10)
 	} else {

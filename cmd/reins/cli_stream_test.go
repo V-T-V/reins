@@ -52,8 +52,7 @@ func TestTaskStreamExitCodes(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			fr := sseRelay(t, c.lines...)
 			var err error
-			var out string
-			out = captureStdout(t, func() {
+			out := captureStdout(t, func() {
 				err = taskStream(fr.cfg(), []string{"-a", "a1", "-c", "Get-Date"})
 			})
 			reqs := fr.requests("POST", "/api/tasks/stream")

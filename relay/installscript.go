@@ -67,13 +67,16 @@ func bakeableHost(host string) bool {
 		return false
 	}
 	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']') {
+		if !bakeableHostChar(host[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func bakeableHostChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']'
 }
 
 // psSingleQuotedInner 给 PowerShell 单引号字面量准备内容:单引号串里什么都不展开,唯一要

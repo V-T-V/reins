@@ -50,7 +50,7 @@ func parseEventsArgs(args []string) (filter string, jsonOut bool, err error) {
 type eventRecord struct {
 	Event string          `json:"event"`
 	Data  json.RawMessage `json:"data"`
-	Ts    string          `json:"ts"`
+	TS    string          `json:"ts"`
 }
 
 // marshalEvent 把一条事件编成一行 JSON。data 不是合法 JSON(空 / 纯文本)时按字符串输出——

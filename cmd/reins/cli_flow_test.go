@@ -215,9 +215,9 @@ func TestEventsArgsAndJSON(t *testing.T) {
 		Data  struct {
 			AgentID string `json:"agent_id"`
 		} `json:"data"`
-		Ts string `json:"ts"`
+		TS string `json:"ts"`
 	}
-	if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Event != "task_result" || rec.Data.AgentID != "a1" || rec.Ts != "2026-12-17T00:00:00Z" {
+	if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Event != "task_result" || rec.Data.AgentID != "a1" || rec.TS != "2026-12-17T00:00:00Z" {
 		t.Errorf("正常事件的 JSON 行 = %s (%v)", line, err)
 	}
 	for _, ev := range []*sseEvent{{event: "x"}, {event: "x", data: []byte(`plain text`)}, {event: `we"ird`, data: []byte(`{}`)}} {
@@ -690,6 +690,9 @@ func TestCronListAddDelete(t *testing.T) {
 			t.Fatalf("cron add: %v", err)
 		}
 	})
+	if !strings.Contains(out, "ID: r-new") {
+		t.Errorf("默认启用的 add 输出 = %q", out)
+	}
 	if body := string(fr.requests("POST", "/api/crons")[1].Body); strings.Contains(body, "enabled") || strings.Contains(body, "created_at") {
 		t.Errorf("默认启用的规则不应带 enabled / created_at: %s", body)
 	}

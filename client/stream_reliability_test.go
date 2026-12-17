@@ -29,13 +29,13 @@ func sseServer(t *testing.T, lines ...string) *httptest.Server {
 }
 
 // streamOrFail 在 goroutine 里执行流式任务;2 秒内不返回即判定为挂死。
-func streamOrFail(t *testing.T, srv *httptest.Server) (*proto.TaskResult, error, []string) {
+func streamOrFail(t *testing.T, srv *httptest.Server) (*proto.TaskResult, []string, error) {
 	t.Helper()
 	c := New(srv.URL, "")
 	type out struct {
 		res    *proto.TaskResult
-		err    error
 		events []string
+		err    error
 	}
 	done := make(chan out, 1)
 	go func() {
@@ -43,11 +43,11 @@ func streamOrFail(t *testing.T, srv *httptest.Server) (*proto.TaskResult, error,
 		res, err := c.StreamCommand(context.Background(), "agent-1", "test", 5, func(event string, _ json.RawMessage) {
 			events = append(events, event)
 		})
-		done <- out{res, err, events}
+		done <- out{res, events, err}
 	}()
 	select {
 	case o := <-done:
-		return o.res, o.err, o.events
+		return o.res, o.events, o.err
 	case <-time.After(2 * time.Second):
 		t.Fatalf("StreamCommand 2 秒内没有返回(挂死): %v", done)
 		return nil, nil, nil
@@ -72,7 +72,7 @@ func TestSDKStreamEndsWithoutResultReturns(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			res, err, events := streamOrFail(t, sseServer(t, c.lines...))
+			res, events, err := streamOrFail(t, sseServer(t, c.lines...))
 			if err == nil {
 				t.Fatalf("流没有以 task_result 结束,应返回错误,实际 res=%+v events=%v", res, events)
 			}
@@ -98,7 +98,7 @@ func TestSDKStreamEndsWithoutResultReturns(t *testing.T) {
 func TestSDKStreamLargeResultNotTruncated(t *testing.T) {
 	big := strings.Repeat("x", 300*1024) + "-TAIL"
 	resJSON := mustJSON(proto.TaskResult{TaskID: "t1", Success: true, Stdout: big, ExitCode: 0, Data: json.RawMessage(`"` + strings.Repeat("i", 400*1024) + `"`)})
-	res, err, events := streamOrFail(t, sseServer(t,
+	res, events, err := streamOrFail(t, sseServer(t,
 		"event: task_progress\ndata: {\"task_id\":\"t1\",\"percent\":100}\n\n",
 		// 与 Relay 的 writeSSE 同形:外层 data 就是 TaskResult 对象
 		"event: task_result\ndata: {\"agent_id\":\"agent-1\",\"data\":"+resJSON+",\"ts\":1}\n\n"))

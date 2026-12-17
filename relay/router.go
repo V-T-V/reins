@@ -1232,12 +1232,15 @@ func validCronRuleID(id string) bool {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+		if !cronIDChar(id[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func cronIDChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
 }
 
 // --- H2 定时任务 ---
@@ -1552,12 +1555,15 @@ func normalizeSHA256(s string) (string, bool) {
 		return "", false
 	}
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+		if !hexDigit(s[i]) {
 			return "", false
 		}
 	}
 	return strings.ToLower(s), true
+}
+
+func hexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
 // handleTransferUpload 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。

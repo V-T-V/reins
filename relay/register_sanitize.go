@@ -107,10 +107,13 @@ func validXferAddr(a string) bool {
 		return false // 不带括号的 IPv6(CLI 拼不出合法 URL)
 	}
 	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+		if !hostnameChar(host[i]) {
 			return false
 		}
 	}
 	return host != ""
+}
+
+func hostnameChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
 }
