@@ -84,7 +84,12 @@ func taskStream(cfg config, args []string) error {
 	for {
 		ev, err := scanner.Next()
 		if err != nil {
-			return nil
+			// 流在 task_result 之前结束:此前静默按成功退出(退出码 0)。
+			// Ctrl+C 中止不算错误;其它原因(Relay 断开 / 中途出错)任务可能仍在运行 → 退出码 3。
+			if ctx.Err() != nil {
+				return nil
+			}
+			return errWaitTimeout("流在收到结果前结束,任务可能仍在运行,可用 `reins task result " + taskID + "` 稍后查询")
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -119,11 +124,35 @@ func taskStream(cfg config, args []string) error {
 			if r.Stderr != "" {
 				fmt.Printf("--- stderr ---\n%s\n", filterCLIXML(r.Stderr))
 			}
+			if r.Error != "" {
+				fmt.Printf("错误: %s\n", r.Error)
+			}
+			// 退出码与 `task run` 同一套约定:任务失败 = 2(此前失败也退出码 0,脚本无从判断)
+			if !r.Success {
+				return errTaskFailed("任务执行失败")
+			}
+			return nil
+		case "task_queued":
+			// Agent 离线:任务已落盘排队,上线后执行。口径同 `task run` 的离线缓存分支。
+			var q struct {
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal(ev.data, &q)
+			fmt.Fprintf(os.Stderr, "\n%s\n", q.Message)
+			fmt.Fprintf(os.Stderr, "上线后自动投递,可用 `reins task result %s` 查询结果\n", taskID)
 			return nil
 		case "error":
-			return fmt.Errorf("错误: %s", string(ev.data))
+			var e struct {
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal(ev.data, &e)
+			msg := e.Message
+			if msg == "" {
+				msg = string(ev.data)
+			}
+			return fmt.Errorf("错误: %s", msg)
 		case "timeout":
-			return fmt.Errorf("任务超时")
+			return errWaitTimeout("任务超时,可能仍在运行,可用 `reins task result " + taskID + "` 稍后查询")
 		}
 	}
 }

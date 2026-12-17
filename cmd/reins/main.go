@@ -624,7 +624,12 @@ func looksLikeLocalPath(s string) bool {
 // 日志实证任务多为亚秒级完成却要等轮询对齐),1s 轮询兜底(SSE 断连/事件
 // 丢失/cancelled 类无 result 事件的终态仍可靠)。
 // 返回 (true, nil) 表示拿到终态; (false, nil) 表示被中断或超时(已在 stderr 提示)。
+//
+// taskFailed 在这里清零再按本次结果置位。此前只有失败分支写它、成功分支不动:同进程里
+// 多次等待(deploy 步骤的 retry、多步 playbook)时,上一次失败的标记会留给下一次——
+// 重试明明成功,runTaskSync 仍按 taskFailed 判「任务失败」,部署中止。
 func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bool, error) {
+	taskFailed = false
 	deadline := time.Now().Add(time.Duration(timeout+10) * time.Second)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
