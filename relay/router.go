@@ -1542,6 +1542,24 @@ func (r *Relay) handleShellClose(w http.ResponseWriter, req *http.Request) {
 
 // --- J2 大文件传输 stream-through ---
 
+// normalizeSHA256 校验并归一化请求里的 sha256 参数:空串原样返回(不带摘要的上传仍允许),
+// 其余必须是 64 位十六进制(大小写均可),返回小写。
+func normalizeSHA256(s string) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	if len(s) != 64 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
 // handleTransferUpload 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
 //
 // Console 用 multipart 或 raw body 上传文件。Relay 做 stream-through：
@@ -1568,6 +1586,13 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, agentID) {
 		return
 	}
+	// 摘要会原样进 Agent 的上传 init 并参与完成比对:非 64 位十六进制在这里就拒绝
+	// (畸形值走到 Agent 才在失败日志的定长切片上出问题)。大写归一成小写——Agent 比对区分大小写。
+	sha256sum, ok := normalizeSHA256(req.URL.Query().Get("sha256"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("sha256 必须是 64 位十六进制")))
+		return
+	}
 	if transferID == "" {
 		transferID = "xfer-" + fmt.Sprint(time.Now().UnixNano())
 	}
@@ -1584,7 +1609,6 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	defer conn.unregisterXferChannels(transferID)
 
 	// 2. 发 init
-	sha256sum := req.URL.Query().Get("sha256")
 	// FT 修复:大文件经 nginx 反代时,Content-Length 可能不可靠或 -1(chunked)。
 	// 优先用 query 参数 size(CLI 显式传),其次用 ContentLength。
 	fileSize := req.ContentLength
@@ -1694,7 +1718,7 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		if complete.Success {
 			rate := float64(complete.Bytes) / 1024 / 1024 / elapsed.Seconds()
 			log.Printf("[xfer] 上传完成 %s agent=%s: %d bytes %.2f MB/s %s sha=%s",
-				transferID, agentID, complete.Bytes, rate, elapsed.Truncate(time.Millisecond), complete.SHA256Actual[:16])
+				transferID, agentID, complete.Bytes, rate, elapsed.Truncate(time.Millisecond), truncate(complete.SHA256Actual, 16))
 			// M1:文件传输指标埋点(成功次数 + 字节)
 			metrics.IncXfer("upload_success", 1)
 			metrics.IncXfer("upload_bytes", complete.Bytes)

@@ -210,7 +210,7 @@ func (a *Agent) downloadTo(ctx context.Context, rawURL, wantSHA string) error {
 	got := hex.EncodeToString(h.Sum(nil))
 	if wantSHA != "" && got != wantSHA {
 		os.Remove(dst)
-		return fmt.Errorf("SHA256 不符: 仓库=%s 下载=%s", wantSHA[:16], got[:16])
+		return fmt.Errorf("SHA256 不符: 仓库=%s 下载=%s", shortHash(wantSHA), shortHash(got))
 	}
 	return nil
 }
