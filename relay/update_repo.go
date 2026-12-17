@@ -379,7 +379,7 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 		// 新 CLI 显式传 mode=download 时也要过 update_dl 能力门)
 		body.Mode = "inline"
 	}
-	if body.Mode == "download" && !r.agents.Supports(body.AgentID, "update_dl") {
+	if body.Mode == "download" && !r.agents.Supports(body.AgentID, proto.CapUpdateDL) {
 		// 能力门:旧 Agent 无 update_dl → 降级 legacy 内联(行为与旧版一致)
 		log.Printf("[update] agent %s 无 update_dl 能力,download 模式降级为 inline", body.AgentID)
 		body.Mode = "inline"

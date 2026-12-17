@@ -690,6 +690,9 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			}
 			agentID = reg.AgentID
 			wc.biz = agentID
+			// 自报的展示字段先收敛(能力只认已知类型、去控制字符 / 格式字符、限长)再进注册表、
+			// 事件流与日志——见 sanitizeRegister
+			sanitizeRegister(&reg)
 			was := r.agents.Register(reg, wc)
 			// 注册表条目的租户以绑定为准:全局 admin 注册一个租户 Agent 的 ID 时,归属仍是
 			// 该租户(此前条目租户取连接租户,admin 连接一上来租户就被锁在自己的 Agent 之外)。

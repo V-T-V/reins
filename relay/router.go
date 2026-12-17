@@ -1779,7 +1779,7 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	}
 	// S4:能力协商。分片下载(offset>0)需要 Agent 支持 xfer_offset。
 	// 旧 Agent 无此能力 → 显式拒绝(而非静默从头读返回错误内容,导致 CLI 死循环重试)。
-	if init.Offset > 0 && !r.agents.Supports(agentID, "xfer_offset") {
+	if init.Offset > 0 && !r.agents.Supports(agentID, proto.CapXferOffset) {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 不支持分片下载(xfer_offset),请升级 Agent")))
 		return
 	}
