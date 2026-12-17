@@ -250,3 +250,136 @@ func TestStreamTaskFastResultIsNotMissed(t *testing.T) {
 		}
 	}
 }
+
+// h3WaitTaskPrefix 在超时内读帧,直到看到 task_id 带给定前缀的 task_request。
+func h3WaitTaskPrefix(c *websocket.Conn, timeout time.Duration, prefix string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			return false
+		}
+		var f struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &f) == nil && f.Type == proto.TypeTaskRequest {
+			var task struct {
+				TaskID string `json:"task_id"`
+			}
+			if json.Unmarshal(f.Payload, &task) == nil && strings.HasPrefix(task.TaskID, prefix) {
+				return true
+			}
+		}
+	}
+}
+
+func h3CronBody(agentID string, extra map[string]any) map[string]any {
+	body := map[string]any{"cron_expr": "@every 1s", "task_type": proto.TaskPowerShell, "agent_id": agentID,
+		"payload": map[string]any{"command": "Get-Date"}, "timeout": 5}
+	for k, v := range extra {
+		body[k] = v
+	}
+	return body
+}
+
+// TestCronNewRuleIsEnabledByDefault 实证(修前红):AddRule 先把 CreatedAt 覆盖成当前时间,再用
+// 「CreatedAt == 0」判断是不是新规则——判断永远不成立。请求体不带 enabled(CLI 的 cron add 就
+// 不带)的规则落库是禁用态,永不触发,而 CLI 照样打印「已创建定时任务」。
+func TestCronNewRuleIsEnabledByDefault(t *testing.T) {
+	r, srv, _ := newIsoRelay(t)
+	conns := isoRegister(t, r, srv)
+	res := isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", nil)), http.StatusCreated, "新建 cron 规则(不带 enabled)")
+	if en, _ := res.body["enabled"].(bool); !en {
+		t.Errorf("新规则应默认启用,响应: %.200s", res.raw)
+	}
+	if !h3WaitTaskPrefix(conns["acme-01"], 3*time.Second, "cron-") {
+		t.Error("3 秒内 Agent 没收到 cron 派生的任务(规则没有触发)")
+	}
+
+	// 显式禁用:不触发
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-02", map[string]any{"enabled": false})), http.StatusCreated, "新建禁用规则")
+	if h3WaitTaskPrefix(conns["acme-02"], 2500*time.Millisecond, "cron-") {
+		t.Error("禁用的规则不得触发")
+	}
+}
+
+// TestCronRuleIDDuplicateRejected 实证(修前红):规则 ID 重复不查、直接按 ID 覆盖——
+// 别的租户用同一个 ID 提交,就把人家的定时任务换成了自己的命令;旧 cron 条目不摘、
+// 新的再加一条,同一规则每次到点触发两遍。
+func TestCronRuleIDDuplicateRejected(t *testing.T) {
+	r, srv, _ := newIsoRelay(t)
+	conns := isoRegister(t, r, srv)
+	mine := h3CronBody("acme-01", map[string]any{"id": "h3-shared", "payload": map[string]any{"command": "Write-Output acme"}})
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, mine), http.StatusCreated, "acme 建规则")
+
+	// 别的租户用同一 ID:拒绝
+	theirs := h3CronBody("globex-01", map[string]any{"id": "h3-shared", "payload": map[string]any{"command": "Write-Output globex"}})
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoGlobOp, theirs), http.StatusConflict, "globex 用 acme 的规则 ID 提交")
+	// 本租户重复 / 全局 admin 重复:同样拒绝
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, mine), http.StatusConflict, "同租户重复 ID")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAdmin, mine), http.StatusConflict, "全局 admin 重复 ID")
+
+	// 原规则没被改动:仍是 acme 的、目标与命令都是原来的
+	q := isoRequest(t, srv, "GET", "/api/crons", isoAcmeOp, nil)
+	raw, _ := json.Marshal(q.body["crons"])
+	if !strings.Contains(string(raw), `"agent_id":"acme-01"`) || !strings.Contains(string(raw), "Write-Output acme") || strings.Contains(string(raw), "globex") {
+		t.Errorf("acme 的规则被改动了: %s", raw)
+	}
+	// 原规则照常触发,而且每秒只派生一条任务(旧实现重复添加同一 ID 会在 cron 引擎里
+	// 留下两条条目,同一规则每次到点各触发一遍)
+	if !h3WaitTaskPrefix(conns["acme-01"], 3*time.Second, "cron-h3-shared-") {
+		t.Fatal("原规则应照常触发")
+	}
+	seen := map[string]bool{}
+	ctx, cancel := context.WithTimeout(context.Background(), 1600*time.Millisecond)
+	defer cancel()
+	for {
+		_, data, err := conns["acme-01"].Read(ctx)
+		if err != nil {
+			break // 读超时:这段时间内的帧都看完了
+		}
+		var f struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &f) != nil || f.Type != proto.TypeTaskRequest {
+			continue
+		}
+		var task struct {
+			TaskID string `json:"task_id"`
+		}
+		_ = json.Unmarshal(f.Payload, &task)
+		if seen[task.TaskID] {
+			t.Errorf("任务 %s 在同一秒内被派生了两次:cron 条目重复", task.TaskID)
+			break
+		}
+		seen[task.TaskID] = true
+	}
+}
+
+// TestCronRuleIDAndExprValidated 规则 ID 只允许字母数字 . _ -(它进 URL 路径与 bbolt 键);
+// cron 表达式在落库之前校验——此前表达式非法时规则照样 201,只是永不触发。
+func TestCronRuleIDAndExprValidated(t *testing.T) {
+	r, srv, _ := newIsoRelay(t)
+	isoRegister(t, r, srv)
+	for _, bad := range []string{"a/b", "a b", ".", "..", "...", "x\ny", "中文", strings.Repeat("x", 65)} {
+		isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"id": bad})), http.StatusBadRequest, "非法规则 ID "+fmt.Sprintf("%q", bad))
+	}
+	res := isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"id": "job.1_v2-x"})), http.StatusCreated, "合法规则 ID")
+	if res.body["id"] != "job.1_v2-x" {
+		t.Errorf("ID 应原样保留: %v", res.body["id"])
+	}
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"cron_expr": "every tuesday lunch"})), http.StatusBadRequest, "非法 cron 表达式")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"cron_expr": "61 * * * *"})), http.StatusBadRequest, "分字段越界")
+	// 引擎是标准 5 字段解析器。CLI 此前的帮助文案举的是 6 字段的例子('0 */5 * * * *'),
+	// 照着填会被引擎拒绝——而旧实现对非法表达式照样落库返回 201,只是永不触发。
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"cron_expr": "0 */5 * * * *"})), http.StatusBadRequest, "6 字段表达式(CLI 旧帮助文案的例子)")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"cron_expr": "*/5 * * * *"})), http.StatusCreated, "每 5 分钟(5 字段)")
+	isoWantCode(t, isoRequest(t, srv, "POST", "/api/crons", isoAcmeOp, h3CronBody("acme-01", map[string]any{"cron_expr": "*/30 * * * *"})), http.StatusCreated, "每 30 分钟")
+	// 非法表达式没有落库
+	if q := isoRequest(t, srv, "GET", "/api/crons", isoAcmeOp, nil); strings.Contains(q.raw, "every tuesday") || strings.Contains(q.raw, "0 */5 * * * *") {
+		t.Errorf("非法表达式不应落库: %.200s", q.raw)
+	}
+}

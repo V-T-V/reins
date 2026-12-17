@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -58,7 +59,20 @@ func (s *Scheduler) Stop() {
 	}
 }
 
-// AddRule 新增定时规则并持久化 + 调度。
+// errCronRuleExists 规则 ID 已存在(HTTP 层映射成 409)。
+var errCronRuleExists = errors.New("规则 ID 已存在")
+
+// AddRule 新增定时规则并持久化 + 调度。ID 已存在一律拒绝(要改规则请先删除再建)。
+//
+// 2026-12-17 复查修掉三处:
+//   - 此前先写 CreatedAt=now,再拿「CreatedAt == 0」判断是不是新规则——判断永远不成立,
+//     不带 enabled 的规则(CLI 的 cron add 就不带)落库即禁用、永不触发;
+//   - ID 重复不查、按 ID 直接覆盖:别的租户用同一个 ID 提交就替换掉人家的定时任务,
+//     而且旧 cron 条目不摘、新的再加一条,同一规则每次到点触发两遍;
+//   - cron 表达式非法时规则照样落库并返回成功,只是永不触发(错误只进日志)。
+//
+// CreatedAt<0 是「创建为禁用」的标记(CLI --disabled / REST 显式 enabled:false);
+// 其余新规则默认启用。
 func (s *Scheduler) AddRule(rule CronRule) error {
 	if rule.ID == "" {
 		return fmt.Errorf("规则 ID 不能为空")
@@ -66,21 +80,14 @@ func (s *Scheduler) AddRule(rule CronRule) error {
 	if rule.CronExpr == "" {
 		return fmt.Errorf("cron 表达式不能为空")
 	}
-	now := time.Now().UnixMilli()
-	rule.CreatedAt = now
-	// P1-C6 修复:不强制覆盖 Enabled。用 CreatedAt==0 判断是否新规则(新规则默认启用)。
-	// 但 CronRule.Enabled 是 bool(零值 false),无法区分"未设"和"显式 false"。
-	// 妥协:新规则(CreatedAt==0 即未创建过)默认 true,已存在规则保留原值。
-	// CLI commands.go 用 --disabled 创建时传 Enabled=*false,CreatedAt 未设(0),
-	// 会被这里改回 true——为支持 disabled,CLI 端用 CreatedAt<0 作禁用标记。
-	if rule.CreatedAt == 0 || rule.Enabled {
-		rule.Enabled = true
+	if _, err := cron.ParseStandard(rule.CronExpr); err != nil {
+		return fmt.Errorf("cron 表达式无效: %w", err)
 	}
-	// 如果 CLI 想创建禁用规则,会设 CreatedAt=-1(哨兵值),这里识别
-	if rule.CreatedAt < 0 {
-		rule.Enabled = false
-		rule.CreatedAt = now
+	if existing := s.loadRuleByID(rule.ID); existing != nil {
+		return fmt.Errorf("%w: %s", errCronRuleExists, rule.ID)
 	}
+	rule.Enabled = rule.CreatedAt >= 0
+	rule.CreatedAt = time.Now().UnixMilli()
 
 	// 持久化
 	if err := s.saveRule(rule); err != nil {

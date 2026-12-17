@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1225,6 +1226,20 @@ func (r *Relay) handleRevokeAgent(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
+// validCronRuleID 规则 ID 进 URL 路径与 bbolt 键:只允许字母、数字、. _ -,最长 64。
+func validCronRuleID(id string) bool {
+	if id == "" || len(id) > 64 || strings.Trim(id, ".") == "" { // ".", ".." 会被 URL 路径清洗吃掉
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // --- H2 定时任务 ---
 
 // GET /api/crons —— 列出定时规则(按调用者租户过滤)。
@@ -1263,7 +1278,12 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var rule CronRule
-	if err := json.NewDecoder(req.Body).Decode(&rule); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
+		return
+	}
+	if err := json.Unmarshal(raw, &rule); err != nil {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
 		return
 	}
@@ -1293,17 +1313,40 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
 	}
-	// 生成 ID
+	// 生成 ID;调用方给了 ID 就必须是安全的——它进 URL 路径(DELETE /api/crons/{id})与 bbolt 键,
+	// 带斜杠 / 空白的 ID 建出来就删不掉
 	if rule.ID == "" {
 		rule.ID = "cron-" + fmt.Sprint(time.Now().UnixMilli())
+	} else if !validCronRuleID(rule.ID) {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("规则 ID 只能由字母、数字、. _ - 组成,最长 64 个字符")))
+		return
 	}
 	rule.Tenant = id.Tenant // 服务端维护,请求体声明不参与
+	// enabled 省略 = 启用,显式 false = 禁用。CronRule.Enabled 是 bool,解码后两者无法区分,
+	// 所以单独看一眼请求体里有没有这个字段;CLI 的 --disabled 另带 CreatedAt<0 标记(兼容)。
+	var probe struct {
+		Enabled *bool `json:"enabled"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	if (probe.Enabled != nil && !*probe.Enabled) || rule.CreatedAt < 0 {
+		rule.CreatedAt = -1 // AddRule 识别为「创建为禁用」
+	} else {
+		rule.CreatedAt = 0
+	}
 	if err := r.scheduler.AddRule(rule); err != nil {
+		if errors.Is(err, errCronRuleExists) {
+			writeJSON(w, http.StatusConflict, errMap(err))
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, errMap(err))
 		return
 	}
 	if r.audit != nil {
 		r.audit.Log(AuditEntry{Event: "cron_added", AgentID: rule.AgentID, Operator: id.auditLabel(), Detail: rule.CronExpr, Tenant: id.Tenant})
+	}
+	// 回落库后的规则(ID / enabled / created_at 已由调度器定稿),不回显请求体
+	if stored, ok := r.scheduler.GetRule(rule.ID); ok {
+		rule = stored
 	}
 	writeJSON(w, http.StatusCreated, rule)
 }

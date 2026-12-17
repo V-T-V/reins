@@ -677,11 +677,21 @@ func TestCronListAddDelete(t *testing.T) {
 	if !strings.Contains(out, "ID: r-new") || !strings.Contains(out, "Cron: @every 30s") {
 		t.Errorf("add 输出 = %q", out)
 	}
-	if added.CronExpr != "@every 30s" || added.TaskType != "powershell" || added.Timeout != 60 || added.CreatedAt != -1 || added.Enabled == nil || *added.Enabled {
+	// --disabled:显式 enabled:false,不再靠 CreatedAt=-1 哨兵(Relay 侧区分「省略」与「false」)
+	if added.CronExpr != "@every 30s" || added.TaskType != "powershell" || added.Timeout != 60 || added.CreatedAt != 0 || added.Enabled == nil || *added.Enabled {
 		t.Errorf("add 请求体(禁用态)= %+v", added)
 	}
 	if !strings.Contains(string(added.Payload), `"command":"Get-Date"`) {
 		t.Errorf("payload = %s", added.Payload)
+	}
+	// 不带 --disabled:请求体里不出现 enabled 字段(= 默认启用)
+	out = captureStdout(t, func() {
+		if err := cronAdd(fr.cfg(), []string{"-a", "a1", "-expr", "*/5 * * * *", "-c", "Get-Date"}); err != nil {
+			t.Fatalf("cron add: %v", err)
+		}
+	})
+	if body := string(fr.requests("POST", "/api/crons")[1].Body); strings.Contains(body, "enabled") || strings.Contains(body, "created_at") {
+		t.Errorf("默认启用的规则不应带 enabled / created_at: %s", body)
 	}
 
 	for _, args := range [][]string{{"-expr", "x"}, {"-a", "a1"}, {"-a", "a1", "-t", "bogus", "-expr", "x"}} {
