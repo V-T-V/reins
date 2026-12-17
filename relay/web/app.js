@@ -79,6 +79,7 @@
       // 标记：列表里没有的视为离线
       const onlineIds = new Set();
       (data.agents || []).forEach((a) => {
+        if (!a || typeof a.agent_id !== "string" || !a.agent_id) return; // 坏条目不进列表
         state.agents.set(a.agent_id, a);
         onlineIds.add(a.agent_id);
       });
@@ -130,10 +131,11 @@
       const div = document.createElement("div");
       div.className = "agent-item" + (state.selected === a.agent_id ? " active" : "");
       div.onclick = () => selectAgent(a.agent_id);
-      const caps = (a.capabilities || [])
-        .map((c) => `<span class="cap">${c}</span>`)
+      // 能力名与标签都是 Agent 自报的字段,一律过 esc
+      const caps = (Array.isArray(a.capabilities) ? a.capabilities : [])
+        .map((c) => `<span class="cap">${esc(c)}</span>`)
         .join("");
-      const tags = Object.entries(a.tags || {})
+      const tags = tagEntries(a.tags)
         .map(([k, v]) => `<span class="agent-tag">${esc(k)}=${esc(v)}</span>`)
         .join("");
       const uptime = a.online_since ? `<div class="agent-uptime">● 在线 ${fmtUptime(Date.now() - a.online_since)}</div>` : "";
@@ -154,6 +156,12 @@
       (state.seenAgentIds || []).forEach((id) => ids.add(id));
       dl.innerHTML = Array.from(ids).map((id) => `<option value="${esc(id)}">`).join("");
     }
+  }
+
+  // 标签表只在是普通对象时才有条目(数组 / 字符串 / null 一律当没有)
+  function tagEntries(tags) {
+    if (!tags || typeof tags !== "object" || Array.isArray(tags)) return [];
+    return Object.entries(tags);
   }
 
   // 在线时长格式化(ms → "3 分"/"2 小时 15 分"/"5 天 3 小时")
@@ -181,7 +189,8 @@
       return;
     }
     const agent = state.agents.get(state.selected);
-    const caps = agent ? agent.capabilities : [];
+    // 没有能力的 Agent(capabilities 为 null)也要能出表单——.includes 对 null 会抛
+    const caps = agent && Array.isArray(agent.capabilities) ? agent.capabilities : [];
 
     host.innerHTML = `
       <div class="row">
@@ -267,7 +276,12 @@
       });
       const data = await r.json();
       if (r.ok) {
-        appendResult({ pending: true, task_id: taskId, type, ts: Date.now() });
+        // 结果 / 进度事件可能比这次 POST 的响应先到(局域网里的 Agent 回得很快,真实浏览器里
+        // 量到过 337ms 对 356ms):卡片已经被事件建出来就不再加,否则同一任务两张卡片,
+        // 那张「执行中」的永远留着。
+        if (!document.getElementById("result-" + taskId)) {
+          appendResult({ pending: true, task_id: taskId, type, ts: Date.now() });
+        }
       } else {
         alert("下发失败: " + (data.error || r.status));
       }
@@ -307,6 +321,8 @@
   }
 
   // --- SSE 订阅（D6: 加自动重连）---
+  // 全部监听器都挂在 subscribeSSE 里:重连会新建 EventSource,只挂在第一个连接上的监听器
+  // 在第一次重连之后就再也收不到事件(终端输出 / 传输进度此前就是这样悄悄停掉的)。
   function subscribeSSE() {
     if (state.evtSource) state.evtSource.close();
     const es = new EventSource(sseURL("/api/events"));
@@ -317,12 +333,14 @@
       fetchRecentResults();
     });
     es.addEventListener("agent_online", (e) => {
-      const data = JSON.parse(e.data).data;
+      const data = eventData(e);
+      if (!data || typeof data.agent_id !== "string" || !data.agent_id) return;
       state.agents.set(data.agent_id, data);
       renderAgentList();
     });
     es.addEventListener("agent_offline", (e) => {
-      const data = JSON.parse(e.data).data;
+      const data = eventData(e);
+      if (!data || typeof data.agent_id !== "string") return;
       const id = data.agent_id;
       state.agents.delete(id);
       if (state.selected === id) state.selected = null;
@@ -330,15 +348,22 @@
       renderTaskForm();
     });
     es.addEventListener("task_progress", (e) => {
-      const data = JSON.parse(e.data).data;
+      const data = eventData(e);
+      if (!data || typeof data.task_id !== "string" || !data.task_id) return;
       updatePending(data.task_id, { progress: data });
     });
     es.addEventListener("task_result", (e) => {
-      const data = JSON.parse(e.data).data;
+      const data = eventData(e);
+      if (!data || typeof data.task_id !== "string" || !data.task_id) return;
       updatePending(data.task_id, { result: data });
       // 任务历史/审计页打开时实时跟进
       maybeRefreshTables();
     });
+    // J3 大文件传输进度 / H5 终端输出(Agent 经 Relay 推来的事件)
+    es.addEventListener("file_xfer_progress", onXferProgress);
+    es.addEventListener("file_xfer_complete", onXferComplete);
+    es.addEventListener("shell_output", onShellOutput);
+    es.addEventListener("shell_close", onShellClose);
     // D6 P2-4 修复：onerror 检测连接关闭后主动重连
     es.onerror = () => {
       document.getElementById("relay-info").textContent = "Relay: 连接断开，3s 后重连...";
@@ -353,8 +378,10 @@
       const r = await apiFetch("/api/tasks?limit=10");
       const data = await r.json();
       (data.tasks || []).forEach((t) => {
+        const id = t && t.request && t.request.task_id;
+        if (!id || typeof id !== "string") return;
         if (t.status === "completed" || t.status === "failed") {
-          updatePending(t.request.task_id, { result: { task_id: t.request.task_id, success: t.status === "completed" } });
+          updatePending(id, { result: { task_id: id, success: t.status === "completed" } });
         }
       });
     } catch (e) {}
@@ -362,6 +389,7 @@
 
   // D6：取消任务
   window.__cancelTask = async function (taskId) {
+    if (!taskId) return;
     if (!confirm("确认取消任务 " + taskId + "？")) return;
     const agentID = state.selected || "";
     try {
@@ -382,15 +410,16 @@
       const m = await r.json();
       const el = document.getElementById("metrics-panel");
       if (el) {
+        // 指标是 Relay 自己算的数;仍按数字格式化,不让任何字段原样进 HTML
         el.innerHTML = `
-          <div class="metric"><span class="metric-label">在线 Agent</span><span class="metric-value">${m.agents_online}</span></div>
-          <div class="metric"><span class="metric-label">提交</span><span class="metric-value">${m.tasks_submitted}</span></div>
-          <div class="metric"><span class="metric-label">投递</span><span class="metric-value">${m.tasks_dispatched}</span></div>
-          <div class="metric"><span class="metric-label">完成</span><span class="metric-value ok">${m.tasks_completed}</span></div>
-          <div class="metric"><span class="metric-label">失败</span><span class="metric-value fail">${m.tasks_failed}</span></div>
-          <div class="metric"><span class="metric-label">拦截</span><span class="metric-value fail">${m.tasks_blocked}</span></div>
-          <div class="metric"><span class="metric-label">uptime</span><span class="metric-value">${m.uptime_seconds}s</span></div>
-          <div class="metric"><span class="metric-label">goroutines</span><span class="metric-value">${m.goroutines}</span></div>
+          <div class="metric"><span class="metric-label">在线 Agent</span><span class="metric-value">${num(m.agents_online)}</span></div>
+          <div class="metric"><span class="metric-label">提交</span><span class="metric-value">${num(m.tasks_submitted)}</span></div>
+          <div class="metric"><span class="metric-label">投递</span><span class="metric-value">${num(m.tasks_dispatched)}</span></div>
+          <div class="metric"><span class="metric-label">完成</span><span class="metric-value ok">${num(m.tasks_completed)}</span></div>
+          <div class="metric"><span class="metric-label">失败</span><span class="metric-value fail">${num(m.tasks_failed)}</span></div>
+          <div class="metric"><span class="metric-label">拦截</span><span class="metric-value fail">${num(m.tasks_blocked)}</span></div>
+          <div class="metric"><span class="metric-label">uptime</span><span class="metric-value">${num(m.uptime_seconds)}s</span></div>
+          <div class="metric"><span class="metric-label">goroutines</span><span class="metric-value">${num(m.goroutines)}</span></div>
         `;
       }
     } catch (e) {}
@@ -411,8 +440,10 @@
   function updatePending(taskId, patch) {
     const div = document.getElementById("result-" + taskId);
     if (!div) {
-      // 找不到现有 pending 项，可能是页面刷新后到达，直接追加
-      appendResult(Object.assign({ task_id: taskId }, patch.result || {}));
+      // 找不到现有 pending 项(页面刷新后到达,或任务是从 CLI / 别的页面提交的),直接追加。
+      // patch 原样带上:renderResultHTML 认的是 item.result / item.progress——以前把结果
+      // 字段摊平进 item,落到兜底分支显示成一串 JSON,进度则整个丢掉。
+      appendResult(Object.assign({ task_id: taskId, ts: Date.now() }, patch));
       return;
     }
     // 更新内容
@@ -420,6 +451,14 @@
     Object.assign(existing, patch);
     div.__data = existing;
     div.innerHTML = renderResultHTML(existing);
+  }
+
+  // 取消按钮不带内联事件:task_id 是外部数据(Relay 只校验非空),进了 onclick 属性就是脚本
+  // 注入——esc 把 ' 转成 &#39;,浏览器解码属性值后引号又回来了。Relay 的回流帧检查会拦下
+  // 不属于该 Agent 的进度帧,但页面不该把自己的安全性押在上游。改成 data 属性,由
+  // #result-stream 上的委托监听处理。
+  function cancelButton(taskID) {
+    return `<button class="cancel-btn" data-cancel="${esc(taskID)}">取消</button>`;
   }
 
   function renderResultHTML(item) {
@@ -434,35 +473,36 @@
       // 截图/数据
       if (r.data) {
         const dataObj = typeof r.data === "string" ? safeParse(r.data) : r.data;
-        if (dataObj && dataObj.image) {
-          body += `<img class="result-img" src="${dataObj.image}">`;
-        }
-        if (dataObj && dataObj.screenshot) {
-          body += `<img class="result-img" src="${dataObj.screenshot}">`;
-        }
-        if (dataObj && dataObj.content_b64) {
-          const decoded = atob(dataObj.content_b64);
-          body += `<div class="result-stdout">文件内容 (${dataObj.bytes || decoded.length} bytes):\n${esc(decoded)}</div>`;
-        }
-        if (dataObj && dataObj.steps) {
-          body += `<div class="result-stdout">交互步骤: ${dataObj.steps.length}\n${esc(JSON.stringify(dataObj.steps, null, 2))}</div>`;
+        if (dataObj && typeof dataObj === "object") {
+          // 截图只放行内嵌位图 data URL:这是 Agent 上报的值,原样进 src 属性
+          const shot = imageSrc(dataObj.image || dataObj.screenshot);
+          if (shot) body += `<img class="result-img" src="${shot}">`;
+          if (dataObj.content_b64) {
+            let decoded;
+            try { decoded = atob(String(dataObj.content_b64)); } catch (e) { decoded = "(base64 解码失败)"; }
+            body += `<div class="result-stdout">文件内容 (${num(dataObj.bytes || decoded.length)} bytes):\n${esc(decoded)}</div>`;
+          }
+          if (dataObj.steps) {
+            body += `<div class="result-stdout">交互步骤: ${num(stepsOf(dataObj.steps).length)}\n${esc(JSON.stringify(dataObj.steps, null, 2))}</div>`;
+          }
         }
       }
       return `<span class="ts">[${ts}]</span> <strong>${esc(r.task_id)}</strong>
         <span class="${statusCls}">${r.success ? "✓ 成功" : "✗ 失败"}</span>
-        ${r.duration_ms ? `<span class="ts">${r.duration_ms}ms</span>` : ""}${body}`;
+        ${r.duration_ms ? `<span class="ts">${num(r.duration_ms)}ms</span>` : ""}${body}`;
     }
     if (item.pending) {
-      const taskID = esc(item.task_id);
-      return `<span class="ts">[${ts}]</span> <strong>${taskID}</strong>
+      return `<span class="ts">[${ts}]</span> <strong>${esc(item.task_id)}</strong>
         <span style="color:#d29922">⏳ 执行中 (${esc(item.type || "")})...</span>
-        <button class="cancel-btn" onclick="window.__cancelTask('${taskID}')">取消</button>`;
+        ${cancelButton(item.task_id)}`;
     }
     if (item.progress) {
-      const taskID = esc(item.progress.task_id);
-      return `<span class="ts">[${ts}]</span> <strong>${taskID}</strong>
-        <span style="color:#58a6ff">${esc(item.progress.step)}: ${esc(item.progress.message)} (${item.progress.percent}%)</span>
-        <button class="cancel-btn" onclick="window.__cancelTask('${taskID}')">取消</button>`;
+      // 以卡片自己的 task_id 为准(进度帧里没有 task_id 时取消按钮仍是空操作而不是取消别的任务)
+      const p = item.progress;
+      const progressID = item.task_id || p.task_id;
+      return `<span class="ts">[${ts}]</span> <strong>${esc(progressID)}</strong>
+        <span style="color:#58a6ff">${esc(p.step)}: ${esc(p.message)} (${pct(p.percent)}%)</span>
+        ${progressID ? cancelButton(progressID) : ""}`;
     }
     return `<span class="ts">[${ts}]</span> ${esc(JSON.stringify(item))}`;
   }
@@ -476,6 +516,41 @@
   }
   function safeParse(s) {
     try { return JSON.parse(s); } catch { return null; }
+  }
+  // num 任意值格式化成有限数字的文本(非数字回落 fallback,默认 0)——凡是进 HTML 的数值字段都过它
+  function num(v, fallback) {
+    const n = Number(v);
+    if (isFinite(n)) return String(n);
+    return String(fallback === undefined ? 0 : fallback);
+  }
+  // pct 进度百分比:收敛到 0~100 的整数(同时进文本与 style width)
+  function pct(v) {
+    const n = Number(v);
+    return isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+  }
+  function stepsOf(v) { return Array.isArray(v) ? v : []; }
+  // imageSrc 只放行内嵌位图 data URL(截图执行器的输出形态);其余 scheme 一律不渲染
+  function imageSrc(v) {
+    return typeof v === "string" && /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=]+$/.test(v) ? v : "";
+  }
+  // eventData 取 SSE 事件的 data 载荷({data: {...}})。坏帧 / 形状不对返回 null,监听器不抛。
+  function eventData(e) {
+    const o = safeParse(e.data);
+    const d = o && typeof o === "object" ? o.data : null;
+    return d && typeof d === "object" && !Array.isArray(d) ? d : null;
+  }
+  // own 表查找(不命中原型链上的 constructor 之类的键)
+  function own(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+  }
+
+  // 结果流里的取消按钮(委托:结果卡片是整块重画的,按钮每次都是新元素)
+  const resultStream = document.getElementById("result-stream");
+  if (resultStream) {
+    resultStream.addEventListener("click", function (ev) {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-cancel]") : null;
+      if (btn) window.__cancelTask(btn.getAttribute("data-cancel"));
+    });
   }
 
   // --- 启动 ---
@@ -562,33 +637,34 @@
 
   // SSE 已订阅 shell_output 事件（在 subscribeSSE 里加监听）
 
-  // J3：大文件传输进度（SSE）
-  if (state.evtSource) {
-    state.evtSource.addEventListener("file_xfer_progress", (e) => {
-      const data = JSON.parse(e.data).data;
-      const el = document.getElementById("xfer-progress");
-      if (el) {
-        const mb = (data.bytes_done / 1048576).toFixed(1);
-        const totalMB = data.total > 0 ? (data.total / 1048576).toFixed(1) : "?";
-        const speedMB = data.speed_bps > 0 ? (data.speed_bps / 1048576).toFixed(1) : "0";
-        el.innerHTML = '<div style="background:#21262d;border-radius:4px;padding:8px">' +
-          '<div style="display:flex;justify-content:between">' +
-          '<span>' + data.percent + '% (' + mb + '/' + totalMB + ' MB)</span>' +
-          '<span style="color:#8b949e">' + speedMB + ' MB/s</span></div>' +
-          '<div style="background:#0d1117;border-radius:2px;height:20px;margin-top:4px">' +
-          '<div style="background:#238636;height:100%;width:' + data.percent + '%;border-radius:2px"></div>' +
-          '</div></div>';
-      }
-    });
-    state.evtSource.addEventListener("file_xfer_complete", (e) => {
-      const data = JSON.parse(e.data).data;
-      const el = document.getElementById("xfer-progress");
-      if (el && data.success) {
-        el.innerHTML += '<div style="color:#3fb950;margin-top:4px">✓ 传输完成 sha256=' + (data.sha256_actual || "").substring(0, 16) + '...</div>';
-      } else if (el) {
-        el.innerHTML += '<div style="color:#f85149;margin-top:4px">✗ 传输失败: ' + esc(data.error || "") + '</div>';
-      }
-    });
+  // J3：大文件传输进度（SSE,由 subscribeSSE 挂到每个连接上）。数值字段是 Agent 上报的,
+  // 进度条宽度同时进文本与 style,统一过 pct / num。
+  function onXferProgress(e) {
+    const data = eventData(e);
+    const el = document.getElementById("xfer-progress");
+    if (!data || !el) return;
+    const p = pct(data.percent);
+    const mb = ((Number(data.bytes_done) || 0) / 1048576).toFixed(1);
+    const totalMB = Number(data.total) > 0 ? (Number(data.total) / 1048576).toFixed(1) : "?";
+    const speedMB = Number(data.speed_bps) > 0 ? (Number(data.speed_bps) / 1048576).toFixed(1) : "0";
+    el.innerHTML = '<div style="background:#21262d;border-radius:4px;padding:8px">' +
+      '<div style="display:flex;justify-content:between">' +
+      '<span>' + p + '% (' + mb + '/' + totalMB + ' MB)</span>' +
+      '<span style="color:#8b949e">' + speedMB + ' MB/s</span></div>' +
+      '<div style="background:#0d1117;border-radius:2px;height:20px;margin-top:4px">' +
+      '<div style="background:#238636;height:100%;width:' + p + '%;border-radius:2px"></div>' +
+      '</div></div>';
+  }
+
+  function onXferComplete(e) {
+    const data = eventData(e);
+    const el = document.getElementById("xfer-progress");
+    if (!data || !el) return;
+    if (data.success) {
+      el.innerHTML += '<div style="color:#3fb950;margin-top:4px">✓ 传输完成 sha256=' + esc(String(data.sha256_actual || "").substring(0, 16)) + '...</div>';
+    } else {
+      el.innerHTML += '<div style="color:#f85149;margin-top:4px">✗ 传输失败: ' + esc(data.error || "") + '</div>';
+    }
   }
 
   // J3：上传文件（B2：用 XMLHttpRequest 显示上传进度）
@@ -619,12 +695,14 @@
     };
     xhr.onload = function () {
       if (xhr.status === 200) {
-        var result = JSON.parse(xhr.responseText);
-        el.innerHTML = '<div style="color:#3fb950">✓ 上传成功 ' + result.bytes + ' bytes</div>' +
-          '<div style="color:#8b949e;font-size:12px">SHA256: ' + (result.sha256 || "").substring(0, 32) + '...</div>';
+        var result = safeParse(xhr.responseText) || {};
+        el.innerHTML = '<div style="color:#3fb950">✓ 上传成功 ' + esc(num(result.bytes, "?")) + ' bytes</div>' +
+          '<div style="color:#8b949e;font-size:12px">SHA256: ' + esc(String(result.sha256 || "").substring(0, 32)) + '...</div>';
       } else {
-        try { var e = JSON.parse(xhr.responseText); el.innerHTML = '<span style="color:#f85149">上传失败: ' + esc(e.error || "") + '</span>'; }
-        catch (_) { el.innerHTML = '<span style="color:#f85149">上传失败: HTTP ' + xhr.status + '</span>'; }
+        var e = safeParse(xhr.responseText);
+        el.innerHTML = e && e.error
+          ? '<span style="color:#f85149">上传失败: ' + esc(e.error) + '</span>'
+          : '<span style="color:#f85149">上传失败: HTTP ' + esc(xhr.status) + '</span>';
       }
     };
     xhr.onerror = function () { el.innerHTML = '<span style="color:#f85149">网络错误</span>'; };
@@ -653,33 +731,33 @@
     }, 2000);
   };
 
-  // shell_output 事件处理
-  if (state.evtSource) {
-    state.evtSource.addEventListener("shell_output", (e) => {
-      const data = JSON.parse(e.data).data;
-      if (data.exit) {
-        const content = document.getElementById("shell-content");
-        if (content) { content.innerHTML += '<span style="color:#8b949e">\n[进程退出 code=' + (data.exit_code !== undefined ? data.exit_code : "?") + "]</span>\n"; }
-        state.shellSession = null;
-        return;
-      }
-      if (data.data_b64) {
-        const decoded = decodeURIComponent(escape(atob(data.data_b64)));
-        state.shellOutput += decoded;
-        const content = document.getElementById("shell-content");
-        if (content) {
-          content.textContent += decoded;
-          // 自动滚动到底
-          const term = document.getElementById("terminal");
-          if (term) { term.scrollTop = term.scrollHeight; }
-        }
-      }
-    });
-    state.evtSource.addEventListener("shell_close", (e) => {
-      const content = document.getElementById("shell-content");
-      if (content) { content.innerHTML += '<span style="color:#8b949e">\n[会话已关闭]</span>\n'; }
+  // shell_output / shell_close 事件处理(由 subscribeSSE 挂到每个连接上)
+  function onShellOutput(e) {
+    const data = eventData(e);
+    if (!data) return;
+    const content = document.getElementById("shell-content");
+    if (data.exit) {
+      if (content) { content.innerHTML += '<span style="color:#8b949e">\n[进程退出 code=' + esc(data.exit_code !== undefined ? data.exit_code : "?") + "]</span>\n"; }
       state.shellSession = null;
-    });
+      return;
+    }
+    if (data.data_b64) {
+      let decoded = "";
+      try { decoded = decodeURIComponent(escape(atob(String(data.data_b64)))); } catch (err) { decoded = ""; }
+      state.shellOutput += decoded;
+      if (content) {
+        content.textContent += decoded;
+        // 自动滚动到底
+        const term = document.getElementById("terminal");
+        if (term) { term.scrollTop = term.scrollHeight; }
+      }
+    }
+  }
+
+  function onShellClose() {
+    const content = document.getElementById("shell-content");
+    if (content) { content.innerHTML += '<span style="color:#8b949e">\n[会话已关闭]</span>\n'; }
+    state.shellSession = null;
   }
 
   // === P2-8 批量分发(POST /api/batch 异步批次 + 轮询进度可视化) ===
@@ -700,7 +778,7 @@
       const data = await r.json();
       if (!r.ok) { alert("批量下发失败: " + (data.error || r.status)); return; }
       document.getElementById("batch-progress").style.display = "block";
-      document.getElementById("batch-summary").textContent = "批次 " + data.batch_id.slice(0, 16) + "… 已提交,目标 " + data.total + " 个";
+      document.getElementById("batch-summary").textContent = "批次 " + String(data.batch_id || "").slice(0, 16) + "… 已提交,目标 " + data.total + " 个";
       document.getElementById("batch-bar").style.width = "0%";
       document.getElementById("batch-targets").innerHTML = "";
       if (batchTimer) clearInterval(batchTimer);
@@ -725,7 +803,7 @@
     if (!summary || !bar) return;
     const done = (snap.done || 0), total = (snap.total || 0);
     summary.textContent = "✓ " + snap.succeeded + " 成功 · ✗ " + snap.failed + " 失败 · ⋯ " + snap.pending + " 待投 · " + done + "/" + total;
-    bar.style.width = (snap.percent || 0).toFixed(1) + "%";
+    bar.style.width = Number(snap.percent || 0).toFixed(1) + "%";
     bar.style.background = snap.status === "finished"
       ? ((snap.failed || 0) > 0 ? "#d29922" : "#3fb950")
       : "#2f81f7";
@@ -735,11 +813,18 @@
     const box = document.getElementById("batch-targets");
     if (box && Array.isArray(snap.states)) {
       const color = { succeeded: "#3fb950", failed: "#f85149", running: "#2f81f7", pending: "#8b949e" };
+      // 每个状态项单独兜底:一个畸形项不能让整张列表渲染不出来(此前的 map 会整段抛掉,
+      // 异常被轮询的 catch 吞掉,界面上一片空白也不报错)
       box.innerHTML = snap.states.map(function (st) {
+        if (!st || typeof st !== "object") return "";
+        const id = String(st.AgentID === undefined || st.AgentID === null ? "" : st.AgentID).slice(0, 28);
+        const status = String(st.Status === undefined || st.Status === null ? "" : st.Status);
+        const err = String(st.Error === undefined || st.Error === null ? "" : st.Error);
+        const attempt = Number(st.Attempt) > 1 ? " (第" + Math.floor(Number(st.Attempt)) + "次)" : "";
         return '<div style="border:1px solid #30363d;border-radius:6px;padding:6px 8px;overflow:hidden">' +
-          '<span style="color:' + (color[st.Status] || "#8b949e") + '">●</span> <b>' + st.AgentID.slice(0, 28) + "</b>" +
-          '<span style="float:right;opacity:.75">' + st.Status + (st.Attempt > 1 ? " (第" + st.Attempt + "次)" : "") + "</span>" +
-          (st.Error ? '<div style="opacity:.7;white-space:nowrap;text-overflow:ellipsis;overflow:hidden" title="' + st.Error.replace(/"/g, "&quot;") + '">' + st.Error + "</div>" : "") +
+          '<span style="color:' + (own(color, status) || "#8b949e") + '">●</span> <b>' + esc(id) + "</b>" +
+          '<span style="float:right;opacity:.75">' + esc(status + attempt) + "</span>" +
+          (err ? '<div style="opacity:.7;white-space:nowrap;text-overflow:ellipsis;overflow:hidden" title="' + esc(err) + '">' + esc(err) + "</div>" : "") +
           "</div>";
       }).join("");
     }
@@ -775,10 +860,13 @@
   }
 
   // --- 状态徽章 ---
+  var BADGE_CLS = { completed: "completed", failed: "failed", cancelled: "cancelled" };
+  var BADGE_LABEL = { pending: "待投递", dispatched: "已投递", acknowledged: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
   function statusBadge(status) {
-    var cls = { completed: "completed", failed: "failed", cancelled: "cancelled" }[status] || "running";
-    var label = { pending: "待投递", dispatched: "已投递", acknowledged: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" }[status] || status;
-    return '<span class="badge ' + cls + '">' + label + "</span>";
+    var s = status === undefined || status === null ? "" : String(status);
+    var cls = own(BADGE_CLS, s) || "running";
+    var label = own(BADGE_LABEL, s) || s;
+    return '<span class="badge ' + cls + '">' + esc(label) + "</span>";
   }
 
   function fmtTime(ms) {
@@ -826,21 +914,25 @@
     }
     tbody.innerHTML = "";
     tasks.forEach(function (t) {
+      if (!t || typeof t !== "object") return; // 一条坏记录不能让整张表渲染不出来
       var tr = document.createElement("tr");
       tr.className = "rowclick";
       tr.onclick = function () { toggleTaskDetail(tr, t); };
+      var req = t.request && typeof t.request === "object" ? t.request : {};
       var payloadDesc = "";
       try {
-        var p = typeof t.request.payload === "string" ? JSON.parse(t.request.payload || "{}") : (t.request.payload || {});
-        payloadDesc = p.command || p.path || p.url || p.intent || (p.content ? "脚本 " + p.content.length + " 字符" : "");
+        var p = typeof req.payload === "string" ? JSON.parse(req.payload || "{}") : (req.payload || {});
+        payloadDesc = p && typeof p === "object"
+          ? String(p.command || p.path || p.url || p.intent || (p.content ? "脚本 " + String(p.content).length + " 字符" : "") || "")
+          : "";
       } catch (e) { payloadDesc = ""; }
       tr.innerHTML =
         "<td>" + esc(fmtTime(t.created_at)) + "</td>" +
-        '<td class="cell-id">' + esc(t.request.task_id) + "</td>" +
-        "<td>" + esc(t.request.type) + "</td>" +
-        '<td class="cell-id">' + esc(t.request.agent_id || "") + "</td>" +
+        '<td class="cell-id">' + esc(req.task_id) + "</td>" +
+        "<td>" + esc(req.type) + "</td>" +
+        '<td class="cell-id">' + esc(req.agent_id || "") + "</td>" +
         "<td>" + statusBadge(t.status) + "</td>" +
-        '<td class="cell-detail" title="' + esc(payloadDesc).replace(/"/g, "&quot;") + '">' + esc(payloadDesc) + "</td>";
+        '<td class="cell-detail" title="' + esc(payloadDesc) + '">' + esc(payloadDesc) + "</td>";
       tbody.appendChild(tr);
     });
   }
@@ -848,7 +940,7 @@
   // 行详情:拉 /api/tasks/{id} 取结果,按类型渲染
   var openDetailTaskId = null;
   function toggleTaskDetail(tr, t) {
-    var taskId = t.request.task_id;
+    var taskId = String((t && t.request && t.request.task_id) || "");
     var existing = document.getElementById("hist-detail-row");
     if (existing) existing.remove();
     if (openDetailTaskId === taskId) { openDetailTaskId = null; return; }
@@ -874,13 +966,14 @@
 
   // 按任务类型渲染结果详情(截图/文件内容/命令输出)
   function renderTaskDetail(t, result) {
-    var head = '<div class="kv">任务 <b>' + esc(t.request.task_id) + "</b> · 类型 <b>" + esc(t.request.type) +
-      "</b> · Agent <b>" + esc(t.request.agent_id || "") + "</b> · 状态 <b>" + esc(t.status) + "</b> · 创建 " + esc(fmtTime(t.created_at)) + "</div>";
+    var req = t && t.request && typeof t.request === "object" ? t.request : {};
+    var head = '<div class="kv">任务 <b>' + esc(req.task_id) + "</b> · 类型 <b>" + esc(req.type) +
+      "</b> · Agent <b>" + esc(req.agent_id || "") + "</b> · 状态 <b>" + esc(t.status) + "</b> · 创建 " + esc(fmtTime(t.created_at)) + "</div>";
     // 请求 payload 摘要
     var payloadPre = "";
     try {
-      var p = typeof t.request.payload === "string" ? JSON.parse(t.request.payload || "{}") : (t.request.payload || {});
-      var shown = Object.assign({}, p);
+      var p = typeof req.payload === "string" ? JSON.parse(req.payload || "{}") : (req.payload || {});
+      var shown = p && typeof p === "object" ? Object.assign({}, p) : {};
       // 长内容截断展示(完整内容在审计/结果里)
       ["command", "content", "content_b64", "intent"].forEach(function (k) {
         if (shown[k] && String(shown[k]).length > 400) shown[k] = String(shown[k]).slice(0, 400) + "…(" + String(shown[k]).length + " 字符)";
@@ -894,17 +987,19 @@
     if (result.stderr) body += '<div class="kv" style="color:#f85149">stderr</div><div class="detail-pre">' + esc(result.stderr) + "</div>";
     if (result.data) {
       var dataObj = typeof result.data === "string" ? safeParse(result.data) : result.data;
-      if (dataObj) {
-        if (dataObj.image || dataObj.screenshot) {
-          body += '<div class="kv">截图</div><img class="detail-img" src="' + esc(dataObj.image || dataObj.screenshot) + '">';
+      if (dataObj && typeof dataObj === "object") {
+        // 截图只放行内嵌位图 data URL(与结果流同一条规则)
+        var shot = imageSrc(dataObj.image || dataObj.screenshot);
+        if (shot) {
+          body += '<div class="kv">截图</div><img class="detail-img" src="' + shot + '">';
         }
         if (dataObj.content_b64) {
           var decoded;
-          try { decoded = atob(dataObj.content_b64); } catch (e) { decoded = "(base64 解码失败)"; }
-          body += '<div class="kv">文件内容 (' + (dataObj.bytes || decoded.length) + " bytes)</div><div class=\"detail-pre\">" + esc(decoded) + "</div>";
+          try { decoded = atob(String(dataObj.content_b64)); } catch (e) { decoded = "(base64 解码失败)"; }
+          body += '<div class="kv">文件内容 (' + num(dataObj.bytes || decoded.length) + " bytes)</div><div class=\"detail-pre\">" + esc(decoded) + "</div>";
         }
         if (dataObj.steps) {
-          body += '<div class="kv">交互步骤 (' + dataObj.steps.length + ")</div><div class=\"detail-pre\">" + esc(JSON.stringify(dataObj.steps, null, 2)) + "</div>";
+          body += '<div class="kv">交互步骤 (' + num(stepsOf(dataObj.steps).length) + ")</div><div class=\"detail-pre\">" + esc(JSON.stringify(dataObj.steps, null, 2)) + "</div>";
         }
         // 其余结构化数据兜底展示(坐标/URL/版本号等)
         var rest = Object.assign({}, dataObj);
@@ -914,11 +1009,11 @@
         }
       }
     }
-    var dur = result.duration_ms ? " · 耗时 " + result.duration_ms + "ms" : "";
+    var dur = result.duration_ms ? " · 耗时 " + num(result.duration_ms) + "ms" : "";
     var outcome = result.success
       ? '<span class="badge completed">✓ 成功' + dur + "</span>"
       : '<span class="badge failed">✗ 失败' + dur + "</span>";
-    return head + '<div class="kv">结果 ' + outcome + " · 退出码 " + (result.exit_code !== undefined ? result.exit_code : "?") + "</div>" + body + payloadPre;
+    return head + '<div class="kv">结果 ' + outcome + " · 退出码 " + esc(result.exit_code !== undefined ? result.exit_code : "?") + "</div>" + body + payloadPre;
   }
 
   window.__histPrev = function () { if ((state.histOffset || 0) > 0) window.__loadTasks(Math.max(0, (state.histOffset || 0) - PAGE_SIZE)); };
@@ -972,14 +1067,14 @@
       var tr = document.createElement("tr");
       tr.className = "rowclick";
       tr.onclick = function () { toggleAuditDetail(tr, e); };
-      var cls = AUDIT_EVENT_CLASS[e.event] || "running";
+      var cls = own(AUDIT_EVENT_CLASS, e.event) || "running";
       tr.innerHTML =
         "<td>" + esc(fmtTime(e.ts)) + "</td>" +
         '<td><span class="badge ' + cls + '">' + esc(e.event) + "</span></td>" +
         '<td class="cell-id">' + esc(e.agent_id || "—") + "</td>" +
         '<td class="cell-id">' + esc(e.task_id || "—") + "</td>" +
         "<td>" + esc(e.operator || "—") + "</td>" +
-        '<td class="cell-detail" title="' + esc(e.detail || "").replace(/"/g, "&quot;") + '">' + esc(e.detail || "") + "</td>";
+        '<td class="cell-detail" title="' + esc(e.detail || "") + '">' + esc(e.detail || "") + "</td>";
       tbody.appendChild(tr);
     });
   }

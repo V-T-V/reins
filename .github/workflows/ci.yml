@@ -16,6 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node
+        # relay 的控制台渲染检查(TestConsoleAppSafeWithHostileData)用 node 跑
+        # relay/testdata/console_harness.js;没有 node 时该测试会跳过,门禁就空转了
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
