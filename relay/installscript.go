@@ -60,6 +60,26 @@ func (r *Relay) registerInstallScript(mux *http.ServeMux) {
 	mux.HandleFunc("/install.ps1", r.handleInstallScript)
 }
 
+// bakeableHost 判断请求 Host 能不能烘焙进安装脚本:只认域名 / IPv4 / 带方括号的 IPv6 / 端口
+// 的字符。Host 是请求方说了算的,而脚本会在目标机器上以管理员权限执行。
+func bakeableHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']') {
+			return false
+		}
+	}
+	return true
+}
+
+// psSingleQuotedInner 给 PowerShell 单引号字面量准备内容:单引号串里什么都不展开,唯一要
+// 转义的是单引号本身(写两个)。
+func psSingleQuotedInner(v string) string { return strings.ReplaceAll(v, "'", "''") }
+
 // handleInstallScript GET /install.ps1 — 读内嵌脚本,烘焙外部地址后返回。
 // 目标机器一行命令零参数全自动部署(免交互/UAC 自动提权)。
 // 编码契约:响应保留源文件的 UTF-8 BOM——PS 5.1 执行无 BOM 的 .ps1 文件会按
@@ -71,12 +91,18 @@ func (r *Relay) handleInstallScript(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "install.ps1 读取失败", http.StatusInternalServerError)
 		return
 	}
+	// 烘焙值落在脚本的单引号字面量里;没配 ExternalURL 时地址取自请求 Host 头,
+	// 字符不在域名 / IP / 端口范围内的直接拒绝,不猜。
+	if r.cfg.ExternalURL == "" && req.Host != "" && !bakeableHost(req.Host) {
+		http.Error(w, "请求的 Host 头含非法字符,拒绝烘焙进安装脚本(经反代 / 改写 Host 的部署请配置 -external-url)", http.StatusBadRequest)
+		return
+	}
 	serverURL, relayURL := r.externalURLs(req)
-	script := strings.ReplaceAll(string(raw), phServerURL, serverURL)
-	script = strings.ReplaceAll(script, phRelayURL, relayURL)
+	script := strings.ReplaceAll(string(raw), phServerURL, psSingleQuotedInner(serverURL))
+	script = strings.ReplaceAll(script, phRelayURL, psSingleQuotedInner(relayURL))
 	// 仅烘焙部署专用 Token(InstallToken 为空则替换为空串,脚本退回交互兜底);
 	// 主 Token(cfg.Token)绝不烘焙——本端点未鉴权,防管理凭据随脚本泄漏。
-	script = strings.ReplaceAll(script, phInstallToken, r.cfg.InstallToken)
+	script = strings.ReplaceAll(script, phInstallToken, psSingleQuotedInner(r.cfg.InstallToken))
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")

@@ -115,9 +115,9 @@ func IsValidTaskType(t string) bool { return ValidTaskTypes[t] }
 // (relay/register_sanitize.go)共用这一份定义:往 Agent 加新标记必须登记在这里,
 // 否则会被 Relay 当成未知能力丢掉。
 const (
-	CapShell      = "shell"      // 交互式终端会话(I1)
+	CapShell      = "shell"       // 交互式终端会话(I1)
 	CapXferOffset = "xfer_offset" // 文件分片下载 offset/limit(S4)
-	CapUpdateDL   = "update_dl"  // update 任务支持 download_url 模式(Agent 自己 HTTP 拉取)
+	CapUpdateDL   = "update_dl"   // update 任务支持 download_url 模式(Agent 自己 HTTP 拉取)
 )
 
 // IsKnownCapability 判断能力名是否已知:任务类型或能力标记。
