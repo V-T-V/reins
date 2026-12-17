@@ -73,7 +73,17 @@ type config struct {
 
 // === 命令路由 ===
 
-func run(args []string) error {
+// run 解析全局 flag 并分派子命令。
+//
+// 任何一层 flag 集上的 -h / --help 都让 flag 包返回 ErrHelp(用法已由 Usage 打印)。
+// 这不是错误:此前它被当成普通解析错误原样返回,`reins --help`、`reins task run -h`
+// 都会打印「reins: flag: help requested」并以退出码 1 结束(`reins help` 才是 0)。
+func run(args []string) (err error) {
+	defer func() {
+		if errors.Is(err, flag.ErrHelp) {
+			err = nil
+		}
+	}()
 	if len(args) == 0 {
 		printUsage()
 		return nil
@@ -1831,8 +1841,11 @@ func (pw *progressWriter) maybePrint() {
 	}
 }
 
-// finish 在所有数据写完后强制刷新一次最终状态。
+// finish 在所有数据写完后强制刷新一次最终状态(与 maybePrint 一样尊重 syncQuiet)。
 func (pw *progressWriter) finish() {
+	if syncQuiet.Load() {
+		return
+	}
 	if pw.total > 0 {
 		fmt.Printf("\r%s: 100%% (%s / %s)   ", pw.label, formatSize(pw.written), formatSize(pw.total))
 	} else {
