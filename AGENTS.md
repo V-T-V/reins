@@ -138,18 +138,20 @@ reins/
 └── Makefile            # 世界级构建系统(15 targets)
 ```
 
-## 指标(v5.0.0,2026-12-17 口径刷新)
+## 指标(v5.0.0,2026-12-18 口径刷新)
 
 > v5.0.0 已于 2026-11-30 发布(tag `v5.0.0` → f17bfde;Release 含 22 个包 + SBOM,校验用 `checksums.txt`)。v4.9.2 → v5.0.0 之间的各轮(2026-11-13 UI 打磨+打包分发+发布纪律 / 11-14 性能优化轮 / 11-16 死码收口 / 11-17 F5 批 C+verify 技能 / 11-18 债务收口 / 11-24 与 11-29 租户隔离两轮加固 / 11-29 MCP 镜像)账目见 CHANGELOG.md 的 `[v5.0.0]` 节;发版当天的收尾(发版脚本两处缺陷、goreleaser 配置迁移)见其上的 `[未发布]` 节。发版后的各轮(2026-12-01 ~ 12-16):PR #10 Coveralls 徽章;PR #12 `reins-mcp` tools/list 的 `required:null` 修复(测试 641 → 642,见 `[未发布]`);PR #13 README/落地页 Star 转化位;PR #14 ~ #15 英文落地页在根路径、中文迁 `/zh/`、窄屏表格横滚;PR #16 控制台实录 GIF(v5.0.0 二进制、回环演示、去标识)+「当前权限下的机器」章上移到首屏之后,README 双语顶部嵌同一张图。落地页与 README 里的每条控制台表述都要能在 `relay/web/app.js` 里找到实现——2026-12-16 重写时修掉了旧草稿三处不实表述(「一键重跑」「页内一键核对链」都不存在;多凭据列表里裸 secret 启动即拒,全局 admin 必须写 `:admin:secret`)。
 >
 > ⚠ **镜像包是私有的(2026-11-30 实测)**:Release 工作流会把 `ghcr.io/v-t-v/reins-relay` / `reins-agent` 推到 ghcr.io,但这两个 package 的可见性是 Private——匿名读清单 403(对照:公开 package 匿名 200),`docker pull` 需要登录且有读权限。对外文案不要写「docker pull ghcr.io/v-t-v/…」;要公开须所有者在 GitHub Packages 设置里改可见性,`deploy/helm/reins/values.yaml` 的默认镜像(`ghcr.io/qiushichang/…:2.2.0`)更是早已失效。
+>
+> **第三轮加固(2026-12-17 ~ 18,未随版发布)**:对 v5.0.0 之后没有深审过的面做的缺陷清查——Agent、CLI、Go SDK、Relay 鉴权链之外的模块、Web 控制台、安装脚本;每一条都先红后绿,测试 642 → 720,账目见 CHANGELOG 最上面的 `[未发布] — 2026-12-18` 节。要点:控制台结果里的图片字段可在管理员浏览器执行脚本(真浏览器实测)、SSE 重连后终端 / 传输监听器丢失、Agent 注册的自报字段不收敛、`/install.ps1` 把请求 Host 头烘焙进双引号串、含 `$` 的部署 Token 被展开、上传摘要畸形让 Agent panic 并锁死路径、过大的 `.part` 被当成已完成、路径策略不解析上级目录的符号链接 / junction、定时任务新建即禁用 + 跨租户同 ID 覆盖、`reins events` 被短 task_id 弄崩、`config set` 任务失败照样报成功并把 UTF-8 配置按 ANSI 回写、SDK `StreamExec` 在流提前结束时 100% CPU 空转。遗留(见「下一步」):其余运维命令的 `'%s'` 拼串、控制台 CSP、MCP / proto / Agent 控制面没有深审。
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 269 |
-| 代码行 | 33,700+(非测试 .go,`wc -l`,2026-11-24 实测;此前的 50,800+ 基准无法复现,不再沿用) |
+| Go 文件 | 287 |
+| 代码行 | 34,900+(非测试 .go,`wc -l`,2026-12-18 实测;2026-11-24 的 33,700+ 是旧口径) |
 | Go 包 | 7 核心包(relay/agent/cmd/client/proto/console/executors) |
-| 测试用例 | 642(函数口径,门禁/徽章同源;运行口径 637 PASS + 1 既有 SKIP=非 Windows 守卫——2026-12-17 实测) |
+| 测试用例 | 720(函数口径,门禁/徽章同源;运行口径 Windows 716 PASS + 1 既有 SKIP、Linux 711 PASS + 8 SKIP〔PowerShell 依赖用例〕——2026-12-18 实测) |
 | 基准测试 | 35 |
 | CLI 命令 | 50+ |
 | API 端点 | 40+ |
@@ -171,17 +173,17 @@ reins/
 | **relay** 批量分发 | 95% | 一对多 + 聚合 + 指数退避重试 + 实时进度 + REST 异步端点(POST /api/batch + SSE 进度) [round 8+2026-08-18] | ✅ |
 | **relay** DAG 编排 | 95% | POST /api/dag 提交(Validate+逐节点策略校验)+ GET 列表/逐节点状态快照;节点=agent_id/tag 扇出投递+终态轮询;失败级联跳过对下游零投递 [v4.6.0] | ✅ |
 | **relay** 多租户 | 90% | 组织/角色策略/配额/隔离过滤 + bbolt 持久化(tenants bucket,重启恢复) + authorize 接入 OrgEnabled fail-closed [2026-08-18] | ✅ |
-| **relay** 安全层 | 90% | mTLS + 内置 CA + CRL + 命令策略黑名单(离线缓存路径同拦,P1-7[2026-09-14]) + Secret 管理 | ✅ |
+| **relay** 安全层 | 90% | mTLS + 内置 CA + CRL + 命令策略黑名单(离线缓存路径同拦,P1-7[2026-09-14]) + Secret 管理 + 注册自报字段收敛(能力白名单 / 去控制字符 / 直连地址形态)+ 定时规则落库前校验(ID / 表达式 / 重复 409)[2026-12-18] | ✅ |
 | **relay** 审计 | 95% | hash chain 防篡改 + 异步落盘 + SIEM 导出 [round 6] | ✅ |
 | **relay** 水平扩展 | 70% | TaskStore interface + Redis + Pub/Sub 联邦;多 Relay 故障切换 | 🟡 生产验证待补 |
-| **agent** 执行器 | 90% | 9 类任务(PS/script/file/screenshot/browse/guiclick/update/power/monitor) | ✅ |
+| **agent** 执行器 | 90% | 9 类任务(PS/script/file/screenshot/browse/guiclick/update/power/monitor);路径策略先解析「已存在的最近一级上级目录」再查黑 / 白名单(上级目录是符号链接 / junction 时新文件不再落到允许根之外)[2026-12-18] | ✅ |
 | **agent** 连接管理 | 95% | 反向 WS + 断线重连 + 心跳 + 主从双 Agent + 死连接 watchdog(S1)+ 孤儿分片 sweep(S3)+ **自动更新轮询**(auto_update/download_url,复用健康回滚安全网)[2026-09-17] | ✅ |
-| **agent** 文件传输 | 95% | 并发分片 + 断点续传 + path 互斥(R1)+ 已满快路径(R2)+ 流式低内存(R3)+ 能力协商(S4)+ per-chunk SHA256 收完即校验(损坏当场删 .part 拒绝)[2026-09-13] + **内网直连监听**(xfer_listen/自签 TLS/票据一次性+data_token/悬空会话 2min 清扫)[2026-09-16] | ✅ |
+| **agent** 文件传输 | 95% | 并发分片 + 断点续传 + path 互斥(R1)+ 已满快路径(R2)+ 流式低内存(R3)+ 能力协商(S4)+ per-chunk SHA256 收完即校验(损坏当场删 .part 拒绝)[2026-09-13] + **内网直连监听**(xfer_listen/自签 TLS/票据一次性+data_token/悬空会话 2min 清扫)[2026-09-16] + 畸形摘要不 panic(失败后路径与会话释放)、比声明大的 .part 丢弃重传、Relay 入口校验 `?sha256=`[2026-12-18] | ✅ |
 | **agent** Linux | 85% | script lang=sh + monitor /proc + CLI 命令族平台方言化全覆盖(logs/sysinfo/service/proc/net/find/config/diagnose/compare/sync/watch/snapshot/tag,双方言一次直达;workflow/playbook/exec 为用户内容型)+ 三平台编译门禁(P1-4 七步);Linux 实机验证已做(2026-10-27 WSL2/Ubuntu 24.04 全链路:agent list 显 linux/amd64 且 caps 正确裁剪/script lang=sh 实跑/sysinfo /proc 方言;改进项已修:v4.9.1 task run 按 agent os 自动选 lang+新增 -lang flag) | ✅ |
 | **cmd** CLI | 90% | 51 命令 + 流式 + TUI + 退出码体系 | ✅ |
 | **client** SDK | 88% | 45+ 方法 + Update 服务(List/Latest/Push/DownloadStream)+Version() [2026-10-23] + 流式 + 工具发现 | ✅ |
 | **proto** 协议 | 95% | Envelope + 30 消息 + 二进制帧 + tunnel | ✅ |
-| **console** Web | 80% | 反向代理 + 内嵌前端 + 实时事件 | 🟡 |
+| **console** Web | 80% | 反向代理 + 内嵌前端 + 实时事件;动态插值全转义、图片只放行内嵌位图、监听器随 SSE 重连重挂(`relay/testdata/console_harness.js` 守着)[2026-12-18];没有 CSP、index.html 仍有静态内联事件处理器 | 🟡 |
 | **executors** | 90% | 8 执行器实现 + 跨平台 | ✅ |
 | **internal/dagflow** | 95% | DAG 编排核心(Validate 图校验+Run 并发上限调度+失败级联+软依赖,串行模式启动序列完全确定) | ✅ v4.6.0 已接 relay 编排端点+CLI dag 子命令 |
 
@@ -193,30 +195,30 @@ reins/
 
 ---
 
-## 测试覆盖(v5.0.0,2026-12-17 复测)
+## 测试覆盖(v5.0.0,2026-12-18 复测)
 
-642 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 637 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
+720 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿——Windows 716 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有),Linux 711 PASS + 8 SKIP(`TestBuildMergeCommandAbsPSExecution` 与 7 个 PowerShell / ps1 依赖用例,既有)。函数口径与运行口径的差 = 平台构建标签孪生文件(Windows 上不编译的 `//go:build linux` monitor_procfs 3 个、`!windows` job_unix 2 个;Linux 上不编译的 job_windows 2 个与 config_set_windows 1 个)+ TestMain 助手行 − 3 个 fuzz 目标(`FuzzParseBinaryFrame` / `FuzzParseTunnelFrame` / `FuzzEnvelopeDecode` 以种子语料当普通用例跑,`^func Test` 数不到):Windows 720 − 5 − 1 + 3 = 717,Linux 720 − 3 − 1 + 3 = 719(逐包对账见本轮的 `pkgcounts` 口径:proto 运行 49 > 函数 46、executors Windows 运行 54 < 函数 60,其余各包相等)。按包分布与重点验证场景:
 
 | 包 | 测试数 | _test 文件 | 重点场景 |
 |----|--------|--------|----------|
-| **relay** | 306 | 47 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14];凭据绑定身份 / Agent 归属绑定 / 对象级授权全覆盖(SSE·数据面·脚本库·Secret·批量·更新包·离线缓存——验收锚在加固前代码上 19 红)[2026-11-24/29] |
-| **agent** | 86 | 20 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/drain/requeue/flushTo 写失败保留)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13] |
-| **executors** | 57 | 12 | PowerShell(中文乱码修复)/脚本 BOM/截图/浏览器/GUI 点击/电源/监控;rules 门禁(发现去重/指纹组合/Dispatcher 校验/op=rules/变更失效闭环)[v4.4.0];平台孪生测试文件(procfs=linux/job=windows与unix 各一份,Windows 跑 windows 侧) |
+| **relay** | 324 | 53 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14];凭据绑定身份 / Agent 归属绑定 / 对象级授权全覆盖(SSE·数据面·脚本库·Secret·批量·更新包·离线缓存——验收锚在加固前代码上 19 红)[2026-11-24/29];第三轮加固 18:注册自报字段收敛(公开部署 Token 带 HTML 能力 / ESC 主机名注册)、`/install.ps1` 单引号烘焙与 Host 校验(13 种非法 Host)、bootstrap 参数、上传摘要校验全链路(5 种畸形摘要 Agent 收不到 init)、cron 规则(不带 enabled 即启用并在 3 秒内触发 / 重复 ID 409)、流式端点审计·离线排队·viewer·快结果不漏、控制台三份拷贝逐字节一致 + 核对脚本(原版 101 条违规)、OpenAPI 契约对账(路径键不重复 + 注册的 /api 路由双向对账;在基线契约上报 3 类问题)[2026-12-18] |
+| **agent** | 92 | 22 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/drain/requeue/flushTo 写失败保留)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13];传输完整性(短摘要在完成路径 / 快路径都不 panic 且路径与会话释放、同路径立刻可重传 / 过大 .part 丢弃 / 等大 .part 快路径回归 / 自更新执行器短摘要)+ 能力标记逐项过 proto 白名单的来回绊线[2026-12-18] |
+| **executors** | 60 | 13 | PowerShell(中文乱码修复)/脚本 BOM/截图/浏览器/GUI 点击/电源/监控;rules 门禁(发现去重/指纹组合/Dispatcher 校验/op=rules/变更失效闭环)[v4.4.0];平台孪生测试文件(procfs=linux/job=windows与unix 各一份,Windows 跑 windows 侧);路径策略的上级符号链接 / junction(链接目录下的新文件被拒、真实路径命中黑名单的新文件被拒;本机建不了符号链接时跳过)[2026-12-18] |
 | **proto** | 46 | 5 | 消息编解码/边界/二进制帧/tunnel;Envelope(ID 唯一/错误路径/宽容解码)+Heartbeat omitempty 向后兼容+多消息类型往返[round9] |
 | **internal/wsx** | 5 | 1 | 优先级写引擎(P0 控制帧不被 P1 数据饿死/写错误经 Done 回传/ctx 契约两段分层断言/Start 幂等)+done channel 池化纪律[2026-11-14] |
 | **internal/dagflow** | 14 | 1 | 图校验 8 类非法图逐一拒绝+环点名;串行启动序列 50 次重跑逐位一致;并发峰值恰守上限 3;失败级联+软依赖;ctx 取消 skipped 收尾;带环图不死锁 [v4.5.0];v4.6.0 relay 端到端失败级联剧场 |
 | **internal/taskstore** | 19 | 3 | 存储层任务读写/ListTasksQuery 下推过滤等价性(bbolt/MemoryStore×9 组)+Limit 口径[2026-11-14];租户过滤下推(bbolt/Memory 两存储逐条对拍)+ Agent 归属绑定持久化(重开保持 / 并发首注册只认一个)[2026-11-24] |
 | **internal/cmdpolicy** | 4 | 2 | 命令策略黑/白名单交集语义/hints 指引 |
 | **internal/ca** | 7 | 1 | 内置 CA/enrollment/CRL |
-| **client** | 22 | 5 | SDK 方法/流式/工具发现/Update 服务(List/Latest/Push/DownloadStream)+Version()[2026-10-23] |
+| **client** | 26 | 6 | SDK 方法/流式/工具发现/Update 服务(List/Latest/Push/DownloadStream)+Version()[2026-10-23];StreamExec 六种流提前结束都能返回(修前 2 秒内都不返回)、大结果不截断(修前 stdout 被截成 0 字节)、长流不被客户端 60 秒超时掐断、ctx 取消能返回[2026-12-18] |
 | **console** | 14 | 3 | 反向代理/事件转发 |
-| **cmd/reins** | 50 | 13 | CLI 工具函数(flag 解析/大小解析/strip 剥离)[v4.3.3];rules read E2E/ack 缓存/-s 防呆/deploy 模板[v4.4.0];per-chunk SHA256(computeSectionSHA 段 hash/分片 query 下发/非分片预计算 E2E/Agent 拒绝冒泡)[2026-09-13];-o json task run 终态/task list[2026-08-18] |
+| **cmd/reins** | 97 | 19 | CLI 工具函数(flag 解析/大小解析/strip 剥离)[v4.3.3];rules read E2E/ack 缓存/-s 防呆/deploy 模板[v4.4.0];per-chunk SHA256(computeSectionSHA 段 hash/分片 query 下发/非分片预计算 E2E/Agent 拒绝冒泡)[2026-09-13];-o json task run 终态/task list[2026-08-18];第三轮加固 47:假 Relay 夹具(按「方法 路径」分派 + 记录请求)+ 命令端到端(run 分派 / task run 的轮询·SSE·离线缓存·退出码 / events 的短 task_id·--filter 两种写法·--json / deploy 的 retry 与 validate / task stream 退出码 / agent list / task result·cancel / cron / revoke·enroll / batch / status)+ config set 的 sh 脚本真实 bash 执行与 PowerShell 脚本真实执行(仅 Windows)与假 Relay 流程[2026-12-18] |
 | **cmd/reins-mcp** | 9 | 1 | MCP stdio 握手/schema 校验/-32601/通知无响应/成败两路假 relay 投递链[v4.9.0];tools/list 零必填工具的 `required` 不序列化成 null(线上 JSON 字节锚)[2026-12-03] |
 | **cmd/gencert** | 3 | 1 | 自签证书工具(SAN 枚举)[2026-11-13] |
 
 **深度测试(rounds 1-10)**:round 1 修复 `TestMultiAgentRoutingE2E` 永久失败;rounds 2-7 逐层加深(relay 路由 → 执行器 → console → mTLS → 审计 → 多租户);round 8 覆盖批量分发不变量(并发投递/聚合/退避重试/幂等/ctx 取消/进度状态机);rounds 9-10 工作区深度推进——补 SecretStore/ScriptLibrary/buffer_pool/rQueue/Envelope 等弱测模块,修复空闲 Agent 掉线循环(S7 heartbeat_ack)、脚本库路径穿越漏洞、Prom 指标前缀 typo、审计写盘静默丢记录。
 
-**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全(race 检测需 cgo/gcc,本机未启用,靠互斥锁设计保证)。
+**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 90 秒跑完(2026-12-20 实测:14 包全绿、0 数据竞争,总覆盖率 51.6%——cmd/reins 29.5%、client 48.4%、agent 40.1%、relay 76.5%)。CI 的 Test 步骤就是这个命令,本地能原样复跑。
 
 **测试运行**:`go test ./... -count=1`(单 relay 包约 10s)。基准:`go test ./relay/ -bench=.`(22 项)。
 
@@ -228,6 +230,18 @@ reins/
 
 **智能调度负载接线(XL6 收口,2026-09-14)**:+4 测(relay 225→229),总数 496。`SelectBestAgent` 的负载评分自始是空壳——`cpu := 0.0 // TODO: 从 metrics 取`,CPU/内存恒 0,评分实际只剩在途任务数,"负载均衡选最优 Agent"的文档承诺名不副实。现接线:**monitor 执行器的 progress 帧回流**(`serveAgent` 收 `Step=="monitor"` 的 TaskProgress → `parseMonitorLoad` 从 `"<msg> | <MonitorSample JSON>"` 消息体提取 CPU/内存使用率 → `Registry.UpdateLoad` 负载缓存)→ `SelectBestAgent` 评分取 TTL 内(2 分钟)采样参与 `cpu*0.4+mem*0.3+任务数*10`,**过期/无采样评分回 0**——宁可用"无数据"也不拿陈旧负载数据当实时值(时钟不可注入,TTL 过期测试同包直改 `loadSeen` 回拨,是唯一确定性手段)。顺带:删 `AgentLoad` 死结构体(零引用)、修 SelectBestAgent 文档注释里与实现不符的评分公式(`TaskCount*0.3` → 实际 `任务数*10`)。测试:parseMonitorLoad 八分支(真实格式/嵌套字段/omitempty 零值 ok=true/无 JSON/悬掉 `{`/`}` 在 `{` 前/坏 JSON/空串)+UpdateLoad/LoadOf 契约+评分三锚(采样驱动选择/1 个在途任务(10 分)压过 60 分负载差/TTL 过期采样被无视使陈旧重载者反超胜出)+真 WS E2E(monitor 帧回流 LoadOf 断言/非 monitor step 与无 JSON 消息不触碰缓存/采样入缓存后 SelectBestAgent 闭环)。
 
+**第三轮加固(2026-12-17 ~ 18)**:+78 测(relay 18 / agent 6 / executors 3 / client 4 / cmd 47),642 → 720;每条缺陷先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-18`。这一轮的测试方法教训:
+- ★**自称「全量契约」的文档要有门禁**:`deploy/openapi.yaml` 里 `/api/tasks` 定义了两次(严格 YAML 解析器拒绝整份文件,宽松解析器用 get 覆盖 post),另有 7 个端点缺失或写错(`POST /api/dag` 三个、`/api/agents/bindings|unbind`、`POST /api/scripts/{name}/run`;`DELETE /api/crons` 的规则 ID 写成查询参数,代码只认路径)——README 一直写着「OpenAPI 全量契约」。现在 `relay/openapi_contract_test.go` 零依赖守着:路径键不重复 + 与源码里注册的 `/api/` 路由按「方法 路径」双向对账(在基线契约上报 3 类问题)。路由只认 `HandleFunc` / `Handle` 调用里的字面量,经别的辅助函数注册的看不见——加路由时记得同步契约,测试会提醒。
+- ★**收敛类白名单要把「对端真实发出来的集合」钉成测试**:注册能力白名单的首版只认任务类型,把 `update_dl` 丢了——靠一条既有测试(`TestUpdateApplyDownloadMode`)才红。补了 Agent 侧绊线(`agent/capabilities_test.go`:真实装配的执行器能力逐项过 `proto.IsKnownCapability`),以后往 Agent 加能力标记而没登记到 proto 直接红。
+- ★**桩 DOM 查得出转义,查不出时序**:控制台的 101 条违规靠带桩 DOM 的核对脚本(`relay/testdata/console_harness.js`,对每次 innerHTML 赋值做属性级解析)全查了出来;但「进度事件比 POST 响应先到 → 同一任务两张卡片」只有真浏览器的时间线(337ms 对 356ms)看得到——两层都要有。
+- ★**`esc` 不等于安全**:取消按钮的 task_id 拼在内联 `onclick` 里,`'` 转成 `&#39;` 后浏览器解码属性值时引号又回来了。外部数据进 HTML 只走文本或 `data` 属性 + 委托监听,不进内联事件。
+- ★**请求头是请求方说了算的**:`/install.ps1` 把 Host 头烘焙进双引号串——Go 的 HTTP 服务器只拒绝带双引号 / 空白的 Host,`$ ( ) ; '` 都合法,而双引号串里的 `$(…)` 会执行。烘焙值一律进单引号字面量,Host 只认域名 / IP / 端口字符,其余 400。
+- ★**给 shell 传字面量:单引号串里什么都不展开**(PowerShell 与 POSIX shell 都是),只需转义单引号本身;`awk -v` 会对值做转义处理(`\n` 变换行),要走 `ENVIRON`。`config set` 的「任务失败照样报成功 / 键当正则 / 按 ANSI 回写」是把下发给 Agent 的脚本抽成纯函数(`cmd/reins/config_set.go`)、在真实 bash 与真实 PowerShell 里跑出来并钉住的。
+- ★**挂死类缺陷要有 watchdog 才看得见**:SDK `StreamExec` 的 EOF 空转是 100% CPU 死循环,`go test` 只会表现为超时——`streamOrFail` 在 goroutine 里跑、2 秒不返回即判挂死,修前修后都能在 2 秒内给出结论(修前六种流提前结束全部挂死)。
+- ★**lint 要每批跑,不是收尾跑**:11 条(3 处无效赋值 + 8 条 staticcheck)到收尾才被 golangci-lint v2.12.2 揪出来。本机工作树是 CRLF 检出,格式化器会把每个文件都报一遍(256 条全是噪声)——按仓库原始字节导出后再跑;`git archive` 默认按本机 `core.autocrlf=true` 把输出转回 CRLF(原始 blob 0 个 CR、默认导出 492 个),要 `-c core.autocrlf=false -c core.eol=lf`。
+- **Windows 的 `os.Pipe` 缓冲只有 4KB**:`printUsage` 约 8KB,测试里等函数返回再读会在写管道处永久阻塞——`captureStdout` 改成边执行边排空。
+- **真实组件的最后一遍不能省**:verify 技能 6/6、控制台流程在真浏览器 + 真 Agent 上 27/27(套件 `01-console-token-flow` 的步骤逐条对应,外加「同一任务只有一张卡片」「hash chain 真断言」)——其中套件第 9 步的 async 脚本交给平台 `waitForCondition` 是空转的,自写脚本里才是真断言。
+
 ---
 
 ## 下一步(Next Steps)
@@ -237,6 +251,15 @@ reins/
 > **2026-11-18 欠条复核(债务收口战役)**:未划掉的三项——①水平扩展 Redis 联邦实测(待环境:本机无 Docker/Redis)、②Linux 执行器补齐(systemd/包管理/journalctl,大特性)、③控制台租户/组织管理 UI+审计回放(大特性)——均需 owner 决策或环境,维持原状。仓内文档承诺扫描:审计 tail 注释承诺已由 `/api/audit/query` 接棒收口(2026-11-13,CHANGELOG 有账)、三份 web 拷贝(web//console/web//relay/web/)实测逐位同步、OpenAPI 含全部审计端点、非测试 Go 代码 TODO/FIXME 零标记。
 
 ### P0 — 生产硬化
+
+**第三轮加固已做(2026-12-17 ~ 18,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-18`)**:控制台注入一类(图片字段 / 能力名 / 进度 / 批量报错原文 / 取消按钮)+ SSE 重连丢监听 + 重复卡片 + 刷新后结果显示成 JSON;Agent 注册自报字段收敛(能力白名单集中在 `proto.Cap*` / `IsKnownCapability`);`/install.ps1` 与 `/api/bootstrap` 单引号烘焙 + Host / 参数校验;传输完整性(畸形摘要不 panic、过大 `.part` 丢弃、Relay 入口校验 `?sha256=`);路径策略解析上级链接目录;cron 规则(省略 enabled = 启用、重复 ID 409、ID / 表达式落库前校验、帮助文案改 5 字段);CLI(`-h` 退出码、`events` 短 task_id / `--filter` / `--json`、deploy retry 与 validate、`config set` 假成功 / 正则 / 编码 / 缺失文件、`task stream` 退出码);流式端点审计 / 离线排队 / 订阅时序与 SDK `StreamExec` 的 EOF 空转 / 256KB 截断 / 60 秒超时;`deploy/openapi.yaml` 修掉 `/api/tasks` 重复定义,补齐 6 个缺失的端点与 `DELETE /api/crons/{id}` 的路径形态。门禁新增四道:控制台核对脚本、三份拷贝逐字节一致、能力标记过 proto、OpenAPI 契约与路由对账。
+
+**这一轮没做、留给下一批或所有者**:
+- **其余运维命令的 `'%s'` 拼串**(service / proc / net / logs / find / snapshot / watch / tag / sync):与 `config set` 同一类——值里带单引号会弄断远端脚本。照 `cmd/reins/config_set.go` 的办法(脚本抽成纯函数 + `psQuote` / `shQuote` + 真实 shell 执行的测试)逐个收。
+- **控制台 CSP**:`index.html` 仍有静态内联事件处理器,加 CSP 要先把它们挪出去(改加载方式)——所有者定。
+- **Agent 子进程的 `CREATE_NO_WINDOW`**:Agent 给子进程只设 `CREATE_NEW_PROCESS_GROUP`;Agent 自己没有控制台时(被平台 `detached` 拉起、计划任务、wscript 启动器),任务的 PowerShell 会新开可见窗口。所有者定(服务安装形态在会话 0 里不受影响)。
+- **没有深审的面**:`cmd/reins-mcp`、proto 其余消息、Agent 控制面 / sessions / tunnel / win32。
+- **没量的**:`config set` 在非 CJK 代码页机器上的 ANSI 配置(本机代码页 936 实测后外推);控制台在非 Chromium 内核的表现。
 
 **已完成(2026-11-24,租户隔离加固——外部只读审查 `d739e85` 的结论「共享 Relay 的租户隔离没有贯穿实际接口」;信任模型权威表述见 SECURITY.md)**:
 - ✅ **凭据绑定身份(P0)**:`authorize` 原只比 secret、tenant/role 取请求方**自称**的前缀(旧代码上裸 secret 调 `secret.put` = 201)。现 `authenticate` 维护「凭据→固定身份」索引(`rbac.go`),身份一律取服务端配置条目;`identityFromAuth`(无头默认 admin → cookie 路径恒 admin)已删除,Bearer 与 cookie 同一道闸(`credentialFromRequest` 补 URL 解码)。**多凭据语法无歧义**:不含逗号 = 单凭据(旧格式纯 secret 行为不变);含逗号 = 列表,**每条必须写全** `[:tenant:]role:secret`(全局 admin 写 `:admin:secret`)——列表里出现裸条目/角色非法/secret 复用/租户 ID 非法 → `NewRelay` Fatal。
@@ -312,6 +335,12 @@ reins/
 
 - **Windows Defender 拦"未签名新文件 rename 顶替运行中服务 exe"**(2026-09-17,4060 生产更新实证):`os.Rename(新文件 → 服务exe名)` 确定性 Access denied(4 次复现,与账户/ACL 无关——LocalSystem+全控+写测试通过),但同操作回滚(rename 原文件归位)与改名到其它名字、CopyItem 到同目录全部畅通。**绕法(生产验证过的 copy 舞步)**:脚本任务里 `Copy-Item exe→.bak` → `Rename exe→.exe.old-running` → `Copy-Item 新→exe` → 写 `.update-pending` 标记 → `Register-ScheduledTask+Start-ScheduledTask` 延迟重启(分离 powershell 子进程在服务会话内不执行,schtasks /create 又被命令策略拦——按拦截提示走原生 cmdlet)。根治=构建签名。dev 机(已脱敏)无此拦截,标准 push --path 直接过——**同构机器行为不同,更新失败先做 rename/copy 差分测试再选路径**。
 - **线上 relay 的 unit 文件与运行参数漂移**:`-install-token` 在运行进程有、unit 文件没有,systemctl restart 会静默丢参数——替换二进制前 diff `ps` 与 unit 的 ExecStart,以运行态为准补齐再重启(2026-09-17 实操踩到)。
+- **桌面会话里别经 e2e-fusion 平台跑控制台套件(2026-12-18)**:平台的进程驱动器用 `detached: true` 起 relay / agent(子进程没有控制台),而 Agent 给自己的子进程只设 `CREATE_NEW_PROCESS_GROUP`——UI 提交的 powershell 任务会新开可见窗口。按标志位推断、没有实测(实测就得弹一次窗)。要跑同样的步骤就让 relay / agent 继承当前(隐藏的)控制台:verify 技能的 `launch`,或自写脚本里 `spawn` 不设 `windowsHide` / `detached`。
+- **`git archive` 在本机会输出 CRLF**(`core.autocrlf=true`;原始 blob 0 个 CR、默认导出 492 个):做与 CI 等价的 LF 导出要 `git -c core.autocrlf=false -c core.eol=lf archive`。WSL 的 git 认不了这个工作树(`.git` 文件指向 `D:/…`,报 not a git repository)——文件清单在 Git Bash 侧生成再交给 WSL。golangci-lint 在 CRLF 工作树上格式化器全量报红(256 条),同样要先 LF 导出。
+- **WSL 里 `wsl.exe … bash -c '…'` 带引号 / 重定向会被改写**:一律写成脚本文件再 `bash /mnt/d/…/x.sh`;多行 `node -e` 不出结果,同样走脚本文件;`cut -c` 截中文会乱码(文件本身是合法 UTF-8),截断放在 JS 里按字符做。
+- **gofmt 会把 doc 注释里的 `''` 变成智能引号**:注释里要写 `'\''` 这类字面量,放缩进代码块。Windows 的 `gofmt -l` 对 CRLF 检出没有区分力(每个文件都报)——用 `tr -d '\r' | gofmt -d`,或 LF 导出后跑。
+- **用脚本给源码打补丁会损坏文件**:Python heredoc 打补丁三次弄坏测试文件(代理转义把文件截断、`\a` / `\\n` 被吃、sed 留下半行)。改文件只用编辑工具,写盘后 `go vet` 一遍。
+- **PowerShell 5.1 的四个坑**(都真机踩过):无 BOM 的 `.ps1` 里的中文被按 ANSI 误读并吃掉下一行(一次性核对脚本存 UTF-8 BOM);`` `u{…} `` 转义不支持;`Set-Content` 默认按 ANSI 回写;双引号串里 `$…` / `$(…)` 会展开——烘焙 / 拼接进脚本的值一律单引号字面量。
 
 ## 进入子项目前先读
 
