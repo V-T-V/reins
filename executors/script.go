@@ -23,7 +23,7 @@ func NewScript() *ScriptExecutor { return &ScriptExecutor{} }
 
 func (e *ScriptExecutor) Type() string { return proto.TaskScript }
 
-func (e *ScriptExecutor) Exec(ctx context.Context, payload []byte, _ ProgressFunc) proto.TaskResult {
+func (e *ScriptExecutor) Exec(ctx context.Context, payload []byte, progress ProgressFunc) proto.TaskResult {
 	var task proto.ScriptTask
 	if err := decode(payload, &task); err != nil {
 		return fail("", err.Error())
@@ -102,30 +102,15 @@ func (e *ScriptExecutor) Exec(ctx context.Context, payload []byte, _ ProgressFun
 	setProcAttr(cmd) // P1-A1:进程组,防孙进程孤儿
 
 	// 强制 UTF-8（仅 ps1 有效，bat 忽略）
+	// stdout 接旁路:收到的字节分块经 progress 外送(step=proto.StepStdout),结果里的字节不变
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	tee := newStdoutTee(&stdout, progress)
+	defer tee.Close() // 残片送完之后才把结果交回去
+	cmd.Stdout = tee
 	cmd.Stderr = &stderr
 	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 
 	err = runManaged(ctx, cmd)
-	result := proto.TaskResult{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		result.ExitCode = exitErr.ExitCode()
-		result.Success = false
-		result.Error = "exit " + exitErr.Error()
-	} else if err != nil {
-		result.Success = false
-		if ctx.Err() != nil {
-			result.Error = "超时或取消"
-		} else {
-			result.Error = err.Error()
-		}
-	} else {
-		result.Success = true
-	}
 	_ = filepath.Base(tmpPath) // tmpPath 仅用于日志
-	return result
+	return exitResult(ctx, stdout.String(), stderr.String(), err)
 }

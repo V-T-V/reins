@@ -9,9 +9,11 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -121,25 +123,78 @@ func outputJSON(v any) {
 // jsonMode 全局 flag:是否启用 JSON 输出(由 main 设置)。
 var jsonMode bool
 
-// filterCLIXML 过滤 PowerShell CLIXML 噪音输出。
-// PowerShell 在非交互模式下 stderr 会输出 #< CLIXML\n<Objs>...</Objs> 编码块,
-// 包含进度条/警告等噪音。此函数移除这些块,只保留有用文本。
+// filterCLIXML 清理 PowerShell 的 CLIXML 输出。
+//
+// PowerShell 在 stderr / stdout 被重定向时,把报错与进度记录序列化成 #< CLIXML 块:
+//
+//	#< CLIXML
+//	<Objs Version="1.1.0.1" xmlns="…">
+//	  <Obj S="progress" RefId="0">…</Obj>
+//	  <S S="Error">Get-Content : 找不到路径“…”,因为该路径不存在。</S>
+//	  <S S="Error">所在位置 行:1 字符: 139</S>
+//	</Objs>
+//
+// 进度对象是噪音,丢掉;报错是用户要看的,还原成文本行。此前整个块被删掉——Windows 上任何
+// 失败的命令,CLI 打印的 stderr 段都是空的,只剩「错误: exit exit status 1」。
 func filterCLIXML(s string) string {
 	if s == "" {
 		return s
 	}
-	// 移除 #< CLIXML 开头的块
-	if idx := strings.Index(s, "#< CLIXML"); idx >= 0 {
-		// 找 CLIXML 块结束(</Objs> 或到末尾)
-		end := strings.Index(s[idx:], "</Objs>")
-		if end >= 0 {
-			end += idx + len("</Objs>")
-			s = s[:idx] + s[end:]
-		} else {
-			s = s[:idx] // 无结束标记,截断
+	var out strings.Builder
+	for {
+		idx := strings.Index(s, clixmlHeader)
+		if idx < 0 {
+			out.WriteString(s)
+			break
 		}
+		out.WriteString(s[:idx])
+		rest := s[idx+len(clixmlHeader):]
+		end := strings.Index(rest, "</Objs>")
+		if end < 0 { // 块没有收尾(输出被截断):到末尾都算块内容
+			out.WriteString(clixmlText(rest))
+			break
+		}
+		out.WriteString(clixmlText(rest[:end]))
+		s = rest[end+len("</Objs>"):]
 	}
-	// 移除残留的 _x000D__x000A_ 编码(CR LF 的 CLIXML 编码)
-	s = strings.ReplaceAll(s, "_x000D__x000A_", "")
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(strings.ReplaceAll(out.String(), "_x000D__x000A_", ""))
+}
+
+const clixmlHeader = "#< CLIXML"
+
+// clixmlS 匹配 CLIXML 块里的文本元素 <S …>文本(文本里的 < > 已被转义,不会提前出现)。
+var clixmlS = regexp.MustCompile(`<S(?:\s[^>]*)?>([^<]*)`)
+
+// clixmlText 取出 CLIXML 块里的文本行;<Obj>(进度之类的对象)连同内容丢掉。
+// 行里的 _x000D__x000A_ 是 PowerShell 的换行编码(它按控制台宽度折行)。
+func clixmlText(block string) string {
+	for {
+		// <Obj > / <Obj …>(不能只查 "<Obj":根元素 <Objs> 也以它开头)
+		i := strings.Index(block, "<Obj ")
+		if i < 0 {
+			i = strings.Index(block, "<Obj>")
+		}
+		if i < 0 {
+			break
+		}
+		j := strings.Index(block[i:], "</Obj>")
+		if j < 0 {
+			block = block[:i]
+			break
+		}
+		block = block[:i] + block[i+j+len("</Obj>"):]
+	}
+	var out strings.Builder
+	for _, m := range clixmlS.FindAllStringSubmatch(block, -1) {
+		line := strings.ReplaceAll(html.UnescapeString(m[1]), "_x000D__x000A_", "\n")
+		if line == "" {
+			continue
+		}
+		// PowerShell 写出来的每行报错自带换行编码,直接接上;没有自带换行的另起一行
+		if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+			out.WriteByte('\n')
+		}
+		out.WriteString(line)
+	}
+	return out.String()
 }

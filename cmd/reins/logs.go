@@ -2,7 +2,7 @@
 //
 // 用法:
 //
-//	reins logs tail -a <agent> <file> [--lines 100] [--filter "ERROR"]
+//	reins logs tail -a <agent> <file> [--lines 100] [--filter "ERROR"] [--timeout 300]
 //	reins logs read -a <agent> <file> [--offset 0] [--limit 1000]
 //	reins logs list -a <agent> <dir>      (列出目录下日志文件)
 //	reins logs search -a <agent> <file> <pattern> [--max 50]
@@ -13,6 +13,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/V-T-V/reins/proto"
@@ -74,98 +77,94 @@ func logsRead(cfg config, args []string) error {
 	return nil
 }
 
-// logsTail 实时 tail 日志(用 shell 会话 + Get-Content -Wait)。
+// logsTail 实时 tail 日志:流式任务 + stdout 原样打印(行一到就出)。
+//
+// 此前是「POST /api/tasks 再每秒轮询,结果出来才整段打印」——名为实时,从没实时过;
+// 跟到时长上限被 Agent 结束时还按失败静默(退出码 0、什么都不打)。--filter 在本地按行
+// 过滤(两个平台同一个正则方言,过滤串不进远端命令)。
 func logsTail(cfg config, args []string) error {
 	agentID := extractArg(args, "-a")
 	filePath := posArg(args, 1)
 	if agentID == "" || filePath == "" {
-		return fmt.Errorf("用法: reins logs tail -a <agent> <file> [--lines 50] [--filter ERROR]")
+		return fmt.Errorf("用法: reins logs tail -a <agent> <file> [--lines 50] [--filter ERROR] [--timeout 300]")
 	}
-	lines := 50
-	if l := extractArg(args, "--lines"); l != "" {
-		fmt.Sscanf(l, "%d", &lines)
-	}
-	filter := extractArg(args, "--filter")
-
-	// 用 shell open 会话执行(持久输出)
-	fmt.Printf("📡 实时 tail: %s (agent=%s, lines=%d", filePath, agentID, lines)
-	if filter != "" {
-		fmt.Printf(", filter=%s", filter)
-	}
-	fmt.Println(")")
-	fmt.Println("   Ctrl+C 停止")
-
-	// 平台感知选方言(P1-4):Linux 走 script lang=sh 的 tail -f,Windows 走
-	// powershell 的 Get-Content -Wait。原实现把 PS 与 sh 语法混拼进同一命令
-	// ("if ($LASTEXITCODE -ne 0) { tail -f ... }"),两个平台都不成立——
-	// 该命令从未正确工作过。
-	timeout := 300 // 5 分钟(长超时 task 模拟持久 tail)
-	var taskType string
-	var payload json.RawMessage
-	if isLinuxAgent(cfg, agentID) {
-		taskType = "script"
-		c := fmt.Sprintf("tail -n %d -f '%s'", lines, filePath)
-		if filter != "" {
-			c += fmt.Sprintf(" | grep --line-buffered '%s'", filter)
-		}
-		payload, _ = json.Marshal(struct {
-			Content string `json:"content"`
-			Lang    string `json:"lang"`
-		}{Content: c, Lang: "sh"})
-	} else {
-		taskType = "powershell"
-		c := fmt.Sprintf("Get-Content '%s' -Tail %d -Wait", filePath, lines)
-		if filter != "" {
-			c += fmt.Sprintf(" | Where-Object { $_ -match '%s' }", filter)
-		}
-		payload, _ = json.Marshal(struct {
-			Command string `json:"command"`
-		}{Command: c})
-	}
-	taskID := "logs-" + fmt.Sprint(time.Now().UnixNano())
-	body := struct {
-		TaskID  string          `json:"task_id"`
-		Type    string          `json:"type"`
-		AgentID string          `json:"agent_id"`
-		Payload json.RawMessage `json:"payload"`
-		Timeout int             `json:"timeout"`
-	}{
-		TaskID: taskID, Type: taskType, AgentID: agentID,
-		Payload: payload, Timeout: timeout,
-	}
-	var resp struct {
-		TaskID string `json:"task_id"`
-	}
-	if err := apiPost(cfg, "/api/tasks", body, &resp); err != nil {
+	lines, err := parseCountArg(args, "--lines", 50, 0, 1_000_000)
+	if err != nil {
 		return err
 	}
-	// 等结果(持续输出)
-	return waitAndPrint(cfg, taskID, timeout)
+	// Relay 的流式端点单条流最长 600 秒(任务超时 + 10);上限压在 590 以内,
+	// 否则流先关、任务还在 Agent 上多跑一截。
+	timeout, err := parseCountArg(args, "--timeout", 300, 1, 590)
+	if err != nil {
+		return err
+	}
+	filter, err := compileLineFilter(extractArg(args, "--filter"))
+	if err != nil {
+		return err
+	}
+
+	banner := fmt.Sprintf("📡 实时 tail: %s (agent=%s, lines=%d, 最长 %ds", filePath, agentID, lines, timeout)
+	if filter != nil {
+		banner += ", filter=" + filter.String()
+	}
+	banner += ")\n   Ctrl+C 停止\n"
+	_, err = streamTask(cfg, logsTailRequest(agentID, filePath, lines, timeout, isLinuxAgent(cfg, agentID)), streamOptions{
+		banner:    banner,
+		rawStdout: true,
+		lineMatch: filter,
+		quiet:     true,
+		tailMode:  true,
+	})
+	return err
 }
 
-// waitAndPrint 轮询任务结果并打印。
-func waitAndPrint(cfg config, taskID string, timeout int) error {
-	for i := 0; i < timeout+10; i++ {
-		var r struct {
-			Task *struct {
-				Status string `json:"status"`
-			} `json:"task"`
-			Result *struct {
-				Stdout  string `json:"stdout"`
-				Success bool   `json:"success"`
-			} `json:"result"`
-		}
-		if err := apiGet(cfg, "/api/tasks/"+taskID, &r); err == nil && r.Task != nil {
-			if r.Task.Status == proto.StatusCompleted || r.Task.Status == proto.StatusFailed {
-				if r.Result != nil {
-					fmt.Print(r.Result.Stdout)
-				}
-				return nil
-			}
-		}
-		sleepDuration(1)
+// logsTailRequest 生成 tail 任务。平台感知选方言(P1-4):Linux 走 script lang=sh 的
+// tail -f,Windows 走 powershell 的 Get-Content -Wait——原实现把 PS 与 sh 语法混拼进
+// 同一条命令,两个平台都不成立。两边都让「打不开文件」以非零退出结束:
+// 管道的退出码取的是 tail 自己的、PowerShell 的找不到路径是非终止错误,不处理的话
+// 都会空等到时长上限。
+func logsTailRequest(agentID, filePath string, lines, timeout int, linux bool) proto.TaskRequest {
+	body := proto.TaskRequest{
+		TaskID:  "logs-" + fmt.Sprint(time.Now().UnixNano()),
+		AgentID: agentID,
+		Timeout: timeout,
 	}
-	return fmt.Errorf("超时")
+	if linux {
+		body.Type = proto.TaskScript
+		body.Payload, _ = json.Marshal(proto.ScriptTask{Lang: "sh", Content: fmt.Sprintf(
+			`[ -e %[1]s ] || { echo "日志文件不存在: %[2]s" >&2; exit 1; }; tail -n %[3]d -f -- %[1]s`,
+			shQuote(filePath), filePath, lines)})
+	} else {
+		body.Type = proto.TaskPowerShell
+		body.Payload, _ = json.Marshal(proto.PowerShellTask{Command: fmt.Sprintf(
+			`$ErrorActionPreference = 'Stop'; Get-Content -LiteralPath %s -Tail %d -Wait`, psQuote(filePath), lines)})
+	}
+	return body
+}
+
+// parseCountArg 取整数选项;缺省用 def,超出 [min,max] 或不是整数就报错。
+func parseCountArg(args []string, name string, def, min, max int) (int, error) {
+	s := extractArg(args, name)
+	if s == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < min || n > max {
+		return 0, fmt.Errorf("%s 应为 %d ~ %d 的整数,实际 %q", name, min, max, s)
+	}
+	return n, nil
+}
+
+// compileLineFilter 把 --filter 编译成正则(空串 = 不过滤)。
+func compileLineFilter(s string) (*regexp.Regexp, error) {
+	if s == "" {
+		return nil, nil
+	}
+	re, err := regexp.Compile(s)
+	if err != nil {
+		return nil, fmt.Errorf("--filter 不是合法的正则: %w", err)
+	}
+	return re, nil
 }
 
 // logsList 列出目录下的日志文件。

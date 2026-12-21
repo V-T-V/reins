@@ -61,6 +61,8 @@
   .result-item .ok { color: #3fb950; }
   .result-item .fail { color: #f85149; }
   .result-stdout { background: #0d1117; padding: 8px; margin-top: 6px; border-radius: 4px; white-space: pre-wrap; max-height: 240px; overflow-y: auto; }
+  /* 执行中卡片的实时输出:左边一道黄线,与结果里的输出区分 */
+  .result-stdout.live-output { border-left: 2px solid #d29922; }
   .result-img { max-width: 100%; margin-top: 8px; border: 1px solid #30363d; border-radius: 4px; }
 
   .hint { color: #6e7681; font-size: 12px; margin-top: 8px; }

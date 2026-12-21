@@ -23,7 +23,7 @@ func NewPowerShell() *PowerShellExecutor { return &PowerShellExecutor{} }
 
 func (e *PowerShellExecutor) Type() string { return proto.TaskPowerShell }
 
-func (e *PowerShellExecutor) Exec(ctx context.Context, payload []byte, _ ProgressFunc) proto.TaskResult {
+func (e *PowerShellExecutor) Exec(ctx context.Context, payload []byte, progress ProgressFunc) proto.TaskResult {
 	if runtime.GOOS != "windows" {
 		return fail("", "powershell 仅在 Windows 上可用")
 	}
@@ -49,31 +49,15 @@ func (e *PowerShellExecutor) Exec(ctx context.Context, payload []byte, _ Progres
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive",
 		"-ExecutionPolicy", policy, "-EncodedCommand", encoded)
 	setProcAttr(cmd) // P1-A1:进程组,防孙进程孤儿
+	// stdout 接旁路:收到的字节分块经 progress 外送(step=proto.StepStdout),结果里的字节不变
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	tee := newStdoutTee(&stdout, progress)
+	defer tee.Close() // 残片送完之后才把结果交回去
+	cmd.Stdout = tee
 	cmd.Stderr = &stderr
 
 	err := runManaged(ctx, cmd)
-	result := proto.TaskResult{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		result.ExitCode = exitErr.ExitCode()
-		result.Success = false
-		result.Error = "exit " + exitErr.Error()
-	} else if err != nil {
-		result.Success = false
-		if ctx.Err() != nil {
-			result.Error = "超时或取消"
-		} else {
-			result.Error = err.Error()
-		}
-	} else {
-		result.ExitCode = 0
-		result.Success = true
-	}
-	return result
+	return exitResult(ctx, stdout.String(), stderr.String(), err)
 }
 
 // encodePowerShellCommand 把命令文本编码为 PowerShell -EncodedCommand 格式
