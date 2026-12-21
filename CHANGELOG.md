@@ -2,6 +2,66 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-22 net / find / config：目标校验、路径按字面量、双方言；PowerShell 路径带方括号时「不存在」被吞（测试 815 → 831）
+
+第四轮第三批，接 #18 / #19 / #20。对象是 CLI 里最后三组还把用户输入原样拼进远端命令的命令：`net`（主机 / 端口 / 状态）、`find`（目录 / 路径 / 模式）、`config get / backup / diff`（路径）。做法与前几批相同：每条先用测试复现（红）再修（绿），脚本按 Agent 执行器的同一种调用方式真实执行（PowerShell `-EncodedCommand`、`sh <临时文件>`——Linux 门禁上是 dash），最后在真实的 Windows Agent 与真实的 Linux Agent（WSL2 Ubuntu 24.04，systemd）上各跑一遍端到端。做的过程中量出一个 Windows PowerShell 自身的行为（「不存在」不报错），已经上线的 `config backup` 也中招，一并修在本节。
+
+### 修复
+
+- **`net` 的主机名 / 端口 / 状态原样拼进远端命令**。`reins net check -a <agent> "it's:80"` 带单引号即注入（PowerShell 侧是 `$c.Connect('it's:80',…)`，sh 侧是 `bash -c 'echo > /dev/tcp/it's:80'`）；端口不是数字、超出 65535、主机以 `-` 开头（被 ping / tracert 当成选项）照传；`--state` 写错只会得到一句远端报错。现在下发前校验：主机名 / IP 只认 ASCII 字母、数字和 `. - _ [ ] % :`，不以 `-` 开头；端口是 1 ~ 65535 的十进制整数；`--state` 只认 `listen / established / timewait / closewait / synsent`（不分大小写），并给出全部可选项。
+- **`net check` 的 IPv6**。修前 `strings.Split(target, ":")` 只认恰好两段，`[::1]:8080` 一律被拒。现在 `[地址]:端口` 合法，不带括号的 IPv6 提示怎么写。通起来还差两处（都是真实执行测试逮到的）：Windows 侧 `$c.Connect('::1', 端口)` 把地址当主机名去解析、必然报错——`TcpClient` 的构造函数决定地址族（本机实测：无参构造只走 IPv4、`InterNetworkV6` 只走 IPv6，`DualMode` 都是 False），现在 IP 字面量按自己的地址族建套接字，主机名两种地址族各试一次（修前只解析得到 IPv6 地址的主机名一律报 CLOSED）；Linux 侧 `/dev/tcp/[::1]/端口` 在 Ubuntu 24.04 的 bash 5.2 上报「Name or service not known / Invalid argument」，`/dev/tcp/::1/端口` 才通（Git Bash 里两种写法都通，所以在 Windows 上看不出问题）。
+- **Linux `net check` 的输出里混着 bash 自己的报错**（`2>&1`：`bash: connect: Connection refused`，随系统语言变）。现在只有一行结论，按退出码区分：`OPEN` / `CLOSED (连接被拒绝)` / `FILTERED (3 秒内没有响应)`；Agent 上没有 bash 或 `timeout` 时报原因。
+- **`find` / `config get` / `config backup` / `config diff` 的路径原样拼进单引号**。路径里带单引号命令就坏（`cat '/etc/it's.ini'`、`Get-Content 'C:\it's\app.ini'`）；PowerShell 侧用的是 `-Path`——路径里的方括号被当通配符，本机实测 `find name --dir "C:\it's [x]"` 找不到这个目录。现在 PowerShell 用 `-LiteralPath` + 单引号写两个，sh 用单引号字面量 + `--`；`config backup` 与 `config set` 改之前的那次备份是同一段脚本。
+- **要查的东西不存在，不再是「成功 + 空输出」**。`find name / grep / du` 的目录不存在（PowerShell 侧 `-ErrorAction SilentlyContinue`、Linux 侧 `2>/dev/null`）、`find stat` 的文件不存在、`config diff` 在 Linux 上是 `diff …; true`（文件不存在也退出 0）——现在都是任务失败（退出码 2）并点名对象；目录传的是文件时说明「不是目录」。没有匹配时明说「没有」（`find name` / `find grep` / `net dns` / `net ports` / `config diff` 内容相同）。
+- **`find grep` 的模式不合法时报错**。PowerShell 侧先用 .NET 自己的 `Regex` 类验一遍（旧写法里 `Select-String` 的报错被 `SilentlyContinue` 压掉）；sh 侧拿 grep 对空输入跑一遍——合法的模式什么都不打印，不合法的会把原因打到 stderr（GNU grep 退出码 2、busybox 是 1，所以按「有没有报错文字」判断而不是只看退出码）。
+- **Windows PowerShell 5.1：路径里有方括号时，`Get-Item` / `Resolve-Path` / `Get-FileHash` / `Copy-Item` 对不存在的目标不报错**——退出码 0、`$?` 为真、`$Error` 里没有记录、返回 null；路径不带方括号时它们照常报错。同一张表里照常报错的：`Get-Content` / `Get-ChildItem` / `Select-String` / `Get-Acl` / `Move-Item` / `[IO.File]::ReadAllBytes`；判断正确的是 `Test-Path -LiteralPath` 与 `[IO.File]::Exists`（本机 Windows 11 26300 实测，Windows PowerShell 5.1.26100，24 种组合，见 `cmd/reins/bracket_paths_windows_test.go`；同一组在 PowerShell 7.6.11 上四个 cmdlet 都照常报错——是 5.1 的问题，Agent 的 PowerShell 执行器调的正是 5.1）。这条是 `find stat` 的真实执行测试逮到的：第一版用 `$ErrorActionPreference = 'Stop'` + `Get-Item`，对带方括号的缺失路径照样退出 0。**已经上线的 `config backup` 也中招**（#18 起）：`Copy-Item` 不报错，脚本接着打印「backed-up」，CLI 显示「✅ 已备份」而什么都没备份。现在这几处的存在性只用 `Test-Path -LiteralPath` 显式判断：`find stat`、`find name / grep / du` 的目录、`config backup`、`sync pull` 的列目录。
+- **`find name` / `find grep` 的输出被表格截断**。PowerShell 的 `Format-Table` 按控制台宽度截，路径超出一行就成「…」（而路径正是这条命令要给的东西）。现在每行是「大小  修改时间  路径」/「文件:行号: 内容」，两种方言同一种格式；两侧统一最多 200 行（Linux 侧此前是 50）。
+- **`find du` 的脚本语法**：`@{Name='%s'; …}` 里路径带单引号是整段语法错；路径带花括号时后面的 `-f` 格式串抛异常。现在路径只当参数。
+- **`find --ext log` 成了 `*log`**（会匹配 `xlog`）。现在 `.log` 与 `log` 都成 `*.log`，`*` 表示不限。
+- **`config diff` 在 PowerShell 侧缺 `-ErrorAction`**:两个文件相同时输出一段空——现在明说「内容相同」。
+- **#20 的一条测试前提不稳**：`TestWatchRulePSRealExecution` 假设 `w32time` 在运行；它是触发启动的服务，闲一会儿自己停，本机 12-22 上就是 Stopped，测试随机红。改成从几个不会自己停的服务里挑一个此刻在运行的。
+
+### 变更（升级须知）
+
+- `net` / `find` / `config get / backup / diff` 的远端任务失败：退出码 1 → 2（与 #20 的运维命令一致）；参数不对仍是 1。
+- 这几条命令现在按目标 Agent 的平台选方言；平台查不到（Agent 不在线）时两种方言都试、两个原因都报（修前 `net` / `find` / `config` 在平台查不到时只发 PowerShell）。
+- `net ports --state` 不再接受任意字符串；`net check` 的 target 不再接受多于一个冒号的裸 IPv6（要写 `[地址]:端口`）。
+- `find name` / `find grep` 的输出格式变了（不再是表格）；依赖旧表格输出的脚本要跟着改。
+- `config backup` 对不存在的文件不再「成功」；Linux `net check` 的输出从 `OPEN` / `CLOSED/FILTERED`（外加 bash 的报错行）变成一行 `OPEN` / `CLOSED (连接被拒绝)` / `FILTERED (3 秒内没有响应)`。
+
+### 发现但没动（留所有者 / 下一批）
+
+- **分片传输（`file upload / download` 超过 50MB）在 Linux Agent 上传不了**：查已传分片、合并、查大小、查哈希全是 powershell 任务。对真实 Linux Agent 实测：60MB 的文件 6 个分片全传上去了，合并任务被 Relay 拒掉（「agent … 不支持任务类型 powershell」）——这个错被当成「可重试」，整文件重试 2 轮，每轮因为「查已传分片」同样被拒而把 57MB 重传一遍，最后退出码 1，分片留在 Agent 上（随后的 `file download` 报「文件不存在」是对的，文件根本没合并出来）。下载方向则是查大小失败后悄悄退回整文件下载，分片下载与 SHA256 校验在 Linux Agent 上从来不会发生。另外 `remoteFileSize` / `remoteFileSHA256` 用的是 `Test-Path $f`（位置参数 = `-Path`，认通配符）——本机实测路径带方括号的**真实存在**的文件也会输出 `NOTFOUND`（5.1 与 7.6.11 都如此）；路径也是 `'%s'` 直拼。下一批做。
+- 平台查不到（Agent 不在线）时 CLI 仍两种方言都发、各等一轮超时（`net check` 约 40 秒才报错）——#20 留下的旧行为，没改。
+- `net dns` 的 PowerShell 侧输出所有记录类型（含 CNAME / AAAA），Linux 侧 `dig +short … A` 只有 A 记录——沿用原样。
+- 主机名只认 ASCII；国际化域名要先转 Punycode。
+- 其余命令的旧参数解析（exec / deploy / diagnose / multi_agent / rescue / update / power / monitor / file / sysinfo / workflow）与 `deploy_init` / `rescue` 里剩下的几处 PowerShell 路径——下一批。
+
+### 验证
+
+- 单元 / 集成（新 16 测，全在 cmd/reins）：
+  - 假 Relay（记录每个下发的任务）：`TestNetValidatesTargetsBeforeDispatching`（10 种非法目标 × 两个平台，都不下发）、`TestNetCommandsMatchTheAgentDialect`、`TestNetCheckAcceptsBracketedIPv6`、`TestNetCheckHostnameGoesToTheResolver`、`TestNetTriesBothDialectsWhenPlatformUnknown`、`TestFindCommandsTreatPathsAsLiterals`、`TestFindDefaultsFollowThePlatform`、`TestFindRejectsControlCharactersInPaths`、`TestConfigCommandsTreatPathsAsLiterals`。其中 8 个在未修代码上红。
+  - 真实执行（PowerShell，`-EncodedCommand` + stdout / stderr 分开收）：`TestFindPSRealExecution`（11 项，含对照：同一个带方括号的目录用 `-Path` 查，`Measure-Object` 数出 0）、`TestConfigGetDiffPSRealExecution`（6 项）、`TestNetPSRealExecution`（7 项，只打回环与文档专用网段）。
+  - 真实执行（PowerShell，`-EncodedCommand` + stdout / stderr 分开收）：`TestFindPSRealExecution`（12 项，含对照：同一个带方括号的目录用 `-Path` 查，`Measure-Object` 数出 0）、`TestConfigGetDiffPSRealExecution`（6 项）、`TestNetPSRealExecution`（7 项，只打回环与文档专用网段）。
+  - 真实执行（sh，`sh <临时文件>`；Windows 门禁上是 Git Bash，Linux 门禁上是 dash）：`TestFindShRealExecution`（11 项）、`TestConfigShRealExecution`（8 项）、`TestNetShRealExecution`（3 ~ 8 项，Linux 上多跑 ping / 不通的 ping / dns / ports / trace）。
+  - `TestBracketPathsDoNotHideMissingTargetsPS`：带方括号的缺失路径下 `find stat` / `config backup` / `sync` 列目录必须失败，不生成 `.bak`；开头的对照先确认这台机器的 PowerShell 确实静默成功（别的版本会报错的话整条跳过）。未修代码上 4 处红：`find stat` 退出 0、`config backup` 打印「backed-up」×2、列目录对文件退出 0。
+- 端到端（真实 Relay + 真实 Agent + 真实 CLI，只打回环，测试目录名带单引号 / 方括号 / 空格 / 中文）：
+  - Windows Agent 35 项全过：IPv4 / IPv6 的 `net check`（Open / Closed）、7 种非法目标被拒且不下发、ping / dns / ports / trace 真实执行、find / config 的正反路径。
+  - Linux Agent（WSL2 Ubuntu 24.04，脚本经 dash）37 项全过：同样的清单 +「这个 Agent 上的 26 个任务里 powershell 任务 0 个」「本机没装 traceroute / tracepath 时按失败报原因」「`ping` 不通的目标按失败报告」。
+  - 红证据、端到端脚本与结果留在了本地（仓库外的 `D:\Temp\reins-r3\`：`b1-red.txt`、`b1-bracket-red.txt`、`tools\e2e-remote-quoting.mjs`、`tools\e2e-linux-rq.sh`、`e2e-rq-run2.txt`、`e2e-linux-rq-run4.txt`）。
+- 门禁（数字见 AGENTS「指标」）：测试 815 → 831；Windows 820 PASS + 2 SKIP，Linux 810 PASS + 8 SKIP；golangci-lint 0；`-race` 0 数据竞争；六平台交叉编译；`check-docs.sh` 过。
+- 没量的：busybox（Alpine 等）上的 sh 方言；`net trace` / `net ports` 只在装了 traceroute / ss 的机器上量过；`net check` 主机名只解析得到 IPv6 的情况没有构造出来（用的是同一套按地址族建套接字的代码，由 IP 字面量的用例覆盖）；Windows Agent 的 `net check` 对「有去无回」的目标显示的仍是异常原文（`CLOSED: …`），没有像 Linux 侧那样区分 FILTERED。
+
+### 这一批的方法教训
+
+- ★**「不存在」在 PowerShell 里不是一个统一的行为**：同一个文件系统里，`Get-Content` 对缺失文件报错，`Get-Item` / `Copy-Item` 在路径带方括号时不报错。写「失败了就报」的脚本之前，得知道用的那个 cmdlet 对「不存在」到底报不报——这一条是先写了「`$ErrorActionPreference = 'Stop'` 就行」的第一版、真实执行测试红了才量出来的。规则落进代码注释：存在性只用 `Test-Path -LiteralPath` 显式判断。
+- ★**探针自己也会骗人**：量报错原文的探针第一版把 stdout / stderr 合并后再滤 CLIXML，滤函数把正常输出一起删了——看起来像「所有脚本都什么都没输出」，差点当成 PowerShell 的又一个怪行为下结论。分开收两路之后才看到真相（脚本照常执行，只是 Get-Item 那一句不报错）。量东西的工具先要能在已知答案上给出已知答案。
+- ★**同一个写法在两种 bash 上结果不同**：`/dev/tcp/[::1]/端口` 在 Git Bash 里通、在 Ubuntu 的 bash 5.2 里报错。Windows 门禁里的「sh 真实执行」是 Git Bash——它过了不等于 Linux 上过；Linux 门禁的 WSL 那一遍才逮到。
+- ★**「0 个」要配上「总数」才是证据**：端到端里「Linux Agent 上 powershell 任务 0 个」第一版是空转——任务列表的字段在 `request` 下面，解析不到就数出 0。加上「这个 Agent 上任务数 ≥ 20」这条前提才露馅。
+- ★**别假设某个系统服务此刻的状态**：`w32time` 是触发启动的，用「它在运行」当前提的测试会随机器状态变红（#20 合并第二天本机就红了）。要「一个在运行的服务」就现找一个。
+- 报错原文按控制台宽度折行后，CLIXML 里折出来的每一段是一个独立的 `<S>` 元素——断言「报错里提到路径」要先把元素边界去掉再找整串。
+- 端到端脚本自己的期望也会错（grep 输出冒号后有空格、文件大小按 LF 数而文件是 CRLF、端口在表格里是单独一列）：首跑 32/35 里的 3 条红都是脚本的，先读输出再判是谁的问题。
+
 ## [未发布] — 2026-12-21 运维命令：参数解析、Linux 方言、失败如实报告、名字按字面量匹配（测试 765 → 815）
 
 第四轮第二批，对象是 CLI 的运维命令（service / proc / logs / sync / snapshot / watch / tag，以及 net / find / config 的参数解析）。做法与上一节相同：每一条先用测试复现（红）再修（绿）；sh / PowerShell 脚本在与 Agent 相同的调用方式下真实执行，最后在真实的 Windows Agent 与真实的 Linux Agent 上各跑一遍端到端——Linux 那一遍又逮到两个问题（Linux 快照的进程列表、Agent 的路径黑名单），一并记在这里。
