@@ -292,19 +292,27 @@ func sessionsReapLoop(ctx context.Context) {
 	}
 }
 
-// sendRegister 发送注册消息。
-func (a *Agent) sendRegister(ctx context.Context, wc *wsConn) error {
-	caps := a.disp.Types()
+// advertisedCaps 组装注册时上报的能力列表:executor 类型 + 能力标记(新切片,不动 Types 的)。
+// 能力标记在 proto 里集中定义:Relay 注册时只认已知的任务类型与能力标记,这里加的每个
+// 标记都必须登记进 proto.IsKnownCapability,否则会被 Relay 丢掉
+// (TestAdvertisedCapabilitiesAreKnown 守着)。
+func advertisedCaps(execTypes []string, interactiveShell bool) []string {
+	caps := append([]string(nil), execTypes...)
 	// I1：终端能力声明（shell 不是 executor，但 Agent 支持交互式终端）
-	if sessions.available() {
-		caps = append(caps, "shell")
+	if interactiveShell {
+		caps = append(caps, proto.CapShell)
 	}
 	// S4:文件传输能力协商。新版 Agent 支持分片下载(offset/limit),
 	// 注册 xfer_offset 让 Relay/CLI 据此决定是否走分片(旧 Agent 无此能力 → 显式拒绝)。
-	caps = append(caps, "xfer_offset")
+	caps = append(caps, proto.CapXferOffset)
 	// update_dl:update 任务支持 download_url 模式(Agent 自己 HTTP 流式拉取)。
 	// Relay 据此决定 apply 模式:无此能力的旧 Agent 自动降级 base64 内联(legacy)。
-	caps = append(caps, "update_dl")
+	return append(caps, proto.CapUpdateDL)
+}
+
+// sendRegister 发送注册消息。
+func (a *Agent) sendRegister(ctx context.Context, wc *wsConn) error {
+	caps := advertisedCaps(a.disp.Types(), sessions.available())
 	// M1 主从架构:Tags 自动加 role 标识,便于 Relay/CLI 按 role 筛选。
 	// 不修改原 cfg.Tags(避免污染配置),构造副本。
 	tags := make(map[string]string, len(a.cfg.Tags)+1)

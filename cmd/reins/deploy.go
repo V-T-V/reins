@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -81,7 +82,61 @@ func cmdDeploy(cfg config, args []string) error {
 	}
 }
 
+// validatePlaybook 逐项检查 playbook:目标、每个步骤的 action 与必填字段、retry / delay /
+// timeout 取值。返回按出现顺序的问题清单(步骤名 + 原因);空清单 = 通过。
+// deployRun 在执行任何步骤之前先调它,deployValidate 只调它。
+func validatePlaybook(pb *PlayBook) []string {
+	var problems []string
+	if pb.Target == "" && pb.TargetTag == "" {
+		problems = append(problems, "playbook 缺少 target 或 target_tag")
+	}
+	if len(pb.Steps) == 0 {
+		problems = append(problems, "playbook 没有 steps")
+	}
+	for i, s := range pb.Steps {
+		name := s.Name
+		if name == "" {
+			name = fmt.Sprintf("第 %d 步", i+1)
+		}
+		switch s.Action {
+		case "exec", "run":
+			if s.Cmd == "" {
+				problems = append(problems, name+": exec 步骤缺少 cmd")
+			}
+		case "script":
+			if s.Script == "" {
+				problems = append(problems, name+": script 步骤缺少 script")
+			}
+		case "upload", "file":
+			if s.Src == "" || s.Dst == "" {
+				problems = append(problems, name+": upload 步骤缺少 src/dst")
+			}
+		default:
+			problems = append(problems, fmt.Sprintf("%s: 未知 action %q(可用: exec run script upload file)", name, s.Action))
+		}
+		if s.Retry < 0 {
+			problems = append(problems, name+": retry 不能为负")
+		}
+		if s.Delay != "" {
+			if _, err := time.ParseDuration(s.Delay); err != nil {
+				problems = append(problems, fmt.Sprintf("%s: delay %q 不是合法时长(如 2s / 500ms)", name, s.Delay))
+			}
+		}
+		if s.Timeout < 0 {
+			problems = append(problems, name+": timeout 不能为负")
+		}
+	}
+	return problems
+}
+
+func playbookProblemsError(problems []string) error {
+	return fmt.Errorf("playbook 校验失败(%d 处):\n  - %s", len(problems), strings.Join(problems, "\n  - "))
+}
+
 // deployValidate 只校验 playbook 不执行。
+//
+// 2026-12-17 之前它只做 JSON 反序列化就打印「校验通过」:缺 target、未知 action、exec 缺 cmd、
+// upload 缺 src/dst 这些一跑就炸的问题全放行,要到部署进行到那一步才报错。
 func deployValidate(cfg config, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("用法: reins deploy validate <playbook.json>")
@@ -89,6 +144,9 @@ func deployValidate(cfg config, args []string) error {
 	pb, err := loadPlaybook(args[0])
 	if err != nil {
 		return err
+	}
+	if problems := validatePlaybook(pb); len(problems) > 0 {
+		return playbookProblemsError(problems)
 	}
 	fmt.Printf("✅ playbook 校验通过\n")
 	fmt.Printf("   名称: %s\n", pb.Name)
@@ -130,8 +188,9 @@ func deployRun(cfg config, args []string) error {
 	if err != nil {
 		return err
 	}
-	if pb.Target == "" && pb.TargetTag == "" {
-		return fmt.Errorf("playbook 缺少 target 或 target_tag")
+	// 动任何步骤之前先把整份 playbook 过一遍:第 4 步 action 写错不该在前 3 步已经执行之后才发现
+	if problems := validatePlaybook(pb); len(problems) > 0 {
+		return playbookProblemsError(problems)
 	}
 
 	fmt.Printf("🚀 部署: %s (dry-run=%v)\n", pb.Name, dryRun)
@@ -349,15 +408,22 @@ func loadPlaybook(path string) (*PlayBook, error) {
 }
 
 // substituteVars 替换 ${var} 变量。
+// substituteVars 把 ${name} 替换成 vars[name](未知变量原样保留)。单遍扫描、不递归展开:
+// 此前按 map 迭代序逐个 ReplaceAll,一个变量的值里若含另一个变量的占位符,结果取决于
+// 哪个变量先被替换(Go 的 map 迭代序每次不同)。
 func substituteVars(s string, vars map[string]string) string {
 	if s == "" || len(vars) == 0 {
 		return s
 	}
-	for k, v := range vars {
-		s = strings.ReplaceAll(s, "${"+k+"}", v)
-	}
-	return s
+	return varPattern.ReplaceAllStringFunc(s, func(m string) string {
+		if v, ok := vars[m[2:len(m)-1]]; ok {
+			return v
+		}
+		return m
+	})
 }
+
+var varPattern = regexp.MustCompile(`\$\{([^{}]*)\}`)
 
 // parseDelay 解析延迟字符串("2s"/"500ms")。
 func parseDelay(s string) time.Duration {

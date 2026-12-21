@@ -25,22 +25,27 @@ import (
 type Client struct {
 	baseURL string
 	token   string
-	http    *http.Client
+	// http 控制面(60 秒整体超时);stream 流式请求(SSE 长连接,只受调用方 ctx 约束)。
+	// 两者共用一个连接池。
+	http   *http.Client
+	stream *http.Client
 }
 
 // New 构造客户端。
 func New(baseURL, token string) *Client {
+	transport := &http.Transport{
+		MaxIdleConns:        10,
+		MaxIdleConnsPerHost: 5,
+		IdleConnTimeout:     90 * time.Second,
+	}
 	return &Client{
 		baseURL: baseURL,
 		token:   token,
 		http: &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        10,
-				MaxIdleConnsPerHost: 5,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Timeout:   60 * time.Second,
+			Transport: transport,
 		},
+		stream: &http.Client{Transport: transport},
 	}
 }
 

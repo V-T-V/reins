@@ -108,26 +108,42 @@ func (p FilePolicy) Check(path string) error {
 		}
 	}
 
-	// P0-S4:解析符号链接到真实路径,再过一遍黑名单
-	// EvalSymlinks 解析整条路径链上的所有符号链接/junction,返回真实绝对路径
-	real, err := resolveSymlinksSafe(abs)
-	if err == nil && real != abs {
-		// 真实路径与文本路径不同 → 有符号链接,重新校验真实路径
-		realLower := strings.ToLower(real)
-		for _, d := range p.DeniedPaths {
-			dLower := strings.ToLower(d)
-			if strings.Contains(realLower, dLower) {
-				return fmt.Errorf("路径 %s 经符号链接解析到禁止位置 %s(含 %s)", path, real, d)
-			}
-		}
-		// 白名单校验改用真实路径
-		return p.checkRoots(real, path)
+	// P0-S4:解析符号链接到真实路径,再过一遍黑名单与白名单。
+	// 目标文件通常还不存在(上传 / 新建的常态),整条路径的 EvalSymlinks 会失败——所以解析的是
+	// 「已存在的最近一级上级目录」,再把余下部分接回去。此前失败即退回纯文本校验:上级目录
+	// 是指向允许根之外的符号链接 / junction 时,写进去的文件落到了根外。
+	real, err := resolveExisting(abs)
+	if err != nil {
+		return fmt.Errorf("路径 %s 解析失败: %w", path, err)
 	}
-	// EvalSymlinks 失败:可能是文件不存在(download 路径)或权限问题。
-	// 不存在的文件用 abs 文本校验白名单(下载场景需放行到 Check 后才会 open 失败)。
+	for _, d := range p.DeniedPaths {
+		dLower := strings.ToLower(d)
+		if strings.Contains(strings.ToLower(real), dLower) {
+			return fmt.Errorf("路径 %s 经符号链接解析到 %s,命中禁止清单(含 %s)", path, real, d)
+		}
+	}
+	return p.checkRoots(real, path)
+}
 
-	// 白名单:必须落在某个允许根内
-	return p.checkRoots(abs, path)
+// resolveExisting 把 abs 里已存在的最长前缀解析到真实路径(符号链接 / junction 全部展开),
+// 再把不存在的余下部分接回去。abs 须已 Clean(不含 ..)。
+func resolveExisting(abs string) (string, error) {
+	dir, tail := abs, ""
+	for {
+		real, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			if tail == "" {
+				return real, nil
+			}
+			return filepath.Join(real, tail), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", err
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
 }
 
 // checkRoots 校验 abs 是否落在 AllowedRoots 内。
@@ -150,10 +166,4 @@ func (p FilePolicy) checkRoots(abs, originalPath string) error {
 		}
 	}
 	return fmt.Errorf("路径 %s 不在任何允许根目录内(%v)", originalPath, p.AllowedRoots)
-}
-
-// resolveSymlinksSafe 安全地解析符号链接,失败时返回错误(不 panic)。
-// Windows 上 filepath.EvalSymlinks 对不存在的路径返回错误,调用方据此降级。
-func resolveSymlinksSafe(abs string) (string, error) {
-	return filepath.EvalSymlinks(abs)
 }

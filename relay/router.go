@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1225,6 +1226,23 @@ func (r *Relay) handleRevokeAgent(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
+// validCronRuleID 规则 ID 进 URL 路径与 bbolt 键:只允许字母、数字、. _ -,最长 64。
+func validCronRuleID(id string) bool {
+	if id == "" || len(id) > 64 || strings.Trim(id, ".") == "" { // ".", ".." 会被 URL 路径清洗吃掉
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if !cronIDChar(id[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func cronIDChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+}
+
 // --- H2 定时任务 ---
 
 // GET /api/crons —— 列出定时规则(按调用者租户过滤)。
@@ -1263,7 +1281,12 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var rule CronRule
-	if err := json.NewDecoder(req.Body).Decode(&rule); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
+		return
+	}
+	if err := json.Unmarshal(raw, &rule); err != nil {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
 		return
 	}
@@ -1293,17 +1316,40 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
 	}
-	// 生成 ID
+	// 生成 ID;调用方给了 ID 就必须是安全的——它进 URL 路径(DELETE /api/crons/{id})与 bbolt 键,
+	// 带斜杠 / 空白的 ID 建出来就删不掉
 	if rule.ID == "" {
 		rule.ID = "cron-" + fmt.Sprint(time.Now().UnixMilli())
+	} else if !validCronRuleID(rule.ID) {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("规则 ID 只能由字母、数字、. _ - 组成,最长 64 个字符")))
+		return
 	}
 	rule.Tenant = id.Tenant // 服务端维护,请求体声明不参与
+	// enabled 省略 = 启用,显式 false = 禁用。CronRule.Enabled 是 bool,解码后两者无法区分,
+	// 所以单独看一眼请求体里有没有这个字段;CLI 的 --disabled 另带 CreatedAt<0 标记(兼容)。
+	var probe struct {
+		Enabled *bool `json:"enabled"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	if (probe.Enabled != nil && !*probe.Enabled) || rule.CreatedAt < 0 {
+		rule.CreatedAt = -1 // AddRule 识别为「创建为禁用」
+	} else {
+		rule.CreatedAt = 0
+	}
 	if err := r.scheduler.AddRule(rule); err != nil {
+		if errors.Is(err, errCronRuleExists) {
+			writeJSON(w, http.StatusConflict, errMap(err))
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, errMap(err))
 		return
 	}
 	if r.audit != nil {
 		r.audit.Log(AuditEntry{Event: "cron_added", AgentID: rule.AgentID, Operator: id.auditLabel(), Detail: rule.CronExpr, Tenant: id.Tenant})
+	}
+	// 回落库后的规则(ID / enabled / created_at 已由调度器定稿),不回显请求体
+	if stored, ok := r.scheduler.GetRule(rule.ID); ok {
+		rule = stored
 	}
 	writeJSON(w, http.StatusCreated, rule)
 }
@@ -1499,6 +1545,27 @@ func (r *Relay) handleShellClose(w http.ResponseWriter, req *http.Request) {
 
 // --- J2 大文件传输 stream-through ---
 
+// normalizeSHA256 校验并归一化请求里的 sha256 参数:空串原样返回(不带摘要的上传仍允许),
+// 其余必须是 64 位十六进制(大小写均可),返回小写。
+func normalizeSHA256(s string) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	if len(s) != 64 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if !hexDigit(s[i]) {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
+func hexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
 // handleTransferUpload 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
 //
 // Console 用 multipart 或 raw body 上传文件。Relay 做 stream-through：
@@ -1525,6 +1592,13 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, agentID) {
 		return
 	}
+	// 摘要会原样进 Agent 的上传 init 并参与完成比对:非 64 位十六进制在这里就拒绝
+	// (畸形值走到 Agent 才在失败日志的定长切片上出问题)。大写归一成小写——Agent 比对区分大小写。
+	sha256sum, ok := normalizeSHA256(req.URL.Query().Get("sha256"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("sha256 必须是 64 位十六进制")))
+		return
+	}
 	if transferID == "" {
 		transferID = "xfer-" + fmt.Sprint(time.Now().UnixNano())
 	}
@@ -1541,7 +1615,6 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	defer conn.unregisterXferChannels(transferID)
 
 	// 2. 发 init
-	sha256sum := req.URL.Query().Get("sha256")
 	// FT 修复:大文件经 nginx 反代时,Content-Length 可能不可靠或 -1(chunked)。
 	// 优先用 query 参数 size(CLI 显式传),其次用 ContentLength。
 	fileSize := req.ContentLength
@@ -1651,7 +1724,7 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		if complete.Success {
 			rate := float64(complete.Bytes) / 1024 / 1024 / elapsed.Seconds()
 			log.Printf("[xfer] 上传完成 %s agent=%s: %d bytes %.2f MB/s %s sha=%s",
-				transferID, agentID, complete.Bytes, rate, elapsed.Truncate(time.Millisecond), complete.SHA256Actual[:16])
+				transferID, agentID, complete.Bytes, rate, elapsed.Truncate(time.Millisecond), truncate(complete.SHA256Actual, 16))
 			// M1:文件传输指标埋点(成功次数 + 字节)
 			metrics.IncXfer("upload_success", 1)
 			metrics.IncXfer("upload_bytes", complete.Bytes)
@@ -1736,7 +1809,7 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	}
 	// S4:能力协商。分片下载(offset>0)需要 Agent 支持 xfer_offset。
 	// 旧 Agent 无此能力 → 显式拒绝(而非静默从头读返回错误内容,导致 CLI 死循环重试)。
-	if init.Offset > 0 && !r.agents.Supports(agentID, "xfer_offset") {
+	if init.Offset > 0 && !r.agents.Supports(agentID, proto.CapXferOffset) {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 不支持分片下载(xfer_offset),请升级 Agent")))
 		return
 	}

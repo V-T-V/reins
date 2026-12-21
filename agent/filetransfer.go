@@ -129,7 +129,7 @@ func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partP
 	hashHex := hex.EncodeToString(h.Sum(nil))
 	// 校验(若 Console 提供了 expectedSHA256)
 	if init.SHA256 != "" && hashHex != init.SHA256 {
-		log.Printf("[xfer] 已满快路径校验失败 %s: 期望 %s 实际 %s", init.TransferID, init.SHA256[:16], hashHex[:16])
+		log.Printf("[xfer] 已满快路径校验失败 %s: 期望 %s 实际 %s", init.TransferID, shortHash(init.SHA256), shortHash(hashHex))
 		os.Remove(partPath)
 		return "", false
 	}
@@ -141,6 +141,15 @@ func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partP
 	}
 	log.Printf("[xfer] 已满快路径完成 %s: %d bytes sha256=%s", init.TransferID, size, hashHex[:16])
 	return hashHex, true
+}
+
+// shortHash 日志用:摘要字段来自请求方,长度不定,不能定长切片(短于 16 字符会 panic,
+// 而 panic 发生在收尾之前——会话与路径占用都泄漏)。
+func shortHash(s string) string {
+	if len(s) > 16 {
+		return s[:16]
+	}
+	return s
 }
 
 // resolveToWorkspace 把相对路径解析到 workspace(而非 CWD)。
@@ -215,11 +224,19 @@ func (te *TransferEngine) HandleInit(init proto.FileTransferInit) proto.FileTran
 			log.Printf("[xfer] 续传 %s: 从 offset=%d 继续", init.TransferID, resumeOffset)
 		}
 
-		// R2 修复:已满快路径。.part 已满(resumeOffset >= init.Size)时,
+		// R2 修复:已满快路径。.part 已满(resumeOffset == init.Size)时,
 		// 直接算 hash → 校验 → rename → 发 complete,不再等 sender 跳过全部字节 + 发 isLast。
 		// 之前等 sender 走完整流程,跨网络时序脆弱(实测"跳过 10485760 字节"后间歇 500)。
 		// 成功后 ready 带上 actualSHA256,handleTransferInit 据此直接发 complete(不建 session)。
-		if init.Size > 0 && resumeOffset >= init.Size {
+		//
+		// .part 比声明的大,不是这次上传的半成品(Agent 崩溃 / 断电前另一个更大的文件传到同一路径
+		// 留下的):以前条件是 >=,没带期望摘要时会把整个旧文件改名成目标并报成功。丢弃、从头传。
+		if init.Size > 0 && resumeOffset > init.Size {
+			log.Printf("[xfer] 丢弃过大的 .part %s: %d > 声明 %d(不是这次上传的半成品)", partPath, resumeOffset, init.Size)
+			os.Remove(partPath)
+			resumeOffset = 0
+		}
+		if init.Size > 0 && resumeOffset == init.Size {
 			actualSHA, ok := te.tryCompleteFullPart(init, partPath, resumeOffset)
 			if ok {
 				te.releasePath(init.Path) // 已满快路径不建 session,手动释放
@@ -427,7 +444,7 @@ func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLa
 		if sess.expectedSHA256 != "" && hashHex != sess.expectedSHA256 {
 			os.Remove(partPath)
 			te.completeUpload(transferID, false, sess.bytesDone,
-				fmt.Sprintf("SHA256 校验失败: 期望 %s 实际 %s", sess.expectedSHA256[:16], hashHex[:16]), completeCb)
+				fmt.Sprintf("SHA256 校验失败: 期望 %s 实际 %s", shortHash(sess.expectedSHA256), shortHash(hashHex)), completeCb)
 			return
 		}
 		if err := os.Rename(partPath, sess.path); err != nil {

@@ -52,6 +52,11 @@ Binaries are built by GitHub Actions from the tagged commit (`.github/workflows/
 - Command policy enforced on both Relay and Agent (including offline-queued tasks — a blacklisted command targeted at an offline agent is rejected at submission with 403, never queued for later delivery). The script library passes through the same policy.
 - Append-only **hash-chained audit log** with SIEM export (CEF/Syslog/JSON) and session recording (asciinema v2). The chain continues across Relay restarts. See [Known limits](#known-limits) for what it cannot detect.
 - Secrets are a short-lived store (`POST`/`GET`/`DELETE /api/secrets`) with TTL and one-time semantics, scoped to the creator's tenant; secret values are never written to the audit log. Tasks do **not** resolve secret references — there is no `secret_ref` substitution anywhere in Relay or Agent.
+- **Agent-reported data is treated as untrusted input.** At registration the Relay reduces every self-reported field: capabilities are dropped unless they are known names, display strings are stripped of control and format characters and length-capped, tags are capped, and direct-transfer addresses must be a valid `host:port`. The web console escapes every dynamic interpolation (agent-supplied result fields, capabilities, progress, error text returned by target machines), renders images only from inline bitmap `data:` URLs, and re-attaches its event listeners on every SSE reconnect.
+- **`/install.ps1` treats the request as untrusted.** The server URL, relay URL and deployment token are baked into single-quoted literals — nothing in them is expanded on the target machine — and unless `-external-url` is set the request's `Host` header must consist only of domain / IP / port characters; anything else is a 400. `GET /api/bootstrap` validates `?host=` and `?port=` the same way.
+- **File paths are checked on the real path.** The agent's path policy resolves the nearest existing ancestor of the target before applying the denylist and the allowed roots, so a symlinked or junctioned parent directory cannot route a new upload outside the allowed roots; a path that cannot be resolved is rejected.
+- **Transfer digests are validated at both ends.** The Relay rejects a `?sha256=` that is not 64 hex characters before any data reaches the agent; the agent never indexes a digest at a fixed offset and discards a leftover `.part` that is larger than the declared size instead of completing it.
+- **The streaming endpoint leaves the same audit trail.** `POST /api/tasks/stream` writes audit entries, counts policy blocks and fires webhooks exactly like `POST /api/tasks`, and queues tasks for offline agents the same way.
 
 ## Trust model
 
@@ -105,6 +110,8 @@ The Relay's `-token` (or `REINS_RELAY_TOKEN`) holds one credential or a comma-se
 
 It reaches no other endpoint, cannot register an ID bound to another class or tenant, and cannot attach itself to another agent's transfer pool. Enable it for a deployment window and rotate it; on internet-facing Relays prefer mTLS enrollment.
 
+The served script puts the server URL, relay URL and this token into single-quoted string literals, so a token containing `$` reaches the target machine unchanged (in a double-quoted literal PowerShell would expand it, and the installed agent would authenticate with a different token than the one issued). With `-external-url` unset, the request's `Host` header is baked only if it consists of domain / IP / port characters — behind a reverse proxy that rewrites `Host`, set `-external-url`.
+
 ### Other surfaces
 
 - `/metrics` accepts the dedicated `-metrics-token` or the global admin credential; tenant credentials cannot scrape Relay-wide metrics.
@@ -130,6 +137,9 @@ These are deliberate or documented trade-offs, not oversights:
 - **Debug surfaces:** `-debug-pprof` serves pprof without authentication; `-h` prints flag defaults taken from environment variables.
 - **Windows:** tenant IDs are case-sensitive but NTFS directories are not, so tenants `Acme` and `acme` would share a script-library namespace. Use lowercase tenant IDs.
 - The default command blacklist is best-effort — strict environments should enable allow-only mode (`-policy-allow` on the relay, `policy_allow` in agent config). See [README.zh-CN.md](./README.zh-CN.md#安全与负责任使用).
+- **Command quoting in the remaining operations commands.** `service`, `proc`, `net`, `logs`, `find`, `snapshot`, `watch`, `tag` and `sync` interpolate their arguments into PowerShell / shell single-quoted strings; an argument containing a single quote breaks the remote script. This is a robustness defect rather than a privilege boundary — the caller is already authorized to run arbitrary commands on that agent. `config set` was fixed (it also reported success when the remote step failed); for the other commands the quoting is known to be wrong, and whether each one reports the failure honestly has not been checked.
+- **The web console has no Content Security Policy**, and `index.html` keeps static inline event handlers. All dynamic data is escaped and guarded by `relay/testdata/console_harness.js`; a CSP would add defence in depth but needs the inline handlers removed first.
+- **Agent self-reported fields are reduced, not verified.** Hostname, OS, version and tags are display data supplied by the agent; the Relay strips control characters and caps their length but cannot confirm they are true.
 
 ## Responsible use
 

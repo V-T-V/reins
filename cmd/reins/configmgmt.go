@@ -57,6 +57,9 @@ func configGet(cfg config, args []string) error {
 }
 
 // configSet 修改 INI 格式配置(key=value)。
+//
+// 脚本见 config_set.go。备份与修改任一步失败都如实返回错误——此前两步的错误都被丢弃,
+// Agent 离线 / 路径被策略拒绝 / 脚本语法错误时照样打印「配置已更新」。
 func configSet(cfg config, args []string) error {
 	agentID := extractArg(args, "-a")
 	filePath := posArg(args, 1)
@@ -67,23 +70,35 @@ func configSet(cfg config, args []string) error {
 	parts := strings.SplitN(kv, "=", 2)
 	key := parts[0]
 	val := parts[1]
+	if key == "" {
+		return fmt.Errorf("键不能为空: %q", kv)
+	}
 
-	var stdout string
-	if isLinuxAgent(cfg, agentID) {
-		// 备份:cp
-		runOpsScript(cfg, agentID, fmt.Sprintf("cp '%s' '%s.bak' 2>/dev/null; true", filePath, filePath), 5)
-		// INI 替换:awk -v 传值(避免 sed 元字符注入),匹配 key= 行替换,无则追加
-		stdout, _ = runOpsScript(cfg, agentID, fmt.Sprintf(
-			`awk -v k='%s' -v v='%s' 'BEGIN{f=0} index($0,k"=")==1{print k"="v; f=1; next} {print} END{if(!f) print k"="v}' '%s' > '%s.tmp' && mv '%s.tmp' '%s' && echo updated`,
-			key, val, filePath, filePath, filePath, filePath), 10)
+	linux := isLinuxAgent(cfg, agentID)
+	// 1. 备份:失败就不动原文件
+	var err error
+	if linux {
+		_, err = runOpsScript(cfg, agentID, configBackupSh(filePath), 5)
 	} else {
-		// 备份:Copy-Item
-		runOpsTask(cfg, agentID, fmt.Sprintf("Copy-Item '%s' '%s.bak' -Force -ErrorAction SilentlyContinue", filePath, filePath), 5)
-		// INI 替换:匹配 key= 行,替换值;不存在则追加
-		stdout, _ = runOpsTask(cfg, agentID, fmt.Sprintf(`$f='%s'; $c=Get-Content $f; $found=$false; for($i=0;$i -lt $c.Count;$i++){ if($c[$i] -match '^%s='){ $c[$i]='%s=%s'; $found=$true } }; if(-not $found){ $c+='%s=%s' }; $c | Set-Content $f; Write-Output 'updated'`, filePath, key, key, val, key, val), 10)
+		_, err = runOpsTask(cfg, agentID, configBackupPS(filePath), 5)
+	}
+	if err != nil {
+		return fmt.Errorf("备份失败,未修改 %s: %w", filePath, err)
+	}
+	// 2. 修改
+	var stdout string
+	if linux {
+		stdout, err = runOpsScript(cfg, agentID, configSetSh(filePath, key, val), 10)
+	} else {
+		stdout, err = runOpsTask(cfg, agentID, configSetPS(filePath, key, val), 10)
+	}
+	if err != nil {
+		return fmt.Errorf("修改失败(原文件未动,备份在 %s.bak): %w\n%s", filePath, err, stdout)
+	}
+	if !strings.Contains(stdout, "updated") {
+		return fmt.Errorf("修改失败(原文件未动,备份在 %s.bak): Agent 没有确认更新\n%s", filePath, stdout)
 	}
 	fmt.Printf("✅ 配置已更新: %s = %s (备份: %s.bak)\n", key, val, filePath)
-	_ = stdout
 	return nil
 }
 

@@ -14,27 +14,83 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
 
+// parseEventsArgs 解析 events 的参数:--json / -j,--filter <类型> 或 --filter=<类型>。
+// 文件头的用法写的是空格分隔的 `--filter task_result`;此前只认 `--filter=`,空格写法
+// 被静默忽略——过滤不生效、全部事件照打(2026-12-17 复查发现)。
+func parseEventsArgs(args []string) (filter string, jsonOut bool, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--json" || a == "-j":
+			jsonOut = true
+		case a == "--filter":
+			if i+1 >= len(args) {
+				return "", false, errors.New("--filter 需要一个事件类型,如 --filter task_result")
+			}
+			i++
+			filter = args[i]
+		case strings.HasPrefix(a, "--filter="):
+			filter = strings.TrimPrefix(a, "--filter=")
+		}
+	}
+	return filter, jsonOut, nil
+}
+
+// eventRecord 是 `events --json` 每行的形状(字段顺序即输出顺序)。
+type eventRecord struct {
+	Event string          `json:"event"`
+	Data  json.RawMessage `json:"data"`
+	TS    string          `json:"ts"`
+}
+
+// marshalEvent 把一条事件编成一行 JSON。data 不是合法 JSON(空 / 纯文本)时按字符串输出——
+// 此前用 Printf 把原始 data 直接拼进模板,空 data 会拼出 `"data":,ts` 这种坏 JSON。
+func marshalEvent(ev *sseEvent, ts string) []byte {
+	data := json.RawMessage(ev.data)
+	if !json.Valid(data) {
+		data, _ = json.Marshal(string(ev.data))
+	}
+	b, err := json.Marshal(eventRecord{ev.event, data, ts})
+	if err != nil {
+		// RawMessage 已保证合法,这里只是兜底
+		b, _ = json.Marshal(eventRecord{ev.event, nil, ts})
+	}
+	return b
+}
+
+// shorten 返回 s 的前 n 个字节(不足 n 则原样)。只用于 ASCII 标识符(task_id 等):
+// 任务 ID 由客户端自选,长度没有下限——此前直接切 [:12],短 ID 让 `reins events` panic。
+func shorten(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+// preview 返回 s 的前 n 个字符(按 rune 截断,不切断多字节字符),超长加省略号。
+func preview(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "..."
+}
+
 // cmdEvents events 子命令入口。
 func cmdEvents(cfg config, args []string) error {
-	filter := ""
-	jsonOut := false
-	for _, a := range args {
-		if a == "--json" || a == "-j" {
-			jsonOut = true
-		}
-		if len(a) > 8 && a[:8] == "--filter" {
-			if len(a) > 9 && a[8] == '=' {
-				filter = a[9:]
-			}
-		}
+	filter, jsonOut, err := parseEventsArgs(args)
+	if err != nil {
+		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -77,7 +133,7 @@ func cmdEvents(cfg config, args []string) error {
 		}
 		// 输出
 		if jsonOut {
-			fmt.Printf(`{"event":"%s","data":%s,"ts":"%s"}`+"\n", ev.event, ev.data, time.Now().Format(time.RFC3339))
+			fmt.Println(string(marshalEvent(ev, time.Now().Format(time.RFC3339))))
 		} else {
 			printEvent(ev.event, ev.data)
 		}
@@ -114,7 +170,7 @@ func printEvent(event string, data []byte) {
 			Percent int    `json:"percent"`
 		}
 		json.Unmarshal(outer.Data, &p)
-		fmt.Printf("%s ⏳ [%s] %s %d%%\n", ts, p.TaskID[:12], p.Message, p.Percent)
+		fmt.Printf("%s ⏳ [%s] %s %d%%\n", ts, shorten(p.TaskID, 12), p.Message, p.Percent)
 
 	case "task_result":
 		var r struct {
@@ -127,11 +183,8 @@ func printEvent(event string, data []byte) {
 		if !r.Success {
 			status = "❌"
 		}
-		stdout := r.Stdout
-		if len(stdout) > 200 {
-			stdout = stdout[:200] + "..."
-		}
-		fmt.Printf("%s %s [%s] %s\n", ts, status, r.TaskID[:12], stdout)
+		stdout := preview(r.Stdout, 200)
+		fmt.Printf("%s %s [%s] %s\n", ts, status, shorten(r.TaskID, 12), stdout)
 
 	case "shell_output":
 		fmt.Printf("%s 💬 %s: shell 输出\n", ts, outer.AgentID)
@@ -141,10 +194,6 @@ func printEvent(event string, data []byte) {
 
 	default:
 		// 其他事件类型
-		preview := string(data)
-		if len(preview) > 120 {
-			preview = preview[:120] + "..."
-		}
-		fmt.Printf("%s 📋 %s: %s\n", ts, event, preview)
+		fmt.Printf("%s 📋 %s: %s\n", ts, event, preview(string(data), 120))
 	}
 }

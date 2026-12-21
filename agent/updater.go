@@ -186,7 +186,7 @@ func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 		return proto.TaskResult{Success: false, Error: "SHA256 计算失败: " + err.Error()}
 	}
 	if task.SHA256 != "" && actualSHA != task.SHA256 {
-		return proto.TaskResult{Success: false, Error: fmt.Sprintf("SHA256 校验失败: 期望 %s 实际 %s", task.SHA256[:16], actualSHA[:16])}
+		return proto.TaskResult{Success: false, Error: fmt.Sprintf("SHA256 校验失败: 期望 %s 实际 %s", shortHash(task.SHA256), shortHash(actualSHA))}
 	}
 
 	// 3. 版本防降级(Force 跳过)

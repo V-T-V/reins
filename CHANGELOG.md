@@ -2,6 +2,112 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-18 第三轮加固：控制台注入 / 注册字段 / 安装脚本 / 传输完整性 / 路径策略 / 定时任务 / CLI / 流式任务（测试 642 → 720）
+
+v5.0.0 之后对此前没有深审过的面做的一轮缺陷清查：Agent、CLI、Go SDK、Relay 里鉴权链之外的模块、Web 控制台、安装脚本。做法不变——**每一条都先用测试复现（红）再修（绿）**。合入与发版时机由所有者决定。
+
+### 修复
+
+**控制台（`relay/web/app.js`，`web/` 与 `console/web/` 的拷贝同步）**
+
+- **结果里的图片字段可执行脚本**：结果卡片与任务详情把 Agent 上报的 `data.image` / `data.screenshot` 原样放进 `<img src="…">`，值里带一个引号就能撑破属性、塞进 `onerror`。真浏览器实测（无头 Chromium + 真 Relay + 回恶意结果的假 Agent）：修前页面里的全局标记被改写，脚本确实执行了。现在只放行内嵌位图 `data:` URL（截图执行器的输出形态），其余不渲染。
+- 同一类未转义插值一并收口：Agent 列表的能力名、指标面板、传输进度的 percent / sha256、上传响应、终端退出码、批量进度里的目标机器报错原文、任务历史与详情。取消按钮的 task_id 原先拼在内联 `onclick` 里——`esc` 把 `'` 转成 `&#39;`，浏览器解码属性值后引号又回来了——改成 `data` 属性 + 委托监听。SSE 监听器对坏帧不再抛异常。
+- 顺带修掉同一段代码里的四个功能缺陷（都不是本轮引入的）：
+  - `file_xfer_progress` / `file_xfer_complete` / `shell_output` / `shell_close` 四类监听器只挂在脚本加载时的第一个 EventSource 上——SSE 第一次重连之后，终端输出与传输进度悄悄停掉。全部挪进 `subscribeSSE`，每次重连重新挂。
+  - 进度事件可能比 `POST /api/tasks` 的响应先到（真浏览器时间线 337ms 对 356ms）：事件先建出一张「执行中」卡片，响应回来又追加一张同 ID 的等待卡片，「执行中 + 取消」的那张永远留着。响应回来时卡片已存在就不再加。
+  - 页面刷新后补拉的近期结果、以及别处提交的任务的结果，显示成一串原始 JSON（进度则整个丢掉）。
+  - `capabilities` 为 null 的 Agent 点了之后任务表单不出来；批量进度里一个畸形状态项让整张目标列表静默不渲染；历史里一条缺 `request` 的记录让整张表渲染失败；非 JSON 的上传成功响应让进度停在「上传中」。
+
+**Agent 注册字段（Relay）**
+
+- 注册只校验 agent ID：capabilities / hostname / os / version / tags / xfer_addrs 塞什么收什么，原样进 `/api/agents`、`agent_online` 事件、控制台与 CLI 终端——而 `/install.ps1` 里烘焙的部署 Token 就能注册。现在注册时收敛：capabilities 只认已知能力名并去重；字符串去掉控制字符与格式字符（ESC 序列、双向覆盖符、零宽字符）并限长；tags 空键丢弃、数量封顶 64；xfer_addrs 必须是合法 `host:port`（CLI 拿到后原样拼成 `https://<addr>/xfer/…`）。
+- 能力名集中到 `proto`（`CapShell` / `CapXferOffset` / `CapUpdateDL` + `IsKnownCapability`），Agent 的 `advertisedCaps` 与 Relay 的注册收敛共用同一出处。**首版白名单只认任务类型，把 `update_dl` 丢了**——`TestUpdateApplyDownloadMode` 当场变红（Relay 判定所有 Agent 不支持下载式更新、全部降级成内联二进制）。为此在 Agent 侧加了一条来回的绊线（`agent/capabilities_test.go`）：真实装配的执行器能力逐项过白名单，以后往 Agent 加能力标记而没登记到 proto 就直接红。
+
+**安装脚本**
+
+- `/install.ps1` 把三个烘焙值放进 PowerShell **双引号**串。没配 `-external-url` 时地址取自请求 Host 头，而 Go 的 HTTP 服务器不拒绝 Host 里的 `$ ( ) ; '`——双引号串里的 `$(…)` 不需要双引号就能执行；端点未鉴权，脚本在目标机器上以管理员权限运行。利用它要中间有一层按 URL 缓存 / 改写 Host 的代理，现实概率低，但请求头不该当可信输入。
+- 部署 Token 含 `$` 时被悄悄改掉：真实 PowerShell 实测，`-install-token 'tok$env:USERNAME$o'` 烘焙后目标机器读到的是 `tokQSC`（`$env:USERNAME` 展开成本机用户名、`$o` 展开成空）——装出来的 Agent 带着错的 Token 去鉴权，部署流程却一路显示成功。ExternalURL / Token 含 `"` 时脚本直接语法错误。
+- 修法：三个值都放进单引号字面量（单引号串什么都不展开，服务端把值里的单引号写两个）；没配 ExternalURL 时 Host 头只认域名 / IPv4 / 带方括号的 IPv6 / 端口的字符，其余 400 并提示配 `-external-url`。
+- `/api/bootstrap` 同一处：`?host=` / `?port=` 不校验就拼进一行安装命令的单引号串（host 带一个单引号就能闭合字面量接任意 PowerShell；端点要鉴权、只回给请求者本人，低危）。非法值 400 并指出是哪个参数；一行命令里的地址与 Token 按单引号字面量转义。
+
+**Agent 传输与自更新**
+
+- 完成校验失败与「已满快路径」两处日志对期望摘要做 `[:16]` 定长切片，而摘要是请求方给的、长度不定；Relay 又把 `?sha256=` 原样透传——任何有该 Agent 上传权限的操作员传个短于 16 字符的 sha256 就能让 Agent 侧 panic。接收循环会 recover，进程不崩，但 panic 发生在收尾之前：会话不结束、路径占用不释放（那条路径此后一直报「被另一个传输占用」，直到 Agent 重启）、上传方收不到完成信号。自更新执行器（`task.SHA256`）与 Relay 上传完成日志（Agent 回报的摘要）有同类切片。
+- 已满快路径的条件是 `.part` 大小 `>=` 声明大小。`.part` 比声明的大——Agent 崩溃 / 断电前另一个更大的文件传到同一路径留下的半成品——没带期望摘要时会被整个改名成目标文件并报成功，拿到的完全是别的内容。改成：比声明的大就丢弃从头传；与声明等大才走快路径。
+- Relay 上传入口校验 `?sha256=`：非 64 位十六进制一律 400、Agent 不收到 init；大写归一成小写（Agent 比对区分大小写，以前大写摘要一定校验失败）。
+
+**执行器路径策略**
+
+- `Check` 对整条路径做 `EvalSymlinks`，目标文件还不存在（上传 / 新建的常态）时失败，退回纯文本白名单。上级目录若是指向允许根之外的符号链接 / junction，文本路径仍在允许根内——写进去的文件落到了根外。工作区里一个 junction + 以 SYSTEM 运行的 Agent，就是本地用户借特权服务往任意位置写文件的经典形态。读（下载）不受影响：读的文件必然存在，旧逻辑已经会解析。
+- 修法：解析「已存在的最近一级上级目录」，再把不存在的余下部分接回去；黑名单与白名单都对解析后的真实路径查（黑名单此前只看文本路径）；一路解析到卷根都不存在则拒绝。
+
+**定时任务（Relay）**
+
+- 新建规则默认禁用、永不触发：`AddRule` 先把 CreatedAt 覆盖成当前时间，再用 `CreatedAt == 0` 判断是不是新规则——判断永远不成立。请求体不带 `enabled` 的规则（CLI 的 `cron add` 就不带）落库即禁用，CLI 照样打印「已创建定时任务」。
+- 规则 ID 重复不查、按 ID 直接覆盖：别的租户用同一个 ID 提交（201），就把人家的定时任务换成自己的命令，原主从自己的列表里再也看不到它；旧 cron 条目不摘、新的再加一条，同一规则每次到点触发两遍。现在 ID 已存在一律 409（更新请先删除再建）。
+- 规则 ID 进 URL 路径与 bbolt 键却不校验：带斜杠 / 空白的 ID 建出来就删不掉。cron 表达式非法时规则照样落库并返回 201，只是永不触发（错误只进日志）。都在落库前校验。顺带量出：引擎是标准 5 字段解析器，而 CLI 帮助文案举的例子是 6 字段——照着填会被引擎拒绝，文案已改。
+
+**CLI**
+
+- `reins -h` / `--help`（含任何子命令的 `-h`）把 flag 包的 ErrHelp 当成普通解析错误，退出码 1 → 0。
+- `reins events` 对 task_id 直接切 `[:12]`：任务 ID 由客户端自选、长度没有下限，同租户任何用户提交一个短 ID 的任务，之后每个开着 `reins events` 的终端一起 panic。`--filter task_result`（文件头用法里的空格写法）此前被静默忽略；`--json` 在 data 为空时拼出坏 JSON、事件名里的引号不转义。
+- `deploy`：playbook 的 retry 对 exec / script 步骤形同虚设（`waitResult` 只在失败时置全局失败标记、成功时不清零，重试成功后仍判「任务失败」，部署中止）；`deploy validate` 此前只做 JSON 反序列化就打印「校验通过」——缺 target、未知 action、exec 缺 cmd、upload 缺 src/dst、非法 delay / 负 retry 全放行。现在 validate 与 run 都在动任何步骤之前过一遍。
+- `config set`：备份与修改两步的任务错误都被丢弃，Agent 离线 / 路径被策略拒绝 / 脚本报错时 CLI 一律打印「✅ 配置已更新」；Windows 分支把键当正则用（`a.b` 会匹配到 `axb=`，键含 `[` `(` 直接报错然后照样报成功）；PowerShell 5.1 的 `Set-Content` 按 ANSI 回写，带 BOM 的 UTF-8 配置改完后 BOM 丢失、不再是 UTF-8（本机 ANSI 代码页 936 实测：改前 32 字节合法 UTF-8、改后 27 字节非法）；文件不存在时新建一个只有一行的文件并报成功。
+
+**流式任务（Relay `POST /api/tasks/stream` / Go SDK `StreamExec` / CLI `task stream`）**
+
+- SDK：流在 `task_result` 之前结束时，读取循环把 EOF 当成空行、又对空行无限 continue——以 100% CPU 空转永不返回，连 ctx 取消都回不到检查点（error / timeout / 服务端关闭 / 半截事件 / 空流等 6 种情况全部复现）。SSE 单行超过 256KB 被硬截断，截断的 JSON 解码失败被吞掉，调用方拿到 stdout 为空的「结果」（截图 / 浏览器任务的 base64 轻松超过）。复用带 60 秒整体超时的控制面客户端，长任务的流在 60 秒处被自己掐断。
+- Relay：流式端点提交与策略拦截都不写审计、不计拦截数、不发 webhook（`POST /api/tasks` 三样都有）——经流式端点执行的任务查不到是谁提交的。Agent 离线时先被能力校验挡成 400「不支持」，偶发走进离线分支时任务已落盘却回 error 事件。订阅在投递之后，Agent 几毫秒就回结果时可能错过终态。
+- CLI：任务失败退出码 0 → 2（与 `task run` 一致）；流被掐断 → 3（此前静默 0）；error 事件打印 Relay 的 message（此前原样打印 JSON）。
+
+**文档（`deploy/openapi.yaml`）**
+
+- 严格解析器打不开这份契约：`/api/tasks` 定义了两次（一次 `post`、一次 `get`）——`yaml`、Redoc、openapi-generator 用的 js-yaml 4 这类解析器直接报 `Map keys must be unique`；宽松解析器用后者覆盖前者，`POST /api/tasks` 从契约里消失（基线上实测：严格解析报错，宽松解析只剩 49 个操作）。合并成一个路径后严格解析通过，50 个操作。
+- 顺手补上契约里缺的 6 个端点（`POST /api/dag`、`GET /api/dag`、`GET /api/dag/{id}`、`GET /api/agents/bindings`、`POST /api/agents/unbind`、`POST /api/scripts/{name}/run`——各自的路由注册早就在，契约一直没跟上），改正一处写错的（`DELETE /api/crons` 的规则 ID 在契约里写成查询参数，代码只认路径 `/api/crons/{id}`），并补上 `/api/crons`、`/api/tasks/stream`、`/api/transfer/upload` 的请求字段与响应码。现在 50 个路径、56 个操作，严格解析通过。
+- `TestOpenAPIContractMatchesRoutes` 守着上面这些：把基线上的契约交给它，报出「路径重复 / 已注册但契约里没有 7 个操作 / 契约里有但没有注册 1 个」；对当前契约通过。路由只认 `HandleFunc` / `Handle` 调用里的字面量，经别的辅助函数注册的路由它看不见。
+
+### 变更（升级须知）
+
+- Agent 注册：未知能力名被丢弃；带控制 / 格式字符或超长的自报字段被清洗；畸形的 `xfer_addrs` 被丢弃。
+- 上传：`?sha256=` 非 64 位十六进制一律 400（以前原样透传）。
+- `/install.ps1`：Host 头带非常规字符（空白 / 子分隔符 / 百分号编码等）的请求从「照拼」变成 400——经反代 / 改写 Host 的部署请配 `-external-url`；`/api/bootstrap` 的 `?port=` 不再接受非数字与越界值。
+- 路径策略：经指向允许根之外的链接目录写入新文件从放行变成拒绝；黑名单开始对真实路径生效。
+- 定时任务：规则 ID 已存在一律 409；ID 只允许字母数字与 `. _ -`、最长 64；非法 cron 表达式 400 不落库；省略 `enabled` = 启用（此前 = 禁用）。CLI `cron add --disabled` 改为显式写 `enabled:false`（新旧 Relay 都兼容）。
+- `config set` 对不存在的文件从「新建」变成失败。
+- 控制台的 `image` 字段只渲染内嵌位图 `data:` URL。
+- CI 的 build-test 作业加 `actions/setup-node@v4`（node 20）：控制台核对测试需要 node。
+
+### 验证
+
+- **门禁**：Windows 全量 `go test ./... -count=1` 716 PASS + 1 SKIP，Linux（WSL）711 PASS + 8 SKIP（都是既有的 PowerShell 依赖用例），14 包全绿、`go vet` 干净；golangci-lint v2.12.2（与 CI 同版本，在按仓库原始字节导出的 LF 目录上跑）0 issues；跨平台编译 linux/amd64、linux/arm64、windows/amd64、windows/arm64、darwin/amd64、darwin/arm64 通过。CI 的测试步骤也原样跑过（`go test -race -count=1 -covermode=atomic -coverprofile=… ./...`，WSL + gcc）：14 包全绿、0 数据竞争，总覆盖率 51.6%（cmd/reins 29.5%、client 48.4%、agent 40.1%、relay 76.5%）。
+- **每条修复都有修前红的测试**（新增 78 个，642 → 720）：
+  - `relay/register_sanitize_test.go`：公开部署 Token 注册的 Agent 带着 HTML 能力 / ESC 主机名 / 300 字符版本 / 空键与双向覆盖符标签 → 清单与 `agent_online` 事件都只剩收敛后的内容（修前红 7 条断言）；直连地址形态与能力标记保留。
+  - `relay/installbake_test.go`：13 种非法 Host 全部 400 且响应里不含其内容；4 种合法 Host 照常烘焙；ExternalURL / 部署 Token 含 `' $ "` 时烘焙成正确的单引号字面量（修前四条全红）；bootstrap 的 3 种合法 / 6 种非法参数。
+  - `agent/filetransfer_integrity_test.go`：短摘要（完成路径 / 快路径）不 panic、失败后路径与会话释放、`.part` 删除、同路径立刻可重传；过大的 `.part` 被丢弃；等大的 `.part` 照常走快路径（回归）。`relay/transfer_upload_validation_test.go`（真 WS fake Agent 全链路）：5 种畸形摘要 400 且 Agent 收不到 init；64 位大写摘要 200 并以小写透传。
+  - `executors/policy_symlink_test.go`：链接目录下的新文件被拒（含更深层级）；经链接访问已存在的文件仍被拒（回归）；允许根内层层不存在的新路径照常放行；真实路径命中黑名单的新文件被拒。
+  - `relay/hardening3_test.go`：新规则不带 `enabled` 应启用并在 3 秒内触发；跨租户 / 同租户 / 全局 admin 重复 ID 均 409 且原规则不被改动；非法 ID 与非法表达式 400 且不落库；流式审计 / 离线排队 / viewer 一律拒绝 / 快结果不漏。
+  - `client/stream_reliability_test.go`：六种流提前结束都能返回（修前 2 秒内都不返回）、大结果不截断（修前 stdout 被截成 0 字节）、长流不被客户端超时掐断、ctx 取消能返回。
+  - `cmd/reins/`：假 Relay 夹具（按「方法 路径」分派 + 记录请求）+ 命令端到端（run 分派 / task run 的轮询·SSE·离线缓存·退出码 / agent list / task result·cancel / cron / revoke·enroll / batch / status / deploy / task stream / config set）。
+- **四道常驻门禁**：
+  - `relay/testdata/console_harness.js` + `TestConsoleAppSafeWithHostileData`：把 `app.js` 跑在带桩的 DOM 上，按真实使用路径喂恶意数据（Agent 清单、SSE 事件、上传响应、批量进度、任务历史、审计），对每一次 innerHTML 赋值做属性级解析——多出的标签 / 事件属性、没带引号的属性值、不是内嵌位图的 src、style 里的 `url(` 都算违规；另查取消按钮往返、重连后监听器齐全、同一任务只有一张卡片。原版 101 条违规，修后 0 条。没有 node 时跳过并写明原因。
+  - `TestConsoleAppCopiesIdentical`：`relay/web`、`web/`、`console/web` 三份 `app.js` 与 `index.html` 逐字节相同（拷贝漂移即红）。
+  - `agent/capabilities_test.go`：Agent 的能力标记逐项过 proto 白名单。
+  - `relay/openapi_contract_test.go`：`deploy/openapi.yaml` 的路径键不重复，并与源码里注册的 `/api/` 路由按「方法 路径」双向对账（零依赖，按文件排版做结构扫描；在基线契约上报 3 类问题）。
+- **真实组件实跑**（不是桩）：真浏览器 A/B——同一份核对脚本跑修前 / 修后两个 Relay 二进制，修前脚本执行、同一任务两张卡片、三条原始 JSON，修后都没有；烘焙后的整份安装脚本过真实 PowerShell 解析器（0 语法错误、含 `$` 的 Token 完好、旧写法同一个 Token 读出 `tokQSC`）；`config set` 的 sh 脚本在真实 bash 里跑（CI 的 Linux 与本机 Git Bash 都会执行）、PowerShell 脚本在真实 PowerShell 里跑（仅 Windows）。
+- **真实回路**：仓内 verify 技能 doctor → launch（`-token` 生产模式的真 relay + 前台模式的真 agent）→ probe all（6 断言全 PASS）→ cleanup。另拿真二进制核对了本轮的几个面：真 agent 注册后的能力清单里 `shell` / `xfer_offset` / `update_dl` 都在；7 种恶意 Host 头全部 400、3 种合法照常烘焙且三个值都在单引号里；`/api/bootstrap` 的非法参数 400 并指明是哪个参数；定时任务不带 `enabled` 即启用、同 ID 再提交 409 且原规则未被改动、非法表达式 / ID 400；畸形 sha256 400。
+- **控制台流程在真浏览器 + 真 Agent 上 27/27**：与套件 `e2e/cases/01-console-token-flow` 的步骤逐条对应（token 引导、SSE 连接、侧栏 Agent、四 Tab、UI 提交 powershell 任务真执行、结果流、任务历史展开、审计展开），外加「同一任务只有一张卡片」「完成后的卡片不带取消按钮」「hash chain 衔接（页内带凭证 fetch，真断言）」「零未捕获 JS 错误」。没有经 e2e-fusion 平台跑，原因见下一节。
+- **这一轮的 lint 教训**：新增代码在 golangci-lint v2.12.2 下有 11 条问题（3 处无效赋值 + 8 条 staticcheck），在收尾时才跑出来。本机工作树是 CRLF 检出，格式化器会把每个文件都报一遍（256 条全是噪声）——要按仓库原始字节导出后再跑，且 `git archive` 默认会按本机的 `core.autocrlf=true` 把输出转回 CRLF，得显式关掉。
+
+### 未验证 / 未做（如实）
+
+- 控制台套件没有经 e2e-fusion 平台跑：平台的进程驱动器用 `detached: true` 起 relay / agent（子进程没有控制台），而 Agent 给自己的子进程只设 `CREATE_NEW_PROCESS_GROUP`——桌面上这样跑，UI 提交的 powershell 任务会新开可见窗口。按标志位推断、未实测（实测就得弹一次窗）。套件第 9 步（hash chain）的 async 脚本交给平台 `waitForCondition` 是空转的，本 PR 没动它。
+- 其余运维命令（service / proc / net / logs / find / snapshot / watch / tag / sync）里同样用 `'%s'` 拼 PowerShell / shell 字符串，值里带单引号会出错——属于同一类，这一轮没动。
+- 控制台没有加 CSP，`index.html` 里仍有静态内联事件处理器——会改加载方式，留给所有者定。
+- `cmd/reins-mcp`、proto 的其余消息、Agent 控制面 / sessions / tunnel / win32 这一轮没有深审。
+- `config set` 对「非 CJK 代码页机器上的 ANSI 配置」是按本机代码页 936 的实测外推，没有在别的代码页上量。
+- 真实浏览器 A/B 只跑了无头 Chromium；别的内核没跑。
+- 用伪造 task_id 回流进度帧这条路 Relay 本来就丢（11-24 租户加固），这一轮确认过、不是这一轮修的。
+
 ## [未发布] — 2026-12-03 修复 reins-mcp tools/list 的 `"required":null`（Glama 构建检查实测拒收）
 
 ### 修复
