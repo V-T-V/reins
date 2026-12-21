@@ -350,6 +350,11 @@
     es.addEventListener("task_progress", (e) => {
       const data = eventData(e);
       if (!data || typeof data.task_id !== "string" || !data.task_id) return;
+      if (data.step === "stdout") {
+        // 实时输出:powershell / script 任务的 stdout 按块推上来,不是进度文案
+        appendLiveOutput(data.task_id, typeof data.message === "string" ? data.message : "");
+        return;
+      }
       updatePending(data.task_id, { progress: data });
     });
     es.addEventListener("task_result", (e) => {
@@ -433,8 +438,27 @@
     const div = document.createElement("div");
     div.className = "result-item";
     div.id = "result-" + item.task_id;
+    div.__data = item; // 后续的进度 / 实时输出 / 结果都并进这份数据;不存的话第一次追加之后原样就丢了
     div.innerHTML = renderResultHTML(item);
     stream.prepend(div);
+  }
+
+  // 实时输出:卡片只留最后 LIVE_OUTPUT_MAX 个字符(旧的丢,完整输出在结果里)。
+  // 每来一块就整块重画,所以缓冲只做字符串拼接、不解析。
+  const LIVE_OUTPUT_MAX = 32 * 1024;
+  function appendLiveOutput(taskId, chunk) {
+    if (!chunk) return;
+    const div = document.getElementById("result-" + taskId);
+    const data = (div && div.__data) || {};
+    const total = (num(data.liveTotal, 0) | 0) + chunk.length;
+    const live = (typeof data.live === "string" ? data.live : "") + chunk;
+    const patch = { live: live.length > LIVE_OUTPUT_MAX ? live.slice(-LIVE_OUTPUT_MAX) : live, liveTotal: total };
+    if (!div) Object.assign(patch, { task_id: taskId, ts: Date.now() });
+    updatePending(taskId, patch);
+    // 新内容在最下面:跟着滚到底,不然滚出可视区的那部分看不到
+    const box = document.getElementById("result-" + taskId);
+    const out = box && box.querySelector && box.querySelector(".live-output");
+    if (out) out.scrollTop = out.scrollHeight;
   }
 
   function updatePending(taskId, patch) {
@@ -467,8 +491,10 @@
       const r = item.result;
       const statusCls = r.success ? "ok" : "fail";
       let body = "";
-      if (r.stdout) body += `<div class="result-stdout">${esc(r.stdout)}</div>`;
-      if (r.stderr) body += `<div class="result-stdout" style="border-color:#f85149">${esc(r.stderr)}</div>`;
+      const stdout = cleanPS(r.stdout);
+      const stderr = cleanPS(r.stderr);
+      if (stdout) body += `<div class="result-stdout">${esc(stdout)}</div>`;
+      if (stderr) body += `<div class="result-stdout" style="border-color:#f85149">${esc(stderr)}</div>`;
       if (r.error) body += `<div class="result-stdout" style="border-color:#f85149">错误: ${esc(r.error)}</div>`;
       // 截图/数据
       if (r.data) {
@@ -491,6 +517,15 @@
         <span class="${statusCls}">${r.success ? "✓ 成功" : "✗ 失败"}</span>
         ${r.duration_ms ? `<span class="ts">${num(r.duration_ms)}ms</span>` : ""}${body}`;
     }
+    if (item.live != null) {
+      // 执行中、已经有实时输出:进度文案(如果有)一行 + 输出框
+      const p = item.progress;
+      return `<span class="ts">[${ts}]</span> <strong>${esc(item.task_id)}</strong>
+        <span style="color:#d29922">⏳ 执行中${item.type ? " (" + esc(item.type) + ")" : ""}…</span>
+        ${p ? `<span style="color:#58a6ff">${esc(p.step)}: ${esc(p.message)} (${pct(p.percent)}%)</span>` : ""}
+        ${cancelButton(item.task_id)}
+        ${renderLiveOutput(item)}`;
+    }
     if (item.pending) {
       return `<span class="ts">[${ts}]</span> <strong>${esc(item.task_id)}</strong>
         <span style="color:#d29922">⏳ 执行中 (${esc(item.type || "")})...</span>
@@ -505,6 +540,62 @@
         ${progressID ? cancelButton(progressID) : ""}`;
     }
     return `<span class="ts">[${ts}]</span> ${esc(JSON.stringify(item))}`;
+  }
+
+  // renderLiveOutput 执行中卡片的实时输出框;前面被截掉的部分说明有多少。
+  function renderLiveOutput(item) {
+    const live = typeof item.live === "string" ? item.live : "";
+    const omitted = Math.max(0, (num(item.liveTotal, 0) | 0) - live.length);
+    return `<div class="result-stdout live-output">${omitted > 0 ? `<span class="ts">…(前面 ${num(omitted)} 个字符已省略,完整输出见结果)</span>\n` : ""}${esc(cleanPS(live))}</div>`;
+  }
+
+  // cleanPS 清理 PowerShell 的 CLIXML 输出,规则同 CLI 的 filterCLIXML。PowerShell 在输出被重定向时
+  // 把报错与进度记录序列化成 #< CLIXML 块:每行报错是一个 <S> 元素,进度是 <Obj>。进度丢掉、报错
+  // 还原成文本行——此前原样显示整块 XML,失败原因埋在里面。块可能还没收完(实时输出),按已收到的还原。
+  const CLIXML_HEADER = "#< CLIXML";
+  function cleanPS(s) {
+    if (s == null) return "";
+    s = String(s);
+    let i = s.indexOf(CLIXML_HEADER);
+    if (i < 0) return s;
+    let out = "";
+    for (;;) {
+      out += s.slice(0, i);
+      s = s.slice(CLIXML_HEADER.length);
+      const end = s.indexOf("</Objs>");
+      if (end < 0) return out.replace(/\s+$/, "") + clixmlText(s).replace(/\s+$/, "");
+      out += clixmlText(s.slice(0, end));
+      s = s.slice(end + "</Objs>".length);
+      i = s.indexOf(CLIXML_HEADER);
+      if (i < 0) return out.replace(/\s+$/, "") + s.replace(/\s+$/, "");
+    }
+  }
+  function clixmlText(block) {
+    for (;;) {
+      const m = /<Obj[\s>]/.exec(block);
+      if (!m) break;
+      const close = block.indexOf("</Obj>", m.index);
+      block = close < 0 ? block.slice(0, m.index) : block.slice(0, m.index) + block.slice(close + "</Obj>".length);
+    }
+    let out = "";
+    const re = /<S(?:\s[^>]*)?>([^<]*)/g;
+    let m;
+    while ((m = re.exec(block))) {
+      const line = decodeXmlEntities(m[1]).replace(/_x000D__x000A_/g, "\n");
+      if (!line) continue;
+      // PowerShell 写出来的每行报错自带换行编码,直接接上;没有自带换行的另起一行
+      if (out && !out.endsWith("\n")) out += "\n";
+      out += line;
+    }
+    return out;
+  }
+  function decodeXmlEntities(s) {
+    const named = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
+    return s.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (m, e) => {
+      if (e.charAt(0) !== "#") return named[e];
+      const cp = e.charAt(1) === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    });
   }
 
   // --- 辅助 ---

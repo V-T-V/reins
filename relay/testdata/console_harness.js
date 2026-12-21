@@ -309,6 +309,85 @@ async function main() {
   // 别处提交的任务:进度 → 结果,全程是一张正常的卡片(进度带取消按钮,结果是失败态)
   expectCard("result-" + forged, "✗ 失败");
 
+  // ---- 实时输出:step=stdout 的进度帧是 stdout 块(不是进度文案),累加进执行中卡片的输出框 ----
+  setPhase("sse-stdout");
+  const liveID = "t-live" + TAG("boomLiveId") + "') ; boomOnclick(); //";
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: "line-1\n" + TAG("boomLiveOut") + "\n" });
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: BRK("boomLiveBrk") + "\nline-3" });
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: { not: "a string" } }); // 形状不对:忽略
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout" }); // 没有 message:忽略
+  sources[0].emit("task_progress", { task_id: liveID, step: "run", message: "安装中", percent: 50 });
+  await flush();
+  {
+    const card = byId("result-" + liveID);
+    if (!card) violations.push({ phase, rule: "card", detail: "实时输出的块没有建出卡片" });
+    else {
+      if (!card.innerHTML.includes("line-1") || !card.innerHTML.includes("line-3")) {
+        violations.push({ phase, rule: "live-output", detail: "实时输出没有累加(后一块把前一块冲掉了): " + card.innerHTML.slice(0, 120) });
+      }
+      if (!card.innerHTML.includes("安装中")) {
+        violations.push({ phase, rule: "live-output", detail: "有实时输出时进度文案不见了" });
+      }
+      if (!/data-cancel="/.test(card.innerHTML)) {
+        violations.push({ phase, rule: "live-output", detail: "有实时输出的执行中卡片没有取消按钮" });
+      }
+    }
+  }
+  // 很长的输出:只留最后一段,并说明截掉了多少;结果到了以后显示完整结果
+  const big = "0123456789abcdef".repeat(5000); // 80000 个字符
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: big });
+  await flush();
+  {
+    const card = byId("result-" + liveID);
+    if (card) {
+      const live = (card.__data && card.__data.live) || "";
+      if (live.length > 32 * 1024) violations.push({ phase, rule: "live-output", detail: "实时输出缓冲没有上限: " + live.length });
+      if (!card.innerHTML.includes("已省略")) violations.push({ phase, rule: "live-output", detail: "超长实时输出没有说明前面被截掉" });
+      if (!card.innerHTML.includes(big.slice(-40))) violations.push({ phase, rule: "live-output", detail: "截断后留下的不是最后一段" });
+    }
+  }
+  sources[0].emit("task_result", { task_id: liveID, success: true, stdout: "line-1\nline-3\n" + big });
+  await flush();
+  expectCard("result-" + liveID, "✓ 成功");
+  if (byId("result-" + liveID).innerHTML.includes("已省略")) {
+    violations.push({ phase, rule: "live-output", detail: "结果到了之后还在显示截断的实时输出,而不是完整结果" });
+  }
+
+  // ---- CLIXML:PowerShell 把报错 / 进度序列化成 #< CLIXML 块(每行报错一个 <S>,进度是 <Obj>) ----
+  // 结果与实时输出里都要还原成文本:进度丢掉、报错行留下,内容照样转义。此前原样显示整块 XML。
+  // 块里的文本是 XML 转义过的(真实数据如此),所以恶意载荷先按 XML 转义再放进去。
+  setPhase("clixml");
+  const xmlID = "t-clixml";
+  const X = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  sources[0].emit("task_progress", {
+    task_id: xmlID, step: "stdout",
+    message: "out-1\n#< CLIXML\r\n<Objs><Obj S=\"progress\"><AV>" + X(TAG("boomClixmlProgress")) + "</AV></Obj><S S=\"Error\">failed: " + X(BRK("boomClixmlErr") + " <b>") + "</S></Objs>\nafter\n",
+  });
+  await flush();
+  {
+    const card = byId("result-" + xmlID);
+    const html = card ? card.innerHTML : "";
+    if (!html.includes("out-1") || !html.includes("failed: ") || !html.includes("&lt;b&gt;") || !html.includes("after")) {
+      violations.push({ phase, rule: "clixml", detail: "实时输出里的 CLIXML 块没有还原成文本: " + html.slice(0, 160) });
+    }
+    if (html.includes("&lt;Objs") || html.includes("#&lt; CLIXML") || html.includes("boomClixmlProgress")) {
+      violations.push({ phase, rule: "clixml", detail: "进度对象 / XML 壳应被清掉: " + html.slice(0, 160) });
+    }
+  }
+  sources[0].emit("task_result", {
+    task_id: xmlID, success: false, exit_code: 1, error: "exit exit status 1",
+    stdout: "#< CLIXML\r\n<Objs><S S=\"Error\">out " + X(TAG("boomClixmlOut")) + "</S></Objs>",
+    stderr: "#< CLIXML\r\n<Objs><S S=\"Error\">Get-Content : 找不到路径 " + X(SVG("boomClixmlStderr")) + "</S></Objs>",
+  });
+  await flush();
+  {
+    const card = byId("result-" + xmlID);
+    const html = card ? card.innerHTML : "";
+    if (!html.includes("Get-Content : 找不到路径") || !html.includes("out &lt;img") || html.includes("#&lt; CLIXML") || html.includes("&lt;Objs")) {
+      violations.push({ phase, rule: "clixml", detail: "结果里的 CLIXML 块没有还原成文本(失败原因看不到): " + html.slice(0, 160) });
+    }
+  }
+
   // ---- 选中一个 capabilities 为 null 的 Agent:任务表单照样要出来 ----
   setPhase("null-caps");
   routes.set("/api/agents", { agents: [EVIL_AGENT, { agent_id: "agent-nullcaps", hostname: "n", capabilities: null }] });
