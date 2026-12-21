@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -121,16 +120,12 @@ func jsonHandler(status int, body string) http.HandlerFunc {
 	}
 }
 
-// exitCodeOf 把命令返回的 error 映射成进程退出码(与 main 的判定同口径)。
+// exitCodeOf 把命令返回的 error 映射成进程退出码(与 main 的判定同一个函数)。
 func exitCodeOf(err error) int {
 	if err == nil {
 		return exitOK
 	}
-	var ee *exitError
-	if errors.As(err, &ee) {
-		return ee.code
-	}
-	return exitGeneric
+	return exitCodeFor(err)
 }
 
 func TestRunDispatchBasics(t *testing.T) {

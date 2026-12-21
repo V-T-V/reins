@@ -51,13 +51,9 @@ var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		// B6:区分退出码——exitError 携带语义化 code,否则默认 1
-		if ee, ok := err.(*exitError); ok {
-			fmt.Fprintf(os.Stderr, "reins: %v\n", err)
-			os.Exit(ee.code)
-		}
+		// B6:区分退出码——exitError 携带语义化 code(被包过一层也算),否则默认 1
 		fmt.Fprintf(os.Stderr, "reins: %v\n", err)
-		os.Exit(exitGeneric)
+		os.Exit(exitCodeFor(err))
 	}
 }
 
@@ -1106,7 +1102,7 @@ func fileUpload(cfg config, args []string) error {
 		tee = io.TeeReader(pr, hasher)
 	}
 
-	transferID := "xfer-" + fmt.Sprint(time.Now().UnixNano())
+	transferID := "xfer-" + fmt.Sprint(uniqueNano())
 	q := url.Values{}
 	q.Set("agent_id", agentID)
 	q.Set("path", remotePath)
@@ -1228,7 +1224,7 @@ func fileDownload(cfg config, args []string) error {
 		}
 	}
 
-	transferID := "xfer-" + fmt.Sprint(time.Now().UnixNano())
+	transferID := "xfer-" + fmt.Sprint(uniqueNano())
 	q := url.Values{}
 	q.Set("agent_id", agentID)
 	q.Set("path", remotePath)
@@ -2006,14 +2002,15 @@ func printUsage() {
   find name -a <agent> <pattern> 按文件名查找
   find grep -a <agent> <pattern> 文件内容搜索
   logs tail -a <agent> <file>    实时 tail 远端日志
+  logs read/list/search -a <a>   读 / 列 / 搜远端日志
 
 ══════════════════════════════════════════════
  监控 (Monitoring)
 ══════════════════════════════════════════════
   monitor top -a <agent>         全维度资源监控(glances TUI)
   monitor cpu/disk/net/gpu       单维度监控
-  snapshot take -a <agent>       系统状态快照
-  snapshot diff <s1.json> <s2>   快照差异对比
+  snapshot take -a <agent>       系统状态快照(存到本地)
+  snapshot list/diff             已保存快照的列表与差异
   events                        实时事件流(agent上线/任务结果/策略拦截)
   task stream -a <agent> -c <cmd> 流式任务(SSE 实时 stdout,非轮询)
   health-check [--tag] [--schedule] 健康巡检(一次性/定时 cron)
@@ -2027,10 +2024,10 @@ func printUsage() {
 ══════════════════════════════════════════════
   agent list [tag]               列出 Agent(tag 过滤)
   agent revoke/enroll-token      Agent 证书管理
-  service list/start/stop -a <a> Windows 服务管理
+  service list/start/stop -a <a> 服务管理(Windows / systemd)
   proc list/kill -a <agent>      进程管理
   power shutdown/restart -a <a>  电源操作(需标签授权)
-  watch add -a <agent> --svc <n> 进程守护(自动重启)
+  watch add -a <agent> --svc <n> 进程守护(不在运行就拉起)
   cron list/add/delete           定时任务
 
 ══════════════════════════════════════════════

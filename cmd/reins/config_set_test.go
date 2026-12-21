@@ -1,7 +1,7 @@
 package main
 
-// config set 的脚本在真实 shell 里执行(bash;Windows 上是 Git Bash,CI 的 Linux 自带),
-// 以及 CLI 这一侧对任务失败的如实上报。
+// config set 的脚本在真实 shell 里执行(`sh <临时文件>`,与 Agent 的调用方式一致;Windows 上是
+// Git Bash 的 sh,Linux 上是 dash),以及 CLI 这一侧对任务失败的如实上报。
 
 import (
 	"fmt"
@@ -15,13 +15,25 @@ import (
 	"testing"
 )
 
+// runShell 和 Agent 的 script 执行器是同一种调用(executors/script.go):写临时文件、`sh <文件>`。
+// Linux 上 /bin/sh 是 dash——`bash -c` 跑得过的脚本未必是 POSIX 的(数组、[[ ]]、${x//}、
+// echo -e、process substitution 在 dash 里都不行或不一样)。
 func runShell(t *testing.T, script string) (string, error) {
 	t.Helper()
-	bash, err := exec.LookPath("bash")
+	sh, err := exec.LookPath("sh")
 	if err != nil {
-		t.Skip("PATH 里没有 bash,跳过 sh 脚本的真实执行")
+		t.Skip("PATH 里没有 sh,跳过 sh 脚本的真实执行")
 	}
-	out, err := exec.Command(bash, "-c", script).CombinedOutput()
+	f, err := os.CreateTemp(t.TempDir(), "reins-*.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(sh, f.Name()).CombinedOutput()
 	return string(out), err
 }
 

@@ -318,7 +318,7 @@ func runTaskSync(cfg config, agentID, taskType, cmd string, timeout int) error {
 	if err != nil {
 		return err
 	}
-	taskID := "deploy-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "deploy-" + fmt.Sprint(uniqueNano())
 	body := taskSubmitBody{
 		TaskID: taskID, Type: taskType, AgentID: agentID,
 		Payload: payload, Timeout: timeout,
@@ -357,7 +357,7 @@ func runTaskSyncScript(cfg config, agentID, scriptPath, lang string, timeout int
 	if err != nil {
 		return err
 	}
-	taskID := "deploy-script-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "deploy-script-" + fmt.Sprint(uniqueNano())
 	body := taskSubmitBody{
 		TaskID: taskID, Type: "script", AgentID: agentID,
 		Payload: payload, Timeout: timeout,

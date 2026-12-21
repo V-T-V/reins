@@ -11,6 +11,18 @@
 //	5  策略拦截(Relay 命令策略或文件策略拒绝)
 package main
 
+import "errors"
+
+// exitCodeFor 把命令返回的 error 映射成进程退出码:exitError(包括被 %w 包了一层的)带语义化 code,
+// 否则 1。main 与测试用同一个函数——此前 main 用类型断言,包过的任务失败错误退化成退出码 1。
+func exitCodeFor(err error) int {
+	var ee *exitError
+	if errors.As(err, &ee) {
+		return ee.code
+	}
+	return exitGeneric
+}
+
 const (
 	exitOK       = 0
 	exitGeneric  = 1

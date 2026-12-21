@@ -41,20 +41,23 @@ func cmdNet(cfg config, args []string) error {
 
 // netPing 从远端 ping 目标。
 func netPing(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	target := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a", "-n")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	target := firstPos(a)
 	if agentID == "" || target == "" {
 		return fmt.Errorf("用法: reins net ping -a <agent> <host> [-n 4]")
 	}
-	count := 4
-	if n := extractArg(args, "-n"); n != "" {
-		fmt.Sscanf(n, "%d", &count)
+	count, err := a.posCount("-n", 4, 1, 100)
+	if err != nil {
+		return err
 	}
 	// 平台感知:Linux 走 ping -c,Windows 走 Test-Connection。
 	// (原双发 fallback 的 sh 命令也经 powershell 任务类型下发——Linux Agent
 	// 无 powershell 执行器,该族命令在 Linux 上从未可用,fallback 是死代码。)
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("ping -c %d -W 5 %s", count, target), 30)
 	} else {
@@ -69,14 +72,17 @@ func netPing(cfg config, args []string) error {
 
 // netDNS 从远端解析 DNS。
 func netDNS(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	domain := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	domain := firstPos(a)
 	if agentID == "" || domain == "" {
 		return fmt.Errorf("用法: reins net dns -a <agent> <domain>")
 	}
 	// 平台感知:Linux 走 dig/nslookup,Windows 走 Resolve-DnsName
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("dig +short %s A 2>/dev/null || nslookup %s", domain, domain), 15)
 	} else {
@@ -91,14 +97,17 @@ func netDNS(cfg config, args []string) error {
 
 // netTrace 从远端 traceroute。
 func netTrace(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	target := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	target := firstPos(a)
 	if agentID == "" || target == "" {
 		return fmt.Errorf("用法: reins net trace -a <agent> <host>")
 	}
 	// 平台感知:Linux 走 traceroute/tracepath,Windows 走 tracert
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("traceroute -m 15 %s 2>/dev/null || tracepath %s", target, target), 60)
 	} else {
@@ -113,17 +122,20 @@ func netTrace(cfg config, args []string) error {
 
 // netPorts 查看远端端口/连接。
 func netPorts(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
+	a, err := parseArgs(&cfg, args, "-a", "--state")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("用法: reins net ports -a <agent> [--state listen]")
 	}
-	state := extractArg(args, "--state")
+	state := a.Get("--state")
 	if state == "" {
 		state = "listen"
 	}
 	// 平台感知:Linux 走 ss/netstat,Windows 走 Get-NetTCPConnection
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		cmd := "ss -tlnp 2>/dev/null || netstat -tlnp"
 		if state != "listen" {
@@ -144,8 +156,12 @@ func netPorts(cfg config, args []string) error {
 
 // netCheck TCP 连通性检测(从 Agent 到目标 host:port)。
 func netCheck(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	target := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	target := firstPos(a)
 	if agentID == "" || target == "" {
 		return fmt.Errorf("用法: reins net check -a <agent> <host:port>")
 	}
@@ -158,7 +174,6 @@ func netCheck(cfg config, args []string) error {
 	// 平台感知:Linux 用 bash 内建 /dev/tcp(零依赖),Windows 用 TcpClient
 	// (比 Test-NetConnection 更可靠 + 快)
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("timeout 3 bash -c 'echo > /dev/tcp/%s/%s' 2>&1 && echo 'OPEN' || echo 'CLOSED/FILTERED'", host, port), 10)
 	} else {

@@ -35,7 +35,7 @@ func remoteFileSize(cfg config, agentID, remotePath string) (int64, error) {
 $f = Join-Path $ws '%s'
 if (Test-Path $f) { (Get-Item $f).Length } else { Write-Output 'NOTFOUND' }
 `, fmt.Sprintf(workspaceProbePS, remotePath), remotePath)
-	taskID := fmt.Sprintf("stat-%d", time.Now().UnixNano())
+	taskID := fmt.Sprintf("stat-%d", uniqueNano())
 	body := map[string]any{
 		"task_id":  taskID,
 		"agent_id": agentID,
@@ -68,7 +68,7 @@ func remoteFileSHA256(cfg config, agentID, remotePath string) (string, error) {
 $f = Join-Path $ws '%s'
 if (Test-Path $f) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() } else { Write-Output 'NOTFOUND' }
 `, fmt.Sprintf(workspaceProbePS, remotePath), remotePath)
-	taskID := fmt.Sprintf("sha-%d", time.Now().UnixNano())
+	taskID := fmt.Sprintf("sha-%d", uniqueNano())
 	body := map[string]any{
 		"task_id":  taskID,
 		"agent_id": agentID,
@@ -334,7 +334,7 @@ func downloadSingleChunk(cfg config, agentID, remotePath, partFile string, off, 
 			return nil
 		}
 	}
-	transferID := fmt.Sprintf("dl-%d-chunk%d", time.Now().UnixNano(), idx)
+	transferID := fmt.Sprintf("dl-%d-chunk%d", uniqueNano(), idx)
 	q := url.Values{}
 	q.Set("agent_id", agentID)
 	q.Set("path", remotePath)

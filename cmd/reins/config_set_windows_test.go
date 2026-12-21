@@ -6,15 +6,23 @@ package main
 // 由 sh 版的同名用例覆盖逻辑)。
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf16"
 )
 
-// runPS 用 Windows PowerShell 执行脚本(不弹窗口)。返回合并输出与退出错误。
+// runPS 和 Agent 的 PowerShell 执行器是同一种调用(executors/powershell.go):UTF-8 前缀 +
+// -EncodedCommand,不弹窗口,stdout / stderr 分开收。退出码与输出的口径才与线上一致——
+// PowerShell 按最后一条语句的 $? 给进程退出码;stderr 上有模块首次加载的进度记录(CLIXML),
+// 合并着读会把 stdout 里的 JSON 冲散(Agent 存的是分开的两段,CLI 成功时只打印 stdout)。
+// 失败时把 stderr 并进返回值,断言才看得到报错原文。
 func runPS(t *testing.T, script string) (string, error) {
 	t.Helper()
 	ps, err := exec.LookPath("powershell.exe")
@@ -23,10 +31,20 @@ func runPS(t *testing.T, script string) (string, error) {
 			t.Skip("找不到 powershell,跳过 PowerShell 脚本的真实执行")
 		}
 	}
-	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	u16 := utf16.Encode([]rune("try { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8 } catch {}; " + script))
+	b := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(b[i*2:], v)
+	}
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", base64.StdEncoding.EncodeToString(b))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String() + stderr.String(), err
+	}
+	return stdout.String(), nil
 }
 
 func mustWrite(t *testing.T, path string, content []byte) {
