@@ -239,9 +239,12 @@ func syncPull(cfg config, args []string) error {
 	return syncSummary(success, failed, jobs, errs)
 }
 
-// syncListRelPS 列出目录下的文件(相对根目录的路径)。目录不存在时任务失败。
+// syncListRelPS 列出目录下的文件(相对根目录的路径)。目录不存在 / 不是目录时任务失败——
+// 先 Test-Path(psDirCheck):Resolve-Path 对带方括号的不存在路径不报错。
 func syncListRelPS(dir string) string {
-	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; $root = (Resolve-Path -LiteralPath %s).Path; Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length).TrimStart([char[]]'\/') }`, psQuote(dir))
+	return fmt.Sprintf(`%s
+$ErrorActionPreference = 'Stop'; $root = (Resolve-Path -LiteralPath %s).Path; Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length).TrimStart([char[]]'\/') }`,
+		psDirCheck(dir), psQuote(dir))
 }
 
 // syncListRelSh 与 syncListRelPS 同语义。

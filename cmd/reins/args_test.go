@@ -64,7 +64,7 @@ func TestNetFindConfigFlagsMayPrecedePositionals(t *testing.T) {
 		wants []string
 		nTask int
 	}{
-		{"net ping", cmdNet, []string{"ping", "-n", "2", "-a", "a1", "example.com"}, []string{"-Count 2", "-ComputerName example.com"}, 1},
+		{"net ping", cmdNet, []string{"ping", "-n", "2", "-a", "a1", "example.com"}, []string{"-Count 2", "-ComputerName 'example.com'"}, 1},
 		{"net check", cmdNet, []string{"check", "-a", "a1", "example.com:443"}, []string{"'example.com',443"}, 1},
 		{"net ports", cmdNet, []string{"ports", "-a", "a1", "--state", "established"}, []string{"-State Established"}, 1},
 		{"find name", cmdFind, []string{"name", "--max", "5", "--dir", `C:\logs`, "-a", "a1", "app"}, []string{"-First 5", `'C:\logs'`, `'*app*'`}, 1},

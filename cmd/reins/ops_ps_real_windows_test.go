@@ -116,8 +116,15 @@ func TestOpsPSCommandsRealExecution(t *testing.T) {
 // 一条失败);不在运行的拉起;服务没了按失败报。拉起命令换成 Write-Output,测试不动系统状态。
 func TestWatchRulePSRealExecution(t *testing.T) {
 	const restart = "Write-Output 'would-restart'"
-	if out, err := runPS(t, watchSvcCheckPS("w32time", restart)); err != nil || strings.TrimSpace(out) != "" {
-		t.Errorf("w32time 在运行,规则应退出 0 且什么都不输出,实际 err=%v out=%q", err, out)
+	// 「在运行的服务」不能写死 w32time:它是触发启动的,闲一会儿自己停——2026-12-22 本机上它是 Stopped,
+	// 这条测试就红了(规则如实把它「拉起」)。从几个不会自己停的服务里挑一个此刻在运行的。
+	running, err := runPS(t, `Get-Service -Name EventLog,RpcSs,Dhcp,Dnscache,LanmanWorkstation,w32time -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' } | Select-Object -First 1 -ExpandProperty Name; exit 0`)
+	running = strings.TrimSpace(running)
+	if err != nil || running == "" {
+		t.Skipf("找不到一个在运行的服务,跳过「在运行」这一条: err=%v out=%q", err, running)
+	}
+	if out, err := runPS(t, watchSvcCheckPS(running, restart)); err != nil || strings.TrimSpace(out) != "" {
+		t.Errorf("服务 %s 在运行,规则应退出 0 且什么都不输出,实际 err=%v out=%q", running, err, out)
 	}
 	stopped, err := runPS(t, `Get-Service | Where-Object { $_.Status -eq 'Stopped' -and $_.StartType -ne 'Disabled' } | Select-Object -First 1 -ExpandProperty Name`)
 	if err != nil || strings.TrimSpace(stopped) == "" {

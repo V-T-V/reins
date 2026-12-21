@@ -23,9 +23,13 @@ import (
 // PowerShell 侧用既有的 psQuote(见 chunked_upload.go)。
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// configBackupPS / configBackupSh 备份配置文件(改之前)。
+// configBackupPS / configBackupSh 备份配置文件(改之前):文件不存在就失败,不新建一个空的 .bak。
+// PowerShell 侧必须先 Test-Path:Windows PowerShell 5.1 里路径带方括号时,Copy-Item 对不存在的源文件
+// 不报错(退出码 0),只靠 Copy-Item 失败的话会打印「backed-up」却什么都没备份。
 func configBackupPS(file string) string {
-	return fmt.Sprintf(`$ErrorActionPreference='Stop'; Copy-Item -LiteralPath %s -Destination (%s+'.bak') -Force; Write-Output 'backed-up'`, psQuote(file), psQuote(file))
+	return fmt.Sprintf(`$ErrorActionPreference='Stop'; $f=%s
+if(-not (Test-Path -LiteralPath $f -PathType Leaf)){ Write-Error "file not found: $f"; exit 1 }
+Copy-Item -LiteralPath $f -Destination ($f+'.bak') -Force; Write-Output 'backed-up'`, psQuote(file))
 }
 
 func configBackupSh(file string) string {
