@@ -388,7 +388,7 @@ func compareFieldNum(i1, i2 map[string]interface{}, key, label string) {
 func toSet(items []string) map[string]bool {
 	s := make(map[string]bool)
 	for _, i := range items {
-		i = trimSpace(i)
+		i = strings.TrimSpace(i)
 		if i != "" {
 			s[i] = true
 		}

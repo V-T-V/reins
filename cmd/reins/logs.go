@@ -1,20 +1,11 @@
-// CLI logs 命令 — 远端日志文件实时 tail(类似 kubectl logs -f)。
-//
-// 用法:
-//
-//	reins logs tail -a <agent> <file> [--lines 100] [--filter "ERROR"] [--timeout 300]
-//	reins logs read -a <agent> <file> [--offset 0] [--limit 1000]
-//	reins logs list -a <agent> <dir>      (列出目录下日志文件)
-//	reins logs search -a <agent> <file> <pattern> [--max 50]
-//
-// 场景:排查 Agent 侧应用的实时日志,无需 SSH 登录。
+// CLI logs 命令 — 远端日志查看。四个子命令都按目标 Agent 的平台选方言(P1-4):
+// Windows 走 PowerShell,Linux 走 POSIX shell;平台查不到时两种都试。
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -40,41 +31,61 @@ func cmdLogs(cfg config, args []string) error {
 	}
 }
 
-// logsRead 读取日志文件(一次性)。平台感知:Linux 直接 tail,Windows 走
-// Get-Content;未知平台保留旧的双发回退。
+// firstPos 第一个位置参数(没有就是空串)。
+func firstPos(a cmdArgs) string {
+	if len(a.pos) == 0 {
+		return ""
+	}
+	return a.pos[0]
+}
+
+// validLogPath 日志路径以单引号字面量拼进远端命令:只拦控制字符(换行会破坏命令结构)。
+func validLogPath(p string) error {
+	for _, c := range p {
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("路径里有控制字符: %q", p)
+		}
+	}
+	return nil
+}
+
+// logsRead 读取日志文件(一次性)。
+//
+// 修前:Linux Agent 上发的是 powershell 任务(从没工作过);路径直接拼进单引号里;
+// `-ErrorAction SilentlyContinue` / `2>/dev/null` 把「文件不存在」吞成一段空输出、退出码 0。
 func logsRead(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	filePath := posArg(args, 1)
-	if agentID == "" || filePath == "" {
-		return fmt.Errorf("用法: reins logs read -a <agent> <file> [--limit 1000]")
-	}
-	limit := 1000
-	if l := extractArg(args, "--limit"); l != "" {
-		fmt.Sscanf(l, "%d", &limit)
-	}
-	var stdout string
-	var err error
-	switch agentOS(cfg, agentID) {
-	case "":
-		// 未知平台:旧的先 PS 后 sh 盲发(向后兼容)
-		cmd := fmt.Sprintf("Get-Content '%s' -Tail %d -ErrorAction SilentlyContinue", filePath, limit)
-		stdout, err = runOpsTask(cfg, agentID, cmd, 15)
-		if err != nil {
-			cmd = fmt.Sprintf("tail -n %d '%s' 2>/dev/null", limit, filePath)
-			stdout, err = runOpsTask(cfg, agentID, cmd, 15)
-		}
-	default:
-		if isLinuxAgent(cfg, agentID) {
-			stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("tail -n %d '%s' 2>/dev/null", limit, filePath), 15)
-		} else {
-			stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Get-Content '%s' -Tail %d -ErrorAction SilentlyContinue", filePath, limit), 15)
-		}
-	}
+	a, err := parseArgs(&cfg, args, "-a", "--limit")
 	if err != nil {
 		return err
 	}
+	agentID, filePath := a.Get("-a"), firstPos(a)
+	if agentID == "" || filePath == "" {
+		return fmt.Errorf("用法: reins logs read -a <agent> <file> [--limit 1000]")
+	}
+	limit, err := a.posCount("--limit", 1000, 1, 5_000_000)
+	if err != nil {
+		return err
+	}
+	if err := validLogPath(filePath); err != nil {
+		return err
+	}
+	stdout, err := runOpsDialect(cfg, agentID, logsReadPS(filePath, limit), logsReadSh(filePath, limit), 15)
+	if err != nil {
+		return fmt.Errorf("读取日志 %s 失败: %w", filePath, err)
+	}
 	fmt.Println(stdout)
 	return nil
+}
+
+// logsReadPS 读文件末尾 limit 行。$ErrorActionPreference = 'Stop':文件不存在时任务失败;
+// -LiteralPath:路径里的方括号不当通配符。
+func logsReadPS(path string, limit int) string {
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; Get-Content -LiteralPath %s -Tail %d`, psQuote(path), limit)
+}
+
+// logsReadSh 与 logsReadPS 同语义。
+func logsReadSh(path string, limit int) string {
+	return fmt.Sprintf(`f=%s; [ -f "$f" ] || { echo "log file not found: $f" >&2; exit 1; }; tail -n %d -- "$f"`, shQuote(path), limit)
 }
 
 // logsTail 实时 tail 日志:流式任务 + stdout 原样打印(行一到就出)。
@@ -83,22 +94,28 @@ func logsRead(cfg config, args []string) error {
 // 跟到时长上限被 Agent 结束时还按失败静默(退出码 0、什么都不打)。--filter 在本地按行
 // 过滤(两个平台同一个正则方言,过滤串不进远端命令)。
 func logsTail(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	filePath := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a", "--lines", "--filter", "--timeout")
+	if err != nil {
+		return err
+	}
+	agentID, filePath := a.Get("-a"), firstPos(a)
 	if agentID == "" || filePath == "" {
 		return fmt.Errorf("用法: reins logs tail -a <agent> <file> [--lines 50] [--filter ERROR] [--timeout 300]")
 	}
-	lines, err := parseCountArg(args, "--lines", 50, 0, 1_000_000)
+	if err := validLogPath(filePath); err != nil {
+		return err
+	}
+	lines, err := a.posCount("--lines", 50, 0, 1_000_000)
 	if err != nil {
 		return err
 	}
 	// Relay 的流式端点单条流最长 600 秒(任务超时 + 10);上限压在 590 以内,
 	// 否则流先关、任务还在 Agent 上多跑一截。
-	timeout, err := parseCountArg(args, "--timeout", 300, 1, 590)
+	timeout, err := a.posCount("--timeout", 300, 1, 590)
 	if err != nil {
 		return err
 	}
-	filter, err := compileLineFilter(extractArg(args, "--filter"))
+	filter, err := compileLineFilter(a.Get("--filter"))
 	if err != nil {
 		return err
 	}
@@ -125,7 +142,7 @@ func logsTail(cfg config, args []string) error {
 // 都会空等到时长上限。
 func logsTailRequest(agentID, filePath string, lines, timeout int, linux bool) proto.TaskRequest {
 	body := proto.TaskRequest{
-		TaskID:  "logs-" + fmt.Sprint(time.Now().UnixNano()),
+		TaskID:  "logs-" + fmt.Sprint(uniqueNano()),
 		AgentID: agentID,
 		Timeout: timeout,
 	}
@@ -142,19 +159,6 @@ func logsTailRequest(agentID, filePath string, lines, timeout int, linux bool) p
 	return body
 }
 
-// parseCountArg 取整数选项;缺省用 def,超出 [min,max] 或不是整数就报错。
-func parseCountArg(args []string, name string, def, min, max int) (int, error) {
-	s := extractArg(args, name)
-	if s == "" {
-		return def, nil
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil || n < min || n > max {
-		return 0, fmt.Errorf("%s 应为 %d ~ %d 的整数,实际 %q", name, min, max, s)
-	}
-	return n, nil
-}
-
 // compileLineFilter 把 --filter 编译成正则(空串 = 不过滤)。
 func compileLineFilter(s string) (*regexp.Regexp, error) {
 	if s == "" {
@@ -167,60 +171,96 @@ func compileLineFilter(s string) (*regexp.Regexp, error) {
 	return re, nil
 }
 
-// logsList 列出目录下的日志文件。
+// logsList 列出目录下的 *.log 文件。目录不存在时任务失败(此前 PowerShell 的非终止错误
+// 被忽略、sh 的 stderr 被丢弃,都是打出一段空);没有日志文件时明说。
 func logsList(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	dir := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID, dir := a.Get("-a"), firstPos(a)
 	if agentID == "" {
 		return fmt.Errorf("用法: reins logs list -a <agent> [dir]")
 	}
 	if dir == "" {
 		dir = "."
 	}
-	var stdout string
-	var err error
-	if isLinuxAgent(cfg, agentID) {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("ls -lh %s/*.log 2>/dev/null", dir), 15)
-	} else {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Get-ChildItem '%s' -Filter *.log | Select Name,Length,LastWriteTime | Format-Table -AutoSize | Out-String", dir), 15)
-		if err != nil { // 未知平台(查询失败返回 false)回退 sh
-			stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("ls -lh %s/*.log 2>/dev/null", dir), 15)
-		}
-	}
-	if err != nil {
+	if err := validLogPath(dir); err != nil {
 		return err
+	}
+	stdout, err := runOpsDialect(cfg, agentID, logsListPS(dir), logsListSh(dir), 15)
+	if err != nil {
+		return fmt.Errorf("列出 %s 下的日志文件失败: %w", dir, err)
+	}
+	if strings.TrimSpace(stdout) == "" {
+		fmt.Printf("(目录 %s 下没有 *.log 文件)\n", dir)
+		return nil
 	}
 	fmt.Println(stdout)
 	return nil
 }
 
-// logsSearch 在日志文件中搜索模式。
+func logsListPS(dir string) string {
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; Get-ChildItem -LiteralPath %s -Filter *.log | Select-Object Name,Length,LastWriteTime | Format-Table -AutoSize | Out-String`, psQuote(dir))
+}
+
+// logsListSh 目录不存在时说明并以非零退出;没有 *.log 时输出空。
+func logsListSh(dir string) string {
+	return fmt.Sprintf(`d=%s; [ -d "$d" ] || { echo "log directory not found: $d" >&2; exit 1; }
+set -- "$d"/*.log; [ -e "$1" ] || exit 0
+ls -lh -- "$@"`, shQuote(dir))
+}
+
+// logsSearch 在日志文件里搜索(Windows 是 .NET 正则,Linux 是 grep 的基本正则)。
+// 文件不存在时任务失败;没有匹配的行时明说。
 func logsSearch(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	filePath := posArg(args, 1)
-	pattern := posArg(args, 2)
-	if agentID == "" || filePath == "" || pattern == "" {
-		return fmt.Errorf("用法: reins logs search -a <agent> <file> <pattern> [--max 50]")
-	}
-	max := 50
-	if m := extractArg(args, "--max"); m != "" {
-		fmt.Sscanf(m, "%d", &max)
-	}
-	var stdout string
-	var err error
-	if isLinuxAgent(cfg, agentID) {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("grep -m %d '%s' '%s' 2>/dev/null", max, pattern, filePath), 30)
-	} else {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Select-String -Path '%s' -Pattern '%s' | Select -First %d | ForEach-Object { $_.Line }", filePath, pattern, max), 30)
-		if err != nil { // 未知平台回退
-			stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("grep -m %d '%s' '%s' 2>/dev/null", max, pattern, filePath), 30)
-		}
-	}
+	a, err := parseArgs(&cfg, args, "-a", "--max")
 	if err != nil {
 		return err
 	}
+	agentID, filePath, pattern := a.Get("-a"), firstPos(a), secondPos(a)
+	if agentID == "" || filePath == "" || pattern == "" {
+		return fmt.Errorf("用法: reins logs search -a <agent> <file> <pattern> [--max 50]")
+	}
+	max, err := a.posCount("--max", 50, 1, 1_000_000)
+	if err != nil {
+		return err
+	}
+	if err := validLogPath(filePath); err != nil {
+		return err
+	}
+	if strings.ContainsAny(pattern, "\r\n\x00") {
+		return fmt.Errorf("搜索模式里不能有换行: %q", pattern)
+	}
+	stdout, err := runOpsDialect(cfg, agentID, logsSearchPS(filePath, pattern, max), logsSearchSh(filePath, pattern, max), 30)
+	if err != nil {
+		return fmt.Errorf("搜索 %s 失败: %w", filePath, err)
+	}
+	if strings.TrimSpace(stdout) == "" {
+		fmt.Printf("(%s 里没有匹配 %q 的行)\n", filePath, pattern)
+		return nil
+	}
 	fmt.Println(stdout)
 	return nil
+}
+
+// secondPos 第二个位置参数(没有就是空串)。
+func secondPos(a cmdArgs) string {
+	if len(a.pos) < 2 {
+		return ""
+	}
+	return a.pos[1]
+}
+
+func logsSearchPS(path, pattern string, max int) string {
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; Select-String -LiteralPath %s -Pattern %s | Select-Object -First %d | ForEach-Object { $_.Line }`,
+		psQuote(path), psQuote(pattern), max)
+}
+
+// logsSearchSh 与 logsSearchPS 同语义。grep 退出码 1 是「没有匹配」不是错误,只有 ≥ 2 才算失败。
+func logsSearchSh(path, pattern string, max int) string {
+	return fmt.Sprintf(`f=%s; [ -f "$f" ] || { echo "log file not found: $f" >&2; exit 1; }
+grep -m %d -e %s -- "$f"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"`, shQuote(path), max, shQuote(pattern))
 }
 
 // sleepDuration 辅助。

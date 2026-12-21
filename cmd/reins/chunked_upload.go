@@ -441,7 +441,7 @@ outer:
 	// 5. 合并分片(下发 powershell)
 	fmt.Printf("   合并分片 + 校验...\n")
 	mergeCmd := buildMergeCommand(remotePath, totalChunks)
-	mergeTaskID := fmt.Sprintf("merge-%d", time.Now().UnixNano())
+	mergeTaskID := fmt.Sprintf("merge-%d", uniqueNano())
 	taskBody := map[string]any{
 		"task_id":  mergeTaskID,
 		"agent_id": agentID,
@@ -479,7 +479,7 @@ outer:
 // R4:失败时读取错误 body 前 512 字节拼进错误信息(区分磁盘满/路径拒绝/占用)。
 // P2-11:chunkSHA 非空时随 query 传给 Agent(单片收完立即校验,损坏当场失败)。
 func uploadSingleChunk(cfg config, agentID, chunkName string, body io.Reader, length int64, srcFile string, idx int, chunkSHA string) error {
-	transferID := fmt.Sprintf("xfer-%d-chunk%d", time.Now().UnixNano(), idx)
+	transferID := fmt.Sprintf("xfer-%d-chunk%d", uniqueNano(), idx)
 
 	q := url.Values{}
 	q.Set("agent_id", agentID)
@@ -524,7 +524,7 @@ func checkCompletedChunks(cfg config, agentID string, remotePath string, totalCh
 	// 2026-09-16 绝对路径修复:按绝对/相对分流构造列目录命令
 	// (绝对路径下原 Join-Path 拼出非法路径,列不到任何分片 → 断点续传失效)
 	listCmd := buildChunkListCommand(remotePath)
-	listTaskID := fmt.Sprintf("list-%d", time.Now().UnixNano())
+	listTaskID := fmt.Sprintf("list-%d", uniqueNano())
 	body := map[string]any{
 		"task_id":  listTaskID,
 		"agent_id": agentID,

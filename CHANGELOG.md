@@ -2,6 +2,66 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-21 运维命令：参数解析、Linux 方言、失败如实报告、名字按字面量匹配（测试 765 → 815）
+
+第四轮第二批，对象是 CLI 的运维命令（service / proc / logs / sync / snapshot / watch / tag，以及 net / find / config 的参数解析）。做法与上一节相同：每一条先用测试复现（红）再修（绿）；sh / PowerShell 脚本在与 Agent 相同的调用方式下真实执行，最后在真实的 Windows Agent 与真实的 Linux Agent 上各跑一遍端到端——Linux 那一遍又逮到两个问题（Linux 快照的进程列表、Agent 的路径黑名单），一并记在这里。
+
+### 修复
+
+- **服务名 / 进程名被 PowerShell 当成通配符（危险）**。`Get-Service` / `Start-Service` / `Stop-Service` / `Restart-Service` / `Get-Process` / `Stop-Process` 的 `-Name` 都认通配符，CLI 把名字原样拼进去——本机实测 `Get-Service -Name '*'` 匹配 338 个服务、`Get-Process -Name '*'` 匹配 544 个进程，`reins service stop -a <agent> '*'` 会停掉整台机器的服务，`proc kill '*'` 会结束所有能结束的进程；`service start / stop / restart '[a-z]32time'` 操作前查到的「当前状态」是 W32Time 的。现在名字一律按字面量交给 cmdlet（`[WildcardPattern]::Escape`，真名照常可用；用 `-WhatIf` 在真 PowerShell 里验过操作类 cmdlet 也按字面量找不到）。Linux 上 systemctl 把 `* ? [` 当模式，带这些字符的服务名直接拒；`pkill / pgrep -x` 用的是正则，`'a.b'` 会连 `axb` 一起结束——进程名按正则转义。
+- **flag 的值被当成了位置参数**。各命令手写的 `extractArg` + `posArg` 只跳过 `-` 开头的 token，flag 的值照数：按文档写法 `service start -a <agent> <name>`，服务名取到的是 agent id；`logs read --limit 5 -a agent file` 的路径是 `5`；`snapshot diff a.json b.json` 取不到第二个文件名。现在带值的 flag 由每个命令自己声明（`parseArgs`），写法（`-a x` / `-a=x`）与顺序随意，不认识的参数报错而不是悄悄当成位置参数；写在子命令后面的 `-s / -t / --insecure / --cacert` 也生效。
+- **任务 ID 撞车**。运维任务、分片传输、部署、exec 的 ID 都是 `"前缀-" + time.Now().UnixNano()`。Windows 时钟粒度粗——本机背靠背下发 200 个任务，56 个与前面的 ID 相同；Relay 对重复的 `task_id` 回 409。多步命令（`service` 的「查状态 → 操作 → 再查状态」、`sync pull` 的逐文件查询）因此间歇性失败。全仓 16 处改走 `uniqueNano()`（严格递增）。
+- **`service start / stop / restart` 无论成败都打「✅ 操作完成」**：PowerShell 命令不带 `$ErrorActionPreference = 'Stop'`、后面还跟了一句 `Write-Output 'done'`，Linux 的命令以 `2>&1; true` 收尾（输出被丢、退出码被改成 0）。现在：先查状态（服务不存在就停，不下发操作）→ 操作（出错即失败，带上远端 stderr 的原因）→ 再查状态，状态没变成预期按失败报（退出码 2）。
+- **Linux 上 `service list --status Running` 一个单元都列不出来**：systemctl 只认小写的 `active / inactive / failed`，Windows 的状态名原样传过去是 `--state=Running`。现在按方言换算。
+- **`proc kill` 进程不存在也报「killed」**（命令自己 echo 了一句）。现在出错即失败并说明。
+- **运维任务失败只回一句「exit exit status 1」、退出码 1**：远端 stderr 里的原因被丢掉，退出码也不符合约定。现在错误里带上 stderr 原文（CLIXML 解码后），退出码 2；等待超时 3；被取消的任务不再空等到超时。
+- **`main` 对包过的 `exitError` 取不到退出码**（类型断言）：`fmt.Errorf("…: %w", err)` 之后退化成 1。
+- **Linux Agent 上 `logs read / list / search` 从没工作过**：发的是 powershell 任务。现在按目标 Agent 的平台选方言（平台查不到时两种都试）。
+- **`logs read` 文件不存在打出一段空、退出码 0**（`-ErrorAction SilentlyContinue` / `2>/dev/null`），list / search 同理。现在任务失败并带说明；目录下没有日志文件、搜索没有匹配时明说。路径按各方言转义、用 `-LiteralPath`（路径里的方括号不当通配符）。
+- **`sync` 有文件失败仍「✅ 同步完成」、退出码 0**。现在逐文件列原因、退出码 2；远端建目录失败就停（此前错误被丢弃，每个文件各自失败一遍）。
+- **`sync pull` 的本地路径靠 `strings.TrimPrefix` 猜**：远端给的是绝对路径，源目录写成相对路径、或大小写 / 斜杠写法不同，前缀去不掉，文件就写到别处。现在让远端直接给相对路径；远端给的路径越界（绝对路径、`..`、冒号）不落盘；远端路径按远端的分隔符拼（在 Windows 上跑 CLI、从 Linux Agent pull 时，`filepath.Join` 会把 `/var/log/a.log` 变成 `\var\log\a.log`——Linux 门禁上逮到的）。
+- **`snapshot diff` 把坏 JSON 当成空快照**，四个字段全报「无变化」；端口整串算一条差异；输出顺序随机。现在报错并指明文件；条目逐个比较、按名字排序；参数可以是已保存的快照名。
+- **`snapshot take` 只打印不保存**：「已安装软件」从没采集过却报「0 个」，`snapshot list` 指着一个永远为空的目录。现在采集已安装软件（Windows 读三个卸载注册表位置，Linux 认 dpkg / rpm / apk / pacman），take 存到用户缓存目录 `reins/snapshots/<agent>/`，list 列得出；Linux 侧 systemd 的表头与脚注不再被算成服务（真实 systemd 上验过）。
+- **Linux 快照的「运行进程」字段不稳定**：采集脚本用 `ps -eo comm= | sort | paste` 取样，`ps` 在管道里总把自己数进去、`sort / paste` 时有时无——真实 Linux Agent 上相隔两秒的两份快照 diff 出 `+ paste + sort`。现在按进程组把采集脚本自己的管道排除掉。
+- **Agent 的路径黑名单按子串匹配，误伤一整类路径**（`executors/policy.go`，做 Linux 端到端时撞到）：系统目录条目 `/bin /sbin /etc /usr /root /boot` 对整条路径做子串匹配，路径里只要有一段以这些名字开头就拒——`~/bin/…`、`/srv/data/bin/…`、`/opt/etc-tools/…`、`/home/root-work/…` 整棵子树都传不了文件（工作目录放在一个名为 `bin` 的目录下，一个文件都推不上去）。现在系统目录条目在路径边界上做前缀匹配，`.ssh / id_rsa` 这类敏感文件条目保持子串匹配；`/bin/sh`、`/etc/passwd` 照样拒。
+- **`watch add` 只会生成 powershell 规则**（Linux Agent 上每分钟失败一次），文档里的 `--restart` 被忽略（打印的「重启命令」是自己拼的），服务不存在也建规则。现在按平台选方言、`--restart` 真的用上、服务不存在不建。另外三种建了就每分钟拉起一次的写法直接拒：`--proc` 给的是 PID（进程重启后 PID 就变）、Linux 上进程名超过 15 个字符（内核里的进程名就这么长，`pgrep -x` 永远匹配不到）、Agent 上没有 `pgrep`（先确认）。`watch list` 靠命令里的标记认规则，sh 规则也列得出。
+- **`watch check` 把服务名 / 进程名原样拼进远端命令**（单引号即注入，通配符照样生效），不校验，平台查不到时只试 PowerShell；查不存在的服务输出一段空、退出码 0；查不在的进程报「查询失败」（PowerShell 里 `Get-Process` 找不到进程时 `$?` 为假，进程退出码 1）。现在与 `watch add` 同一套校验和字面量转义、两种方言、服务查不到按失败报、进程不在说明「未运行」。
+- **数值参数严格解析**（`-n` / `--limit` / `--max` / `-j` / `--lines` / `--timeout`）：此前 `fmt.Sscanf` 静默吞掉解析错误，`-n abc` 悄悄用默认值、负数一路拼进远端命令。
+
+### 变更（升级须知）
+
+- **`tag add` / `tag remove` 现在如实报错（退出码 1）**。标签存在 Agent 自己的 `config.json` 里、注册时上报，CLI 改不了它——此前的版本只是让 Agent 回显一句「标签已更新」，实际什么都没改。要改标签：在 Agent 上改 `config.json` 的 `tags` 后重启 Agent。由 Relay 侧统一维护标签尚未实现（产品决策）。
+- 运维命令里远端任务的失败退出码从 1 变成 2（与 README 的约定一致）；等待超时 3。
+- 不认识的参数一律报错（此前被当成位置参数或忽略）。
+- 服务名 / 进程名按字面量匹配：以前碰巧靠通配符「能用」的写法（`service stop 'sql*'`、`proc kill 'chrome*'`）现在按字面量找不到、报错——要操作多个服务请逐个写，或用 `service list --status` 查到确切名字。Linux 上带 `* ? [` 的服务名、`watch add --proc` 给 PID 或超长名字，直接拒绝。
+- `sync` 有文件失败、`service` 操作后状态没达到预期：退出码 2。
+- `snapshot` 存在 `%LocalAppData%\reins\snapshots\<agent>\`（Windows）/ `~/.cache/reins/snapshots/<agent>/`（Linux、macOS）。
+- `watch list` 的输出多一列任务类型；`sync` 的逐文件进度各占一行。
+
+### 发现但没动（留所有者）
+
+- **Agent 的 `allow_all_roots: true`（默认值）从来不会生效**。配置注释、`config.example.json`、`docs/AGENT-SETUP.md` 和 Agent 自己的日志都写着「未配置 allowed_roots 时默认放开整盘（带告警）」；实际上 `ensureWorkspace` 在装配执行器之前就把 workspace 与 exe 目录追加进了 `AllowedRoots`，`resolveAllowedRoots` 看到非空就不再走「整盘兜底」——真实的默认策略是**只允许 workspace 与 exe 目录**（Linux Agent 的端到端实测：往 Agent 的工作目录推文件被拒）。现状比文档说的安全，所以没有改行为；要统一口径有两个方向——把文档 / 注释 / 示例配置改成实际行为，或者让这个开关重新有意义——是产品决策。
+
+### 验证
+
+- 单元 / 集成（新增 50 个测试函数，765 → 815；cmd/reins 49 个、executors 1 个）：
+  - 参数解析：`parseArgs`（位置参数 / `-a=x` / 单独的 `-` / 写在后面的全局 flag / 未知参数 / 缺值）与数值 flag 的严格解析；net / find / config 各验一组「flag 写在位置参数前面」。
+  - 行为（假 Relay 记录每个下发的任务）：service（名字与 flag 顺序、状态没变按失败报、服务不存在不下发操作、名字按字面量、Linux 状态名换算、通配符被拒）、proc（PID 与名字、失败不报 killed、名字按字面量）、logs（Linux 发 script 任务、Windows 发 powershell、文件不存在退出码 2）、sync（失败退出码 2、让远端给相对路径、越界路径不落盘、`-j` 校验、远端分隔符）、snapshot（坏 JSON、端口逐个比较并排序、按名字比较、保存与列出）、watch（双方言、`--restart`、服务不存在不建、PID / 超长名字被拒、Linux 守护进程要 `--restart`、list 认得 sh 规则、check 的转义 / 校验 / 两种方言 / 查不到时的报告）、tag（不再假装成功）、任务下发层（失败带原因、退出码）、任务 ID 背靠背不重复（修前 200 个里 56 个重复）、Agent 路径黑名单（`~/bin` 等放行，`/bin/sh`、`.ssh` 照拒；只在 Linux 上跑——Windows 侧条目是完整前缀，撞不到）。
+  - 真实执行，调用方式与 Agent 的执行器一致：PowerShell 用 UTF-8 前缀 + `-EncodedCommand`、stdout / stderr 分开收（`executors/powershell.go` 的做法）；sh 写临时文件、`sh <文件>`（Linux 上是 dash）。此前测试用 `bash -c` 和 `-Command`，与线上不是同一种调用。PowerShell：查服务状态、启动不存在的服务、结束不存在的进程、`'[a-z]32time'` 按字面量找不到、`Stop-Service / Stop-Process` 对转义后的名字按字面量找不到（`-WhatIf`，不动系统）、手动检查、守护规则的检查命令（在运行的服务 / 进程退出 0 且不输出；停着的服务拉起；服务没了失败）、读 / 列 / 搜日志、列相对路径、快照采集。sh：读 / 列 / 搜日志、列目录、结束进程、查服务状态、手动检查与守护规则（`'system.'` 不匹配 systemd；在运行的 systemd 不拉起）、快照采集（含「自己的管道不在进程列表里」）——在 Windows 的 Git Bash（没有 systemctl / pgrep）和 Linux 门禁的 WSL（Ubuntu 24.04，真实的 systemd 与 procps，`/bin/sh` 是 dash）上各跑一遍。
+- 真实端到端 · Windows（真实 Relay + 真实 Agent〔Windows〕+ 真实 CLI，46 项全过）：`service list`（含 `--status` 过滤、带引号的值被拒）、不存在的服务退出码 2 并带原因、真实服务（w32time，非管理员 Agent 停不动——如实报失败、状态未变）；`proc list -n 5`、结束不存在的 PID；`logs read --limit 3`（数值 flag 在前、路径带空格）、文件 / 目录不存在、search 有 / 无匹配；`snapshot take`（已安装软件 > 0）/ list / diff 按名字 / 非法名字被拒；`sync push` + `pull`（目录带空格、子目录、中文与二进制内容逐字节一致）、推到 Agent 允许根之外逐文件被拒且退出码 2；`watch add`（不存在的服务不建、真实服务建规则 → list → remove）、`watch check`（真实服务 / 不存在的服务退出码 2 / 不存在的进程「未运行」/ `'[a-z]32time'` 与 `'*'` 按字面量找不到 / 非法名字不下发 / `--proc` 给 PID 被拒）；`tag add` 如实报错；写在后面的 `-s / -t` 生效、名字写在 `-a` 前面、未知参数报错；Relay 日志里没有 `task_id` 重复。
+- 真实端到端 · Linux（WSL2 Ubuntu 24.04：真实 Relay + 真实 Linux Agent + 真实 CLI，非 root，systemd，脚本经 dash 执行，62 项全过）：`service list`（systemd 单元、`--status Running / Stopped` 换算成 active / inactive）、不存在的单元退出码 2、`service stop '*'` 被拒、真实单元非 root 停不动时如实报失败（原因来自 systemctl 原文）；`proc list -n 5`、不存在的 PID、`proc kill 'e2eslee.p'` 按字面量找不到且测试进程没被动、按名字 / PID 查得到、`pkill -x` 按名字结束真实进程；`logs read / list / search`（含带空格与方括号的路径、文件 / 目录不存在）；`sync push -j 4` + `pull -j 3`（`diff -r` 逐字节一致、子目录与中文名保持、源目录写成 `./x` 也落对位置）、推到 workspace 之外逐文件被拒；`snapshot take`（dpkg 的已安装软件 810 个、systemd 的自动启动服务 42 个）/ list / diff 按名字 / 坏 JSON 指明文件 / `--name ../evil` 被拒；`watch add --svc`（sh 规则 → list → 两条规则由 Relay 的 cron 真的触发：服务在运行不拉起、进程不在拉起命令执行了）/ `watch check`（真实单元带 `enabled:` 行、不存在的服务退出码 2、pid 1、不存在的进程「未运行」、`'e2eslee.p'` 与 `'syste.md'` 按字面量找不到、15 个字符的名字照查 / 16 个字符的明说查不了）；`tag add` 如实报错；参数解析同 Windows；全程 powershell 任务数 0，Relay 日志里没有 `task_id` 重复。
+- 门禁：Windows `go test ./...` 14 包全绿（804 PASS + 2 SKIP）；Linux LF 导出 14 包全绿（798 PASS + 8 SKIP）；CI 同款 `go test -race`（WSL）0 数据竞争,总覆盖率 57.7%(cmd/reins 47.2%、client 48.4%、agent 40.1%、relay 76.6%、executors 62.8%)；golangci-lint v2.12.2 0 issues；gofmt 干净；vet 通过；六平台交叉编译通过。
+
+### 未验证 / 未做
+
+- 服务操作的成功路径（`service start / stop / restart` 真的把服务启停了）没有在端到端里走到：Windows 的 Agent 不是管理员、Linux 的 Agent 不是 root——只有「停不动时如实报失败」和假 Relay 的行为测试。
+- Linux 的端到端是在 WSL2（Ubuntu 24.04）上做的，不是另一台真机；systemd 之外的 init（OpenRC / runit）、没有 procps 的发行版没有试。
+- `net` / `find` / `config` 的远端命令仍是直接拼字符串（路径、模式带单引号即注入），分片传输里三处 PowerShell 路径同样；`net check` 的主机与端口也没校验——这一批只迁了它们的参数解析，拼串留下一批。
+- 其余命令（exec / deploy / diagnose / multi_agent / rescue / update / power / monitor / file / sysinfo 等）还是旧的参数解析（`extractArg` + `posArg` / 标准库 flag），`power --delay`、`monitor --interval / --duration`、`multi_agent history -n` 的数值仍是 `fmt.Sscanf`。
+- `watch add --interval` 的合法性交给 Relay 校验，CLI 不预检；`--restart` 是用户给的命令，原样放进规则（这是它的含义）。
+- Relay 侧维护标签（让 `tag add / remove` 真正可用）需要定持久化与重注册时的合并规则，留所有者。
+- Linux 快照的进程列表含内核线程和随会话来去的进程（`(udev-worker)`、`(sd-pam)`），两份快照的 diff 里会时有时无（其余四个字段是稳定的）；sh 采集脚本用 `printf` 拼 JSON，进程名里带双引号 / 反斜杠时输出不是合法 JSON（CLI 会报「远端返回的不是快照 JSON」）——都极少见，没有处理。
+
 ## [未发布] — 2026-12-21 实时输出：stdout 按块上报、CLI 与控制台实时显示、超时如实报告（测试 720 → 765）
 
 第四轮。起点是 `reins logs tail`：它号称实时，实际是一次性提交再每秒轮询、结果出来才整段打印。顺着查下去，**执行器把 `ProgressFunc` 整个丢掉**——流式端点、SDK 的 `StreamExec`、CLI 的 `task stream`、控制台，这条「实时输出」链路上从来没有输出走过。做法不变：每一条先红后绿。

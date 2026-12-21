@@ -53,7 +53,7 @@ func taskStream(cfg config, args []string) error {
 		return fmt.Errorf("用法: reins task stream -a <agent> -c <command>")
 	}
 
-	taskID := "stream-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "stream-" + fmt.Sprint(uniqueNano())
 	payload, _ := json.Marshal(proto.PowerShellTask{Command: *command})
 
 	// POST /api/tasks/stream(SSE 响应)。单目标变更命令:加载项目规则

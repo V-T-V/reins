@@ -35,21 +35,24 @@ func cmdFind(cfg config, args []string) error {
 
 // findName 按文件名查找。
 func findName(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	pattern := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a", "--dir", "--max")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	pattern := firstPos(a)
 	if agentID == "" || pattern == "" {
 		return fmt.Errorf("用法: reins find name -a <agent> <pattern> [--dir C:\\] [--max 50]")
 	}
-	dir := extractArg(args, "--dir")
-	max := 50
-	if m := extractArg(args, "--max"); m != "" {
-		fmt.Sscanf(m, "%d", &max)
+	dir := a.Get("--dir")
+	max, err := a.posCount("--max", 50, 1, 10000)
+	if err != nil {
+		return err
 	}
 	// 平台感知:Linux 走 find -iname(默认目录 /),Windows 走 Get-ChildItem
 	// (默认 C:\)。原双发 fallback 的 sh 命令也经 powershell 任务类型下发,
 	// Linux Agent 上永远走不到(死代码)。
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		if dir == "" {
 			dir = "/"
@@ -71,19 +74,22 @@ func findName(cfg config, args []string) error {
 
 // findGrep 在文件内容中搜索。
 func findGrep(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	pattern := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a", "--dir", "--ext")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	pattern := firstPos(a)
 	if agentID == "" || pattern == "" {
 		return fmt.Errorf("用法: reins find grep -a <agent> <pattern> [--dir C:\\logs] [--ext .log]")
 	}
-	dir := extractArg(args, "--dir")
+	dir := a.Get("--dir")
 	if dir == "" {
 		dir = "."
 	}
-	ext := extractArg(args, "--ext")
+	ext := a.Get("--ext")
 	// 平台感知:Linux 走 grep -rn --include,Windows 走 Select-String
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		include := "*.log"
 		if ext != "" {
@@ -107,14 +113,17 @@ func findGrep(cfg config, args []string) error {
 
 // findStat 文件属性。
 func findStat(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	filePath := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	filePath := firstPos(a)
 	if agentID == "" || filePath == "" {
 		return fmt.Errorf("用法: reins find stat -a <agent> <file>")
 	}
 	// 平台感知:Linux 走 stat -c,Windows 走 Get-Item
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("stat '%s' 2>/dev/null || ls -la '%s'", filePath, filePath), 10)
 	} else {
@@ -129,14 +138,17 @@ func findStat(cfg config, args []string) error {
 
 // findDu 目录大小。
 func findDu(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	dir := posArg(args, 1)
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	dir := firstPos(a)
 	if agentID == "" || dir == "" {
 		return fmt.Errorf("用法: reins find du -a <agent> <dir>")
 	}
 	// 平台感知:Linux 走 du -sh,Windows 走 Measure-Object
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("du -sh '%s' 2>/dev/null", dir), 30)
 	} else {

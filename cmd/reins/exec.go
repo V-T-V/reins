@@ -20,7 +20,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -150,7 +149,7 @@ type execResult struct {
 
 // execOnAgent 在单个 Agent 上执行任务并等待结果。
 func execOnAgent(cfg config, agentID, taskType string, payload json.RawMessage, timeout int) *execResult {
-	taskID := "exec-" + agentID + "-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "exec-" + agentID + "-" + fmt.Sprint(uniqueNano())
 	body := taskSubmitBody{
 		TaskID: taskID, Type: taskType, AgentID: agentID,
 		Payload: payload, Timeout: timeout,
