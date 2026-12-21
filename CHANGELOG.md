@@ -2,6 +2,55 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-21 实时输出：stdout 按块上报、CLI 与控制台实时显示、超时如实报告（测试 720 → 765）
+
+第四轮。起点是 `reins logs tail`：它号称实时，实际是一次性提交再每秒轮询、结果出来才整段打印。顺着查下去，**执行器把 `ProgressFunc` 整个丢掉**——流式端点、SDK 的 `StreamExec`、CLI 的 `task stream`、控制台，这条「实时输出」链路上从来没有输出走过。做法不变：每一条先红后绿。
+
+### 新增
+
+- **powershell / script 任务的 stdout 在执行期间按块上报**（Agent → Relay → `/api/tasks/stream` 与控制台事件流）：`task_progress` 事件多了一类 `step=stdout`，`message` 是 stdout 的一块原样字节（含换行、可能切在行中间），`percent` 恒为 0；约定值 `proto.StepStdout`。结果里的 stdout 不变。
+  - Agent 侧的外送是旁路：`Write` 从不调用 progress（那是同步网络写，在 stdout 拷贝 goroutine 里调会拖住子进程），只在一个 150ms 一拍的 goroutine 与收尾里进行；单帧 ≤ 8KB、要切就切在换行处；没送出去的最多攒 64KB、超出丢最旧的（链路跟不上时实时输出是尽力而为，完整输出永远在结果里）；收尾有 2 秒时间预算，慢链路不拖住结果。
+- **CLI**：`task stream` 把 stdout 块原样写到 stdout（结果块只在收到的块与结果 stdout 逐字相同时才省掉重复）；新增 `-q`（结果摘要进 stderr，重定向 stdout 时只拿到命令输出）；`logs tail --timeout`（跟随时长上限，默认 300 秒，最长 590——Relay 单条流最长 600 秒）。
+- **控制台**：执行中的卡片多一个实时输出框（只留最后 32K 字符，自动滚到底），任务结束后换成完整结果。
+
+### 修复
+
+- **`logs tail` 从没实时过**：一次性 `POST /api/tasks` 再每秒轮询，结果出来才整段打印；跟到时长上限被结束时按失败静默（退出码 0、什么都不打）；文件不存在时空等到上限。现在走流式端点、行一到就出；到时长上限算正常收尾；流断了发取消（没人看了）；远端失败退出码 2。路径按各方言转义（此前直接拼进引号里）；`--filter` 改在 CLI 侧按行过滤（此前拼进 PowerShell `-match` / grep，带引号即注入，且两个平台正则方言不同）；`--lines` / `--timeout` 严格解析（此前 `Sscanf` 静默吞掉）。
+- **Ctrl+C 中止后远端命令一直跑到超时**：`task stream` 收到 Ctrl+C 直接返回，任务还在 Agent 上跑。现在替用户取消（取消不成会说明任务可能仍在运行、以及怎么手动取消）。流自己断开（Relay 重启、网络抖动）不算中止——命令可能正跑到一半，不取消，退出码 3。
+- **超时的命令在 Windows 上一律被记成「exit exit status 1」**：两个执行器只在 `exec.Wait` 报 ctx 的错时才写「超时或取消」，而进程其实是被 Job 对象和 exec 自己的 Cancel 抢着杀的——Windows 上 Job 对象总是先杀到（本机探针 12/12），超时与「命令自己 exit 1 失败」分不开，CLI、审计、统计里看到的都是命令失败。改成按 ctx 判定。
+- **失败的命令看不到原因**：PowerShell 把报错序列化在 `#< CLIXML` 块里（每行报错一个 `<S>` 元素），CLI 的 `filterCLIXML` 把整个块删掉——`task run` / `task stream` 打印的 stderr 段是空的，只剩「错误: exit exit status 1」；控制台则原样显示整块 XML。现在两边都把报错行还原成文本、进度对象丢掉（同一套规则，Go 与 JS 各一份，对同一份原始数据输出逐字一致）。实时打印时块会切在几块 stdout 中间，攒到收尾再清理。
+- **审计日志关闭与并发 `Log` 的数据竞争**：`Log` 无锁读 `closed`、`Close` 无锁写——Relay 关闭审计时请求 / 定时任务还在记。CI 的 `-race` 在定时任务测试里报了出来；新测试在 WSL 的 `-race` 下对旧代码稳定复现。`Close` 排空也从「睡 100ms 碰运气」改成真的等写入循环退出。
+- **事件总线「队列满丢弃」日志刷屏**：stdout 块让 `task_progress` 从偶发变成每秒数帧，一个休眠标签页的订阅队列一满，每个被丢的块都记一行。丢弃仍逐个计数，日志 10 秒最多一行。
+- 控制台卡片的数据在第一次追加之后没有存下来：后续的进度 / 结果事件拿到的是空对象，靠结果事件里自带的 task_id 才没露馅。
+- `task stream` 的 stderr 只有空白时打出空的「--- stderr ---」段落。
+
+### 变更（升级须知）
+
+- 自己消费 `/api/tasks/stream` 或 `/api/events` 里 `task_progress` 的程序：`step=stdout` 的那一类不是进度文案，按进度展示的要跳过或按输出处理（SDK `StreamExec` 的注释里给了写法）。旧 Agent 不外送 stdout，混用时不会有这类事件。
+- `logs tail --filter` 现在是 Go 正则（RE2），逐行匹配，在 CLI 侧过滤。
+- 超时的任务结果 `error` 统一为「超时或取消」（Windows 上 `exit_code` 仍是 1）。
+- 控制台结果卡片与实时输出里的 CLIXML 块解码显示，不再显示原始 XML。
+
+### 验证
+
+- 单元 / 集成（新增 45 个测试函数，720 → 765）：
+  - 执行器：`stdoutTee` 12 项（结果字节不变 / `Write` 不外送 / 慢链路不拖住写 / 稀疏输出一拍内到 / 按 8KB 切在换行处 / 超长行硬切 / 待送封顶丢最旧 / 收尾时间预算 / pump 退出 / 并发写）+ PowerShell（Windows）与 sh（Linux）的真实执行；超时如实报告（`exitResult` 六种组合 + 两个平台的真实执行，修前 Windows 12/12 是「exit exit status 1」）。
+  - Relay：stdout 块透传（CRLF / 空行 / 切在行中间的残片 / 中文 / 无尾换行原样、按序、全在 `task_result` 之前，并扇出到控制台事件流）；丢弃日志限速（修前 100 行）；审计日志关闭与并发 Log。
+  - CLI：假 Relay 的 SSE 流上 17 项（原样打印 / 不重复 / `-q` / 半行 / CLIXML 攒块与没收尾 / Ctrl+C 取消与取消失败提示 / 断流不杀任务 / `logs tail` 的请求形状、行过滤、参数校验、失败退出码、断流取消 / 时长判定）+ CLIXML 解码 7 例（旧实现 6 例红：输出为空）+ PowerShell 与 sh 的真实 tail（跟到运行中追加的行、文件不存在立刻失败）。
+  - 控制台核对脚本新增两个阶段（实时输出 / CLIXML）：对上一版 `app.js` 报 5 条违规，对现在 0 条；三份拷贝逐字节一致。
+- 真实端到端（真实 Relay + 真实 Agent〔Windows〕+ 无头 Chromium + 真实 CLI，32 项全过）：控制台执行中的卡片出现实时输出（收到第 3 行、还没到第 8 行时抓到）、仍是执行中且有取消按钮、长输出自动滚到底、结束后换成完整结果；失败命令的卡片与 CLI（`task stream` 与 `logs tail` 各一条）都显示报错原文、没有 CLIXML 壳、行间没有多余空行；`task stream` 第一行比命令结束早约 3 秒到、各行陆续到达、输出不重复；`logs tail` 追加的行约 0.1 ~ 0.2 秒到、到上限退出码 0、文件不存在 1 秒内退出码 2 并带说明；浏览器无脚本错误。截图逐张看过。
+- 门禁：Windows `go test ./...` 14 包全绿（756 PASS + 1 SKIP）；Linux LF 导出 14 包全绿（751 PASS + 8 SKIP）；CI 同款 `go test -race`（WSL）0 数据竞争、总覆盖率 52.7%（修审计竞争前报 1 处）；golangci-lint v2.12.2 0 issues；gofmt 干净；vet 通过；六平台交叉编译通过。
+
+### 未验证 / 未做
+
+- 真实的 Ctrl+C 没有在端到端里发（无控制台的环境发不了 Ctrl 事件）；走同一条代码路径的「取消 ctx」单测覆盖了取消逻辑。
+- 旧版 Agent（不外送 stdout）配新版 CLI 的 `logs tail`：靠「结果在时长上限前后才回来」认成正常收尾，只有单测。
+- Linux 真机 Agent、macOS 没试；Linux 侧只有 WSL 里 sh 的真实执行。
+- PowerShell 把长报错行按控制台宽度硬折行（`ItemNotFoundEx` / `ception`），还原后原样保留，没有去折行。
+- 控制台的输出框没有指定字体栈（浏览器默认等宽字体）。本机（zh-CN Windows）默认等宽字体把 `~` 画在行框顶部，PowerShell 报错的指针行（`+` + 一串空格 + `~`）看着像两行——数据与排版都是一行（按原始字节、DOM 坐标、像素行三方核对过）。要不要指定字体是观感取舍，没有动。
+- 几十 MB 输出下 64KB 待送上限的实际表现没有压测。
+- `task stream` 仍只支持 PowerShell 命令，Linux Agent 用不了。
+
 ## [未发布] — 2026-12-18 第三轮加固：控制台注入 / 注册字段 / 安装脚本 / 传输完整性 / 路径策略 / 定时任务 / CLI / 流式任务（测试 642 → 720）
 
 v5.0.0 之后对此前没有深审过的面做的一轮缺陷清查：Agent、CLI、Go SDK、Relay 里鉴权链之外的模块、Web 控制台、安装脚本。做法不变——**每一条都先用测试复现（红）再修（绿）**。合入与发版时机由所有者决定。

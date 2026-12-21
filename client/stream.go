@@ -47,6 +47,14 @@ const maxSSELineBytes = 64 << 20
 // 用法:
 //
 //	c.StreamExec(ctx, taskReq, func(event string, data json.RawMessage) {
+//	    var p struct {
+//	        Step    string `json:"step"`
+//	        Message string `json:"message"`
+//	    }
+//	    if event == "task_progress" && json.Unmarshal(data, &p) == nil && p.Step == proto.StepStdout {
+//	        os.Stdout.WriteString(p.Message) // stdout 的一块原样字节(实时输出)
+//	        return
+//	    }
 //	    if event == "task_progress" {
 //	        fmt.Println("进度:", string(data))
 //	    }
@@ -59,6 +67,11 @@ const maxSSELineBytes = 64 << 20
 //
 // 流以 task_result 结束时返回结果与 nil;以 error / timeout / task_queued 事件结束、或在
 // 结果之前断开时返回 (nil, 具体错误);ctx 取消返回 ctx.Err()。
+//
+// task_progress 里 step 为 proto.StepStdout 的那一类是 stdout 的一块原样字节(powershell /
+// script 任务在执行期间陆续到达,含换行、可能切在行中间),不是人类可读的进度文案——把进度
+// 打给人看的调用方要认出它:要么原样输出,要么跳过。链路跟不上时块会丢最旧的,结果里的
+// stdout 始终完整。
 //
 // 2026-12-17 重写读取循环。此前的实现有三个缺陷:
 //   - 流在 task_result 之前结束时按字节读把 EOF 当成空行、又对空行无限继续,
