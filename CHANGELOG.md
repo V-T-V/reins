@@ -2,6 +2,60 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-22 分片传输：远端操作按平台选方言、路径按字面量；Linux Agent 上 50MB 以上的文件传不了（测试 831 → 844）
+
+第四轮第四批，接 #21。对象是 `file upload / download` 在文件超过 50MB 时在目标机上做的四件事：查已传分片、合并、查大小、查哈希——上一节「发现但没动」里量过，它们全是 powershell 任务，Linux Agent 一律拒收。做法与前几批相同：每条先用测试复现（红）再修（绿），脚本按 Agent 执行器的同一种调用方式真实执行（PowerShell `-EncodedCommand`、`sh <临时文件>`——Linux 门禁上是 dash），最后在真实的 Windows Agent（可执行文件按正式名 `reins-agent.exe` 部署，当前目录不是 workspace）与真实的 Linux Agent（WSL2 Ubuntu 24.04，当前目录同样不是 workspace）上各用 60MB 的文件把分片上传、断点续传、分片下载跑一遍。
+
+### 修复
+
+- **Linux Agent 上分片上传传不了**。查已传分片、合并都是 powershell 任务；合并任务被 Relay 拒收（「agent … 不支持任务类型 powershell」），这个错被当成「可重试」，整文件重试 2 轮——每轮的「查已传分片」同样被拒、于是把整个文件重传一遍——最后退出码 1，分片留在 Agent 上。现在四件远端操作都有 sh 版，按目标 Agent 的平台选方言（macOS 同样走 sh——PowerShell 执行器只在 Windows 的 Agent 上注册；平台查不到时两种都试、两个原因都报）。相对路径时 sh 版在目标机上找 Agent 的 workspace：本任务的 sh 是 Agent 直接起的，沿父进程链看 `/proc/<进程>/exe`（隔着一层包装 shell 也找得到），读它旁边 `config.json` 的 workspace，没有配置就按 exe 目录下的 workspace；都找不到退回当前目录。真实 Linux Agent（Agent 的当前目录不是 workspace）：60MB、6 片，一次成功，远端操作是 2 个 script 任务（列分片 + 合并）、powershell 任务 0 个。
+- **Linux Agent 上分片下载与整文件 SHA256 校验从来不会发生**。查大小是 powershell 任务，失败后一声不响退回整文件下载；查哈希同理，失败后「跳过校验」。现在 Linux 上超过 50MB 的下载走分片下载并校验（真实 Linux Agent，60MB：远端操作 2 个 script 任务〔查大小 + 查哈希〕，SHA256 一致）。查不到大小时不再一声不响：说一声为什么没走分片，再按整文件下载、由 Agent 给出真实结果——查不到不等于不存在（相对路径靠目标机上的 workspace 探测，探不到时也算没查到）。
+- **路径原样拼进单引号；`Test-Path` 用的是位置参数**。合并脚本里 `$base = '<路径>'`，远端路径带单引号即整段语法错；`Test-Path $part`（位置参数 = `-Path`，认通配符）——本机实测对照：带方括号的目录里**真实存在**的文件，位置参数的 `Test-Path` 返回 False，`-LiteralPath` 才是 True（Windows PowerShell 5.1 与 7.6.11 都如此），所以这种目录下的分片全被判成不存在、合并报 `MERGE_FAIL parts=0/N`。现在路径一律 `psQuote` / `shQuote`，存在性与取属性一律 `-LiteralPath`，列目录是 `Get-ChildItem -LiteralPath <目录> -Filter <基名.ftpart*>`，清理分片用 `Remove-Item -LiteralPath`（修前 `-Path`，路径带方括号时分片删不掉）。
+- **查大小 / 查哈希对绝对路径也 `Join-Path $ws`**（2026-09-16 那次只修了列分片与合并）：`Join-Path $ws 'C:\…'` 在 PowerShell 5.1 拼出「目录\C:\…」，绝对路径的大文件永远查不到 → 永远整文件下载、不校验。现在绝对路径就是它自己；合并脚本也改成「目录与文件名各一个字面量、只经 `Join-Path $partsDir` 拼」。
+- **合并失败的原因被吞，还被当成可重试**。合并任务失败时只报「合并完成但未获取到 SHA256, raw result: {…}」——不看任务成败、不带 stdout / stderr 里的原因；失败（分片不全、Relay 拒收）一律当成可重试、整文件重传。现在分三类：远端脚本自己报的 `MERGE_FAIL <原因>`（分片不全报 `parts=2/6`、一片都没有报找过的目录、写不了 / 算不了哈希报异常原文）与 Relay 拒收任务是**结构性失败**，不重试、当场带原因退出；网络 / 超时才重试（分片还在目标机上，重试那一轮断点续传）。
+- **合并到一半失败会在目标位置留下半个文件**。修前直接往目标文件写；现在先写 `<目标>.merging`、写完再改名顶替，失败时删掉临时文件、已有的分片不动。
+- **平台查不到（Agent 不在线）时分片上传照传不误**：6 片全传上去、在合并那一步才失败。现在一开始就报错，一个字节都不传。
+- **哈希 / 大小的解析放得太宽**。合并输出里 `MERGE_OK ` 后面的任意文本、查哈希输出里任何 64 个字符的行都当成 SHA256（算出「校验不一致」，或把垃圾当远端哈希报给用户）；查大小只认大于 0 的数。现在只认单独一行的 `MERGE_OK <64 位小写十六进制>` 与同形式的哈希行；0 字节也是合法大小；是个目录时明说。
+- **查已传分片失败不出声**：现在打印原因，这一轮全量上传（Linux Agent 上修前每一轮重试都是这样，却看不出来）。
+- 顺带：PowerShell 侧 workspace 探测的进程名加上 `agent`（开发构建的默认名）；sh 版算 SHA256 时有哪个工具用哪个（`sha256sum` / `shasum` / `openssl`——macOS 默认只有 `shasum`），一个都没有时合并报 `MERGE_FAIL no sha256 tool …`、不动分片。
+
+### 变更（升级须知）
+
+- 分片上传在合并这一步失败时：Relay 拒收或远端报 `MERGE_FAIL` 不再整文件重试（修前重试 2 轮、每轮重传一遍），直接失败并带原因。
+- Linux / macOS Agent 上超过 50MB 的 `file download` 现在走分片下载 + 整文件 SHA256 校验（修前是整文件下载、不校验）；目标机上没有 `sha256sum` / `shasum` / `openssl` 时查哈希失败 → 提示「下载完成后不做整文件校验」，分片下载照做。
+- 平台查不到时分片上传直接报错（修前会传完再失败）。
+- 查大小 / 查哈希 / 列分片 / 合并的任务失败或超时现在如实报告（退出码 2 / 3），不再是「无法解析文件大小」。
+- macOS 没有实测（没有机器）：方言选择与 sh 脚本走的是 Linux 的同一套代码，`shasum` 分支在 Git Bash 与 WSL 上真跑过。
+
+### 发现但没动（留所有者 / 下一批）
+
+- **分片下载的大小以 CLI 探测到的为准**：相对路径时 CLI 在目标机上探测 workspace 来查大小，分片下载却由 Agent 按它自己的 workspace 取。sh 版沿父进程链找，先找到的就是执行这次任务的 Agent，不会认错；PowerShell 版按进程名列出所有 Agent 的 workspace，同一台机器上跑着多个 Agent、各自的 workspace 里恰好有同名文件时可能认错——探到的比真实的大，最后一片大小不符、下载失败；探到的小，下载到的是被截短的真实文件，靠整文件 SHA256 校验拦住（目标机上算不了哈希时拦不住）。要根治得让 Agent 在传输协议里报告文件大小，是协议改动，没做。
+- 上传到 workspace 里不存在的子目录（`reins file upload … a/b/c.bin`）不会自动建目录（Agent 的上传执行器不建父目录）——沿用原样。
+- 其余命令的旧参数解析（exec / deploy / diagnose / multi_agent / rescue / update / power / monitor / file / sysinfo / workflow）与 `deploy_init` / `rescue` 里剩下的几处 PowerShell 路径——下一批。
+
+### 验证
+
+- 单元 / 集成（新 13 测，全在 cmd/reins）：
+  - 假 Relay（记录每个下发的任务）：`TestRemoteFileProbesMatchTheAgentDialect`（Linux / macOS → script、Windows → powershell）、`TestChunkRemoteCommandsTreatPathsAsLiterals`、`TestRemoteFileProbesParseStrictly`、`TestRelayRejectionIsNotRetried`、`TestChunkedUploadStopsWhenPlatformUnknown`——这 5 个在未修代码上红；`TestMergeFailureClassifiesHonestly`（三类失败各自的措辞与「可不可重试」）、`TestExtractSHAFromOutputIsStrict`、`TestParseRemoteProbeOutput`。
+  - 真实执行（PowerShell 5.1，`-EncodedCommand` + stdout / stderr 分开收）：`TestChunkMergePSRealExecution`（5 项）、`TestChunkListStatShaPSRealExecution`（5 项，含对照：位置参数的 `Test-Path` 对带方括号目录里真实存在的文件返回 False）。
+  - 真实执行（sh，`sh <临时文件>`；Windows 门禁上是 Git Bash，Linux 门禁上是 dash）：`TestChunkMergeShRealExecution`（5 项）、`TestChunkListStatShaShRealExecution`（4 项）、`TestChunkShaToolFallbacksShRealExecution`（sha256sum / shasum / openssl 三种工具各真跑一遍 + 一个都没有时的失败）、`TestChunkWorkspaceProbeShFollowsParentChain`（仅 Linux：用例进程充当「Agent」，在测试程序旁边放 config.json；直接子进程 / 隔着一层包装 shell / 探测目标文件本身 / 都不含时退回当前目录）。
+  - 变异守护：把脚本逐个改回「想当然的写法」8 种（绝对路径的分片目录取当前目录、列目录不加 `-LiteralPath`、`Test-Path` 用位置参数、sh 的通配符也加进引号、sh 的绝对路径也在 `$ws` 里找、去掉 `.part` 兜底、清理用 `-Path`、父进程链只看一层），真实执行用例 8/8 全红（最后一种只在 Linux 上跑，拿到 WSL 里杀）。
+  - 旧用例 `TestBuildMergeCommandAbsPSExecution` 并入 `TestChunkMergePSRealExecution`（改用与 Agent 同一种调用方式）。
+- 端到端（真实 Relay + 真实 Agent + 真实 CLI，只打回环；部署目录、Agent 的当前目录、绝对路径的目标目录都带单引号 / 方括号 / 空格 / 中文）：
+  - Windows Agent（`reins-agent.exe`，当前目录不是 workspace）15 项全过：相对路径 / 绝对路径的分片上传（SHA256 一致、分片与 `.merging` 清干净、没有整文件重试）、目标机已有 5/6 片时跳过 5 片、相对路径 / 绝对路径的分片下载（SHA256 一致、本地分片清干净）、不存在的文件如实失败、小文件不受影响、Agent 收到的远端操作任务 powershell 12 个 / script 0 个。
+  - Linux Agent（WSL2 Ubuntu 24.04，脚本经 dash，当前目录不是 workspace）18 项全过：同样的清单 +「每次上传的远端操作 script=2、powershell=0」「整文件传上去的大文件（旁边没有分片）也能分片下载」「全程 14 个任务全是 script」。
+  - 修前的表现留了证据（同机同文件，本地 `D:\Temp\reins-r3\repro-chunk.txt`）：3 轮各重传 57MB、分片留在 Agent 上、下载报「文件不存在」。红证据、端到端脚本与结果留在本地（仓库外的 `D:\Temp\reins-r3\`：`b2-red.txt`、`tools\e2e-chunked-wt.mjs`、`tools\e2e-chunk-linux.sh`、`e2e-chunk-win-run*.txt`、`e2e-chunk-linux-run*.txt`）。
+- 门禁（数字见 AGENTS「指标」）：测试 831 → 844；Windows 832 PASS + 3 SKIP，Linux 822 PASS + 7 SKIP；golangci-lint 0；`-race` 0 数据竞争；六平台交叉编译；`check-docs.sh` 过。
+- 没量的：macOS Agent；busybox（Alpine）上的 sh 版（`sed` / `cut` / `wc` / `mv` 都是 busybox 有的，`ps -o ppid=` 那个分支只在没有 `/proc` 的环境才走）；同一台机器上多个 Agent 共用相对路径名的情形。
+
+### 这一批的方法教训
+
+- ★**读代码逮到三处、真实执行又逮到两处**：第一版写完先通读，逮到合并脚本把绝对路径的 `$dst` 拼成了相对当前目录的路径、sh 列分片把通配符一起加了引号（永远列不出分片）、sh 的绝对路径在空的 `$ws` 里找；真实执行测试又逮到两处测试自己的错（Linux 上把 Windows 的反斜杠路径喂给了 sh、探测落空那条的比较对象写错）。新写的远端脚本在跑之前，先对着「绝对路径 / 相对路径 × 两种方言」把四个出口（第一个分片、目标文件、目录、清理）各走一遍。
+- ★**变异守护才说得清「这些用例守的是什么」**：真实执行用例全绿只说明「这一版能跑」；把八处写法逐个改回去、每一处都有用例变红，才知道哪条断言在守哪一行。只在 Linux 上跑的用例，它的变异体要拿到 WSL 里再杀一次（在 Windows 上是「存活」的假象）。
+- ★**写脚本之前先问「目标机一定有这个命令吗」**：`sha256sum` 在 Linux 上是标配、macOS 上默认没有（只有 `shasum`）——第一版 sh 合并脚本在 macOS 上会直接 `MERGE_FAIL sha256sum not available`。回退链（sha256sum → shasum → openssl）的每一支都放进真实执行用例里跑。
+- **端到端要让探测「只能靠对的路」**：Agent 的当前目录故意不是 workspace——探测要是没找到 Agent、退回当前目录，用例就会红；Agent 的可执行文件按正式名部署，PowerShell 侧按进程名的探测才真的被走到。
+- **端到端里的路径要落在被测系统的约束之内**：Agent 的文件路径策略默认只允许 workspace 与 exe 目录（`allow_all_roots` 的口径见上一节），绝对路径的用例要把目标目录放在 exe 目录之下。
+
 ## [未发布] — 2026-12-22 net / find / config：目标校验、路径按字面量、双方言；PowerShell 路径带方括号时「不存在」被吞（测试 815 → 831）
 
 第四轮第三批，接 #18 / #19 / #20。对象是 CLI 里最后三组还把用户输入原样拼进远端命令的命令：`net`（主机 / 端口 / 状态）、`find`（目录 / 路径 / 模式）、`config get / backup / diff`（路径）。做法与前几批相同：每条先用测试复现（红）再修（绿），脚本按 Agent 执行器的同一种调用方式真实执行（PowerShell `-EncodedCommand`、`sh <临时文件>`——Linux 门禁上是 dash），最后在真实的 Windows Agent 与真实的 Linux Agent（WSL2 Ubuntu 24.04，systemd）上各跑一遍端到端。做的过程中量出一个 Windows PowerShell 自身的行为（「不存在」不报错），已经上线的 `config backup` 也中招，一并修在本节。
@@ -42,7 +96,6 @@
 - 单元 / 集成（新 16 测，全在 cmd/reins）：
   - 假 Relay（记录每个下发的任务）：`TestNetValidatesTargetsBeforeDispatching`（10 种非法目标 × 两个平台，都不下发）、`TestNetCommandsMatchTheAgentDialect`、`TestNetCheckAcceptsBracketedIPv6`、`TestNetCheckHostnameGoesToTheResolver`、`TestNetTriesBothDialectsWhenPlatformUnknown`、`TestFindCommandsTreatPathsAsLiterals`、`TestFindDefaultsFollowThePlatform`、`TestFindRejectsControlCharactersInPaths`、`TestConfigCommandsTreatPathsAsLiterals`。其中 8 个在未修代码上红。
   - 真实执行（PowerShell，`-EncodedCommand` + stdout / stderr 分开收）：`TestFindPSRealExecution`（11 项，含对照：同一个带方括号的目录用 `-Path` 查，`Measure-Object` 数出 0）、`TestConfigGetDiffPSRealExecution`（6 项）、`TestNetPSRealExecution`（7 项，只打回环与文档专用网段）。
-  - 真实执行（PowerShell，`-EncodedCommand` + stdout / stderr 分开收）：`TestFindPSRealExecution`（12 项，含对照：同一个带方括号的目录用 `-Path` 查，`Measure-Object` 数出 0）、`TestConfigGetDiffPSRealExecution`（6 项）、`TestNetPSRealExecution`（7 项，只打回环与文档专用网段）。
   - 真实执行（sh，`sh <临时文件>`；Windows 门禁上是 Git Bash，Linux 门禁上是 dash）：`TestFindShRealExecution`（11 项）、`TestConfigShRealExecution`（8 项）、`TestNetShRealExecution`（3 ~ 8 项，Linux 上多跑 ping / 不通的 ping / dns / ports / trace）。
   - `TestBracketPathsDoNotHideMissingTargetsPS`：带方括号的缺失路径下 `find stat` / `config backup` / `sync` 列目录必须失败，不生成 `.bak`；开头的对照先确认这台机器的 PowerShell 确实静默成功（别的版本会报错的话整条跳过）。未修代码上 4 处红：`find stat` 退出 0、`config backup` 打印「backed-up」×2、列目录对文件退出 0。
 - 端到端（真实 Relay + 真实 Agent + 真实 CLI，只打回环，测试目录名带单引号 / 方括号 / 空格 / 中文）：
