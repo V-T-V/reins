@@ -304,8 +304,26 @@ func (b *EventBus) Broadcast(ev Event) {
 		case ch <- ev:
 		default:
 			atomic.AddInt64(&b.dropped, 1)
-			log.Printf("[eventbus] 订阅者队列满，丢弃事件 %s", ev.Kind)
+			logDropThrottled(ev.Kind)
 		}
+	}
+}
+
+// dropLogInterval 「队列满丢弃」日志的最小间隔(unix 毫秒)。丢弃本身逐个计数;
+// 日志只负责让人看得见有这回事——stdout 实时块让 task_progress 从偶发变成每秒数帧,
+// 一个休眠标签页的队列一满,每个被丢的块都记一行就是刷屏。
+const dropLogInterval = int64(10 * time.Second / time.Millisecond)
+
+var lastDropLog atomic.Int64
+
+func logDropThrottled(kind string) {
+	now := time.Now().UnixMilli()
+	last := lastDropLog.Load()
+	if now-last < dropLogInterval {
+		return
+	}
+	if lastDropLog.CompareAndSwap(last, now) {
+		log.Printf("[eventbus] 订阅者队列满，丢弃事件 %s", kind)
 	}
 }
 
