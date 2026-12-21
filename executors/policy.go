@@ -100,12 +100,9 @@ func (p FilePolicy) Check(path string) error {
 	}
 	absLower := strings.ToLower(abs)
 
-	// 黑名单:绝对路径或片段命中即拒绝(文本层,快速)
-	for _, d := range p.DeniedPaths {
-		dLower := strings.ToLower(d)
-		if strings.Contains(absLower, dLower) {
-			return fmt.Errorf("路径 %s 命中禁止清单(含 %s)", path, d)
-		}
+	// 黑名单:系统目录在路径边界上做前缀匹配,敏感文件按片段匹配(文本层,快速)
+	if err := p.checkDenied(absLower, path, ""); err != nil {
+		return err
 	}
 
 	// P0-S4:解析符号链接到真实路径,再过一遍黑名单与白名单。
@@ -116,13 +113,39 @@ func (p FilePolicy) Check(path string) error {
 	if err != nil {
 		return fmt.Errorf("路径 %s 解析失败: %w", path, err)
 	}
-	for _, d := range p.DeniedPaths {
-		dLower := strings.ToLower(d)
-		if strings.Contains(strings.ToLower(real), dLower) {
-			return fmt.Errorf("路径 %s 经符号链接解析到 %s,命中禁止清单(含 %s)", path, real, d)
-		}
+	if err := p.checkDenied(strings.ToLower(real), path, real); err != nil {
+		return err
 	}
 	return p.checkRoots(real, path)
+}
+
+// checkDenied 报告规范化的绝对路径(小写)是否命中黑名单;via 非空时说明是经符号链接解析后的真实路径。
+func (p FilePolicy) checkDenied(absLower, path, via string) error {
+	for _, d := range p.DeniedPaths {
+		if deniedHit(absLower, strings.ToLower(d)) {
+			if via != "" {
+				return fmt.Errorf("路径 %s 经符号链接解析到 %s,命中禁止清单(含 %s)", path, via, d)
+			}
+			return fmt.Errorf("路径 %s 命中禁止清单(含 %s)", path, d)
+		}
+	}
+	return nil
+}
+
+// deniedHit 报告路径是否命中一条黑名单条目。绝对路径条目(系统目录:/bin、C:\Windows\System32)只在
+// 路径边界上匹配——此前一律子串匹配,路径里只要有一段以这些名字开头就拒:~/bin、/srv/data/bin、
+// /opt/etc-tools、/home/root-work 整棵子树都传不了文件(真实 Linux Agent 的端到端里撞到)。
+// 片段条目(.ssh、id_rsa)仍然是子串匹配。
+func deniedHit(pathLower, deniedLower string) bool {
+	isDir := strings.HasPrefix(deniedLower, "/") || strings.Contains(deniedLower, `:\`)
+	if !isDir {
+		return strings.Contains(pathLower, deniedLower)
+	}
+	if !strings.HasPrefix(pathLower, deniedLower) {
+		return false
+	}
+	rest := pathLower[len(deniedLower):]
+	return rest == "" || rest[0] == '/' || rest[0] == '\\'
 }
 
 // resolveExisting 把 abs 里已存在的最长前缀解析到真实路径(符号链接 / junction 全部展开),
