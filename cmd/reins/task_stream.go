@@ -271,6 +271,7 @@ type streamPrinter struct {
 	summary  *os.File       // 结果摘要的去处
 	match    *regexp.Regexp // 非 nil:只打印匹配的行
 	line     strings.Builder
+	clixml   strings.Builder // 收到一半的 PowerShell CLIXML 块(攒到收尾再清理)
 	midLine  bool
 	streamed strings.Builder // 收到的 stdout 块原样记下(与结果比对,决定结果里还要不要重复)
 }
@@ -297,12 +298,43 @@ func (p *streamPrinter) stdoutChunk(chunk string) {
 	p.line.WriteString(text)
 }
 
-// raw 原样写到 stdout。
+// raw 原样写到 stdout。PowerShell 的 CLIXML 块(进度 / 报错的序列化,结果里由 filterCLIXML
+// 清理)攒到块收尾再写:块会切在几块 stdout 中间,边到边打会打出半截 XML。
 func (p *streamPrinter) raw(s string) {
-	if s != "" {
-		_, _ = os.Stdout.WriteString(s)
-		p.midLine = !strings.HasSuffix(s, "\n")
+	if s == "" {
+		return
 	}
+	if p.clixml.Len() > 0 {
+		p.clixml.WriteString(s)
+		if !strings.Contains(s, "</Objs>") {
+			return
+		}
+		s = filterCLIXML(p.clixml.String())
+		p.clixml.Reset()
+	}
+	for {
+		i := strings.Index(s, clixmlHeader)
+		if i < 0 {
+			break
+		}
+		p.write(s[:i])
+		p.clixml.WriteString(s[i:])
+		if !strings.Contains(s[i:], "</Objs>") {
+			return
+		}
+		s = filterCLIXML(s[i:])
+		p.clixml.Reset()
+	}
+	p.write(s)
+}
+
+// write 真正往 stdout 写,并记下最后一块有没有以换行结尾。
+func (p *streamPrinter) write(s string) {
+	if s == "" {
+		return
+	}
+	_, _ = os.Stdout.WriteString(s)
+	p.midLine = !strings.HasSuffix(s, "\n")
 }
 
 // stdoutLine 往 stdout 写一整行(进度行):先把上一块留下的半行收掉。
@@ -317,8 +349,14 @@ func (p *streamPrinter) note(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, format+"\n", a...)
 }
 
-// endPartial 过滤模式下把最后一行(没有换行结尾的)也过一遍;再把 stdout 的半行收掉。
+// endPartial 先把没收到一半的 CLIXML 块清理掉(进程结束 / 输出被截断时块没有收尾,已收到的
+// 报错行照样还原);过滤模式下把最后一行(没有换行结尾的)也过一遍;再把 stdout 的半行收掉。
 func (p *streamPrinter) endPartial() {
+	if p.clixml.Len() > 0 {
+		text := filterCLIXML(p.clixml.String())
+		p.clixml.Reset()
+		p.write(text)
+	}
 	if p.match != nil && p.line.Len() > 0 {
 		tail := p.line.String()
 		p.line.Reset()
@@ -341,8 +379,8 @@ func (p *streamPrinter) result(r *proto.TaskResult, fullyStreamed bool) {
 	if !fullyStreamed && r.Stdout != "" {
 		fmt.Fprintf(w, "--- stdout ---\n%s\n", filterCLIXML(r.Stdout))
 	}
-	if r.Stderr != "" {
-		fmt.Fprintf(w, "--- stderr ---\n%s\n", filterCLIXML(r.Stderr))
+	if stderr := filterCLIXML(r.Stderr); stderr != "" {
+		fmt.Fprintf(w, "--- stderr ---\n%s\n", stderr)
 	}
 	if r.Error != "" {
 		fmt.Fprintf(w, "错误: %s\n", r.Error)

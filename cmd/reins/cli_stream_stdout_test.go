@@ -376,6 +376,60 @@ func TestTaskStreamPartialLineThenSummary(t *testing.T) {
 	}
 }
 
+// TestTaskStreamCleansCLIXMLInLiveOutput PowerShell 把进度 / 报错序列化成 CLIXML 块放在 stdout,
+// 块会切在几块里:实时打印不能打出半截 XML;进度对象丢掉,报错行还原(与结果里的清理同一套规则)。
+func TestTaskStreamCleansCLIXMLInLiveOutput(t *testing.T) {
+	withCacheDir(t)
+	chunks := []string{"line-1\n", "#< CLIXML\r\n<Objs><Obj S=\"pro", "gress\" /></Obj><S S=\"Error\">something failed</S", "></Objs>\nafter\n"}
+	lines := make([]string, 0, len(chunks)+2)
+	lines = append(lines, sseSubmitted)
+	for _, c := range chunks {
+		lines = append(lines, sseProgress("s1", "stdout", c))
+	}
+	lines = append(lines, sseResult(map[string]any{"task_id": "s1", "success": true, "exit_code": 0, "stdout": strings.Join(chunks, "")}))
+	fr := sseRelay(t, lines...)
+	var err error
+	out := captureStdout(t, func() { err = taskStream(fr.cfg(), []string{"-a", "a1", "-c", "x"}) })
+	if err != nil {
+		t.Fatalf("taskStream: %v", err)
+	}
+	if want := "line-1\nsomething failed\nafter\n\n=== 结果 ===\n成功: true  退出码: 0  耗时: 0ms\n"; out != want {
+		t.Fatalf("实时输出里的 CLIXML 块应清理而不是原样打出:\n got=%q\nwant=%q", out, want)
+	}
+}
+
+// TestTaskStreamFlushesUnclosedCLIXML 块没有收尾(进程被杀 / 输出被截断):已收到的报错行照样打出来。
+func TestTaskStreamFlushesUnclosedCLIXML(t *testing.T) {
+	withCacheDir(t)
+	tail := "#< CLIXML\r\n<Objs><S S=\"Error\">tail-err"
+	fr := sseRelay(t, sseSubmitted,
+		sseProgress("s1", "stdout", "a\n"),
+		sseProgress("s1", "stdout", tail),
+		sseResult(map[string]any{"task_id": "s1", "success": true, "exit_code": 0, "stdout": "a\n" + tail}))
+	var err error
+	out := captureStdout(t, func() { err = taskStream(fr.cfg(), []string{"-a", "a1", "-c", "x"}) })
+	if err != nil {
+		t.Fatalf("taskStream: %v", err)
+	}
+	if want := "a\ntail-err\n\n=== 结果 ===\n成功: true  退出码: 0  耗时: 0ms\n"; out != want {
+		t.Fatalf("没收尾的 CLIXML 块在结束时应还原出已收到的报错行:\n got=%q\nwant=%q", out, want)
+	}
+}
+
+// TestTaskStreamNoEmptyStderrSection stderr 只有空白时不打「--- stderr ---」空段落。
+func TestTaskStreamNoEmptyStderrSection(t *testing.T) {
+	withCacheDir(t)
+	fr := sseRelay(t, sseSubmitted, sseResult(map[string]any{"task_id": "s1", "success": true, "exit_code": 0, "stdout": "ok", "stderr": "\r\n"}))
+	var err error
+	out := captureStdout(t, func() { err = taskStream(fr.cfg(), []string{"-a", "a1", "-c", "x"}) })
+	if err != nil {
+		t.Fatalf("taskStream: %v", err)
+	}
+	if strings.Contains(out, "--- stderr ---") || !strings.Contains(out, "ok") {
+		t.Fatalf("空白 stderr 不该打出空段落: %q", out)
+	}
+}
+
 // TestEndedByTimeLimit 「到时长上限被结束」的判定:新 Agent 如实报超时文案;旧版 Windows Agent
 // 把超时记成 exit 1,只能按时间认——结果在时长上限前后才回来的失败才算。
 func TestEndedByTimeLimit(t *testing.T) {
