@@ -1209,9 +1209,15 @@ func fileDownload(cfg config, args []string) error {
 
 	// O3:管道模式(stdout)不分片(无法切片写 stdout);非管道大文件走分片
 	if localPath != "-" {
-		// 先查远端文件大小(powershell 任务)
+		// 先查远端文件大小(按 Agent 平台选方言)。查不到不等于文件不存在——相对路径靠目标机上的
+		// workspace 探测,探不到时也算没查到——所以照旧走整文件下载,由 Agent 那头给出真实结果;
+		// 这里只把「为什么没走分片」说出来(修前一声不响:Linux Agent 上大文件从来不分片)。
 		if sz, err := remoteFileSize(cfg, agentID, remotePath); err == nil && sz > chunkThreshold {
 			return fileDownloadChunked(cfg, agentID, remotePath, localPath, sz)
+		} else if errors.Is(err, errRemoteNotFound) {
+			fmt.Fprintf(os.Stderr, "⚠️  远端没查到 %s(相对路径按 Agent 的 workspace 探测,探不到时也算没查到),不分片、按整文件下载\n", remotePath)
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  查询远端文件大小失败(%v),不分片、按整文件下载\n", err)
 		}
 	}
 

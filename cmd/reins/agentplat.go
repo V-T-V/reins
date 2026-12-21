@@ -146,15 +146,16 @@ func runOpsScript(cfg config, agentID, script string, timeout int) (string, erro
 	return res.Stdout, err
 }
 
-// runOpsDialect 按目标 Agent 的平台选方言:Linux 走 sh 脚本,Windows 走 PowerShell。
+// runOpsDialect 按目标 Agent 的平台选方言:Windows 走 PowerShell,其余(Linux / macOS)走 sh 脚本——
+// PowerShell 执行器只在 Windows 的 Agent 上注册,别的平台发 powershell 任务只会被拒。
 // 平台查不到(Agent 不在线 / 未知)时两种都试——旧的盲发行为,两个都失败时把两个原因都报出来。
 func runOpsDialect(cfg config, agentID, psCmd, shScript string, timeout int) (string, error) {
 	osName := agentOS(cfg, agentID)
-	if strings.HasPrefix(osName, "linux") {
-		return runOpsScript(cfg, agentID, shScript, timeout)
+	if strings.HasPrefix(osName, "windows") {
+		return runOpsTask(cfg, agentID, psCmd, timeout)
 	}
 	if osName != "" {
-		return runOpsTask(cfg, agentID, psCmd, timeout)
+		return runOpsScript(cfg, agentID, shScript, timeout)
 	}
 	out, errPS := runOpsTask(cfg, agentID, psCmd, timeout)
 	if errPS == nil {
