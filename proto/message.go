@@ -262,13 +262,18 @@ type TaskResult struct {
 	Error    string          `json:"error,omitempty"`
 }
 
-// TaskProgress 长任务（browse/guiclick）的流式进度。
+// TaskProgress 长任务的流式进度。
 type TaskProgress struct {
 	TaskID  string `json:"task_id"`
 	Step    string `json:"step"`    // 当前步骤标识
-	Message string `json:"message"` // 人类可读描述
+	Message string `json:"message"` // 人类可读描述;Step == StepStdout 时是 stdout 的一块原样字节
 	Percent int    `json:"percent"` // 0-100
 }
+
+// StepStdout TaskProgress.Step 的约定值:实时输出。powershell / script 任务的 stdout 分块外送,
+// Message 是原样字节(含换行、可能切在行中间,Percent 恒为 0),不是人类可读的进度文案。
+// 执行器产生(executors)、Agent 原样上报、Relay 原样转发、CLI 原样打印。
+const StepStdout = "stdout"
 
 // --- 各任务类型的 Payload ---
 
