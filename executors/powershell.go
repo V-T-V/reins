@@ -54,26 +54,7 @@ func (e *PowerShellExecutor) Exec(ctx context.Context, payload []byte, _ Progres
 	cmd.Stderr = &stderr
 
 	err := runManaged(ctx, cmd)
-	result := proto.TaskResult{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		result.ExitCode = exitErr.ExitCode()
-		result.Success = false
-		result.Error = "exit " + exitErr.Error()
-	} else if err != nil {
-		result.Success = false
-		if ctx.Err() != nil {
-			result.Error = "超时或取消"
-		} else {
-			result.Error = err.Error()
-		}
-	} else {
-		result.ExitCode = 0
-		result.Success = true
-	}
-	return result
+	return exitResult(ctx, stdout.String(), stderr.String(), err)
 }
 
 // encodePowerShellCommand 把命令文本编码为 PowerShell -EncodedCommand 格式

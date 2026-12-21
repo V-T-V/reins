@@ -108,24 +108,6 @@ func (e *ScriptExecutor) Exec(ctx context.Context, payload []byte, _ ProgressFun
 	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 
 	err = runManaged(ctx, cmd)
-	result := proto.TaskResult{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		result.ExitCode = exitErr.ExitCode()
-		result.Success = false
-		result.Error = "exit " + exitErr.Error()
-	} else if err != nil {
-		result.Success = false
-		if ctx.Err() != nil {
-			result.Error = "超时或取消"
-		} else {
-			result.Error = err.Error()
-		}
-	} else {
-		result.Success = true
-	}
 	_ = filepath.Base(tmpPath) // tmpPath 仅用于日志
-	return result
+	return exitResult(ctx, stdout.String(), stderr.String(), err)
 }
