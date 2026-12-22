@@ -409,7 +409,7 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("agent %s 不在线", body.AgentID)))
 		return
 	}
-	taskID := "scriptrun-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "scriptrun-" + fmt.Sprint(uniqueNano())
 	payload, _ := json.Marshal(proto.ScriptTask{Lang: lang, Content: content})
 	// 脚本库运行与 POST /api/tasks 的 script 类型过同一道命令策略——此前脚本库是策略旁路,
 	// Relay 侧的 allow-only 模式对它不生效。
@@ -428,7 +428,11 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 	}
 	if r.store != nil {
 		now := time.Now().UnixMilli()
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
+		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			log.Printf("[task] 脚本库运行 %s 落盘失败: %v", taskID, err)
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
+			return
+		}
 	}
 	if err := r.dispatchTask(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("下发失败: %w", err)))

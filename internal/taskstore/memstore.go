@@ -43,6 +43,18 @@ func (s *MemoryStore) SaveTask(t StoredTask) error {
 	return nil
 }
 
+// CreateTask 与 Store 同语义:ID 已存在返回 ErrTaskExists,不覆盖。
+func (s *MemoryStore) CreateTask(t StoredTask) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.tasks[t.Request.TaskID]; exists {
+		return ErrTaskExists
+	}
+	cp := t
+	s.tasks[t.Request.TaskID] = &cp
+	return nil
+}
+
 func (s *MemoryStore) GetTask(taskID string) (*StoredTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

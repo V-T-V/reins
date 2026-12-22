@@ -16,7 +16,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -108,6 +110,9 @@ func snapshotDir(agentID string) (string, error) {
 	return filepath.Join(base, "reins", "snapshots", safe), nil
 }
 
+// snapshotClock 是自动快照名取时间的地方(测试里钉住)。
+var snapshotClock = time.Now
+
 // snapshotTake 采集并保存快照。
 func snapshotTake(cfg config, args []string) error {
 	a, err := parseArgs(&cfg, args, "-a", "--name")
@@ -119,8 +124,9 @@ func snapshotTake(cfg config, args []string) error {
 		return fmt.Errorf("用法: reins snapshot take -a <agent> [--name baseline]")
 	}
 	name := a.Get("--name")
-	if name == "" {
-		name = "snap-" + time.Now().Format("20060102-150405")
+	fresh := name == "" // 自动名字:不覆盖已有的快照
+	if fresh {
+		name = "snap-" + snapshotClock().Format("20060102-150405")
 	}
 	if err := validSnapshotName(name); err != nil {
 		return err
@@ -139,7 +145,8 @@ func snapshotTake(cfg config, args []string) error {
 	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
 		return fmt.Errorf("远端返回的不是快照 JSON: %v\n%s", err, stdout)
 	}
-	path, err := saveSnapshot(agentID, name, stdout)
+	// 自动名字撞上已有快照时会换下一个(…-2、-3 …):下面打印的与之后比较用的都是最终落盘的名字
+	name, path, err := saveSnapshot(agentID, name, stdout, fresh)
 	if err != nil {
 		return err
 	}
@@ -158,20 +165,60 @@ func snapshotTake(cfg config, args []string) error {
 	return nil
 }
 
-// saveSnapshot 把快照 JSON 写进 Agent 的快照目录(同名覆盖),返回路径。
-func saveSnapshot(agentID, name, data string) (string, error) {
+// saveSnapshot 把快照 JSON 写进 Agent 的快照目录,返回最终用的名字与路径。
+// 显式指定的名字同名覆盖(「重新采一份覆盖旧的」);自动名字(fresh)不覆盖已有的快照——同一秒里再采一次
+// 得到 snap-…-2、-3 …,落盘用「不存在才创建」,两个 CLI 进程同时采也不会落到同一个文件。
+// 此前自动名字精确到秒,同一秒里的第二次采集把前一份盖掉,命令照常回「已保存」。
+func saveSnapshot(agentID, name, data string, fresh bool) (string, string, error) {
 	dir, err := snapshotDir(agentID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("创建快照目录失败: %w", err)
+		return "", "", fmt.Errorf("创建快照目录失败: %w", err)
 	}
-	path := filepath.Join(dir, name+".json")
-	if err := os.WriteFile(path, []byte(strings.TrimSpace(data)+"\n"), 0o644); err != nil {
-		return "", fmt.Errorf("写快照失败: %w", err)
+	body := []byte(strings.TrimSpace(data) + "\n")
+	for n := 1; ; n++ {
+		candidate := name
+		if n > 1 {
+			if n > snapshotNameTries {
+				return "", "", fmt.Errorf("快照名 %s 撞名的太多(%d 个)", name, snapshotNameTries)
+			}
+			candidate = fmt.Sprintf("%s-%d", name, n)
+		}
+		path := filepath.Join(dir, candidate+".json")
+		if !fresh {
+			if err := os.WriteFile(path, body, 0o644); err != nil {
+				return "", "", fmt.Errorf("写快照失败: %w", err)
+			}
+			return candidate, path, nil
+		}
+		err := writeNewFile(path, body)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("写快照失败: %w", err)
+		}
+		return candidate, path, nil
 	}
-	return path, nil
+}
+
+// snapshotNameTries 是自动快照名撞名后最多试多少个序号。
+const snapshotNameTries = 10000
+
+// writeNewFile 写一个新文件:已经存在就回 fs.ErrExist、不动它。
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
 
 // snapshotList 列出某个 Agent 已保存的快照。

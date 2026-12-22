@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 修前:take 只打印不保存(「已安装软件」恒为 0),list 指着一个永远为空的目录,
@@ -131,5 +132,102 @@ func TestSnapshotShDoesNotListItsOwnPipeline(t *testing.T) {
 		if p == "ps" || p == "sort" || p == "paste" {
 			t.Errorf("进程列表里不该有采集脚本自己的 %s(前几项 %v)", p, procs[:min(8, len(procs))])
 		}
+	}
+}
+
+// pinSnapshotClock 把自动快照名用的时钟钉在某一秒(收尾恢复)。
+func pinSnapshotClock(t *testing.T, sec time.Time) {
+	t.Helper()
+	saved := snapshotClock
+	snapshotClock = func() time.Time { return sec }
+	t.Cleanup(func() { snapshotClock = saved })
+}
+
+func snapshotFiles(t *testing.T, agentID string) map[string]string {
+	t.Helper()
+	dir, err := snapshotDir(agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[e.Name()] = string(data)
+	}
+	return out
+}
+
+// TestSnapshotAutoNameDoesNotOverwriteAnEarlierSnapshot 不带 --name 连续采三次:三份快照都在,各自的内容没被覆盖。
+//
+// 修前:自动名字是「snap-<日期>-<时分秒>」,同一秒里的第二次采集同名覆盖——前一份没了,命令照常回「已保存」。
+func TestSnapshotAutoNameDoesNotOverwriteAnEarlierSnapshot(t *testing.T) {
+	withCacheDir(t)
+	prefix := `{"services":"a","ports":"80","processes":"p","users":"u","installed":"x","hostname":"H","os":"W",`
+	replies := []opsReply{opsOK(prefix + `"ts":"T1"}`), opsOK(prefix + `"ts":"T2"}`), opsOK(prefix + `"ts":"T3"}`)}
+	fr, _ := opsRelay(t, "windows/amd64", replies...)
+	cfg := fr.cfg()
+	pinSnapshotClock(t, time.Date(2026, 1, 2, 15, 4, 5, 0, time.Local))
+
+	outs := make([]string, len(replies))
+	for i := range replies {
+		var err error
+		outs[i] = captureStdout(t, func() { err = cmdSnapshot(cfg, []string{"take", "-a", "a1"}) })
+		if err != nil {
+			t.Fatalf("第 %d 次采集不该报错: %v", i+1, err)
+		}
+	}
+	names := []string{"snap-20260102-150405", "snap-20260102-150405-2", "snap-20260102-150405-3"}
+	marks := []string{`"ts":"T1"`, `"ts":"T2"`, `"ts":"T3"`}
+	for i, name := range names {
+		if !strings.Contains(outs[i], "系统快照: "+name) {
+			t.Fatalf("同一秒里的三次采集:名字应是时间戳、撞名后接序号,第 %d 次应是 %s\n%s", i+1, name, outs[i])
+		}
+	}
+
+	files := snapshotFiles(t, "a1")
+	if len(files) != len(names) {
+		t.Fatalf("应有 %d 份快照,实际 %d 份: %v", len(names), len(files), files)
+	}
+	for i, name := range names {
+		if !strings.Contains(files[name+".json"], marks[i]) {
+			t.Fatalf("%s 的内容应是第 %d 次采的(%s): %v", name, i+1, marks[i], files)
+		}
+	}
+	var err error
+	out := captureStdout(t, func() { err = cmdSnapshot(cfg, []string{"list", "-a", "a1"}) })
+	if err != nil || !strings.Contains(out, names[2]) {
+		t.Fatalf("list 应列出三份: err=%v\n%s", err, out)
+	}
+}
+
+// TestSnapshotExplicitNameStillOverwrites 显式 --name 同名覆盖是既有行为(「重新采一份覆盖旧的」),不变。
+func TestSnapshotExplicitNameStillOverwrites(t *testing.T) {
+	withCacheDir(t)
+	before := `{"services":"a","ports":"80","processes":"p","users":"u","installed":"x","hostname":"H","os":"W","ts":"T1"}`
+	after := `{"services":"a","ports":"80","processes":"p","users":"u","installed":"x","hostname":"H","os":"W","ts":"T2"}`
+	fr, _ := opsRelay(t, "windows/amd64", opsOK(before), opsOK(after))
+	cfg := fr.cfg()
+
+	for i := 0; i < 2; i++ {
+		if err := cmdSnapshot(cfg, []string{"take", "-a", "a1", "--name", "baseline"}); err != nil {
+			t.Fatalf("第 %d 次采集不该报错: %v", i+1, err)
+		}
+	}
+	files := snapshotFiles(t, "a1")
+	if len(files) != 1 {
+		t.Fatalf("显式同名应只有一份,实际 %d 份: %v", len(files), files)
+	}
+	if !strings.Contains(files["baseline.json"], `"ts":"T2"`) {
+		t.Fatalf("显式同名应以后一次为准: %v", files)
 	}
 }

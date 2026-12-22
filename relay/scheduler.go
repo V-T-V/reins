@@ -62,6 +62,9 @@ func (s *Scheduler) Stop() {
 // errCronRuleExists 规则 ID 已存在(HTTP 层映射成 409)。
 var errCronRuleExists = errors.New("规则 ID 已存在")
 
+// beforeCronRuleSaved 在新建规则拿锁之前调用(测试里把并发的两个提交卡在「都要建」之后;生产里是 nil)。
+var beforeCronRuleSaved func(ruleID string)
+
 // AddRule 新增定时规则并持久化 + 调度。ID 已存在一律拒绝(要改规则请先删除再建)。
 //
 // 2026-12-17 复查修掉三处:
@@ -70,6 +73,9 @@ var errCronRuleExists = errors.New("规则 ID 已存在")
 //   - ID 重复不查、按 ID 直接覆盖:别的租户用同一个 ID 提交就替换掉人家的定时任务,
 //     而且旧 cron 条目不摘、新的再加一条,同一规则每次到点触发两遍;
 //   - cron 表达式非法时规则照样落库并返回成功,只是永不触发(错误只进日志)。
+//
+// 2026-12-22:查重与落盘并进同一个写事务(CreateCronRule)、整个过程持锁——此前「先查再存」不在锁里、
+// 落盘是无条件覆盖,并发的同 ID 提交全部过查重、后写的把先写的覆盖掉,而且两条都登记进 cron 引擎。
 //
 // CreatedAt<0 是「创建为禁用」的标记(CLI --disabled / REST 显式 enabled:false);
 // 其余新规则默认启用。
@@ -83,23 +89,34 @@ func (s *Scheduler) AddRule(rule CronRule) error {
 	if _, err := cron.ParseStandard(rule.CronExpr); err != nil {
 		return fmt.Errorf("cron 表达式无效: %w", err)
 	}
-	if existing := s.loadRuleByID(rule.ID); existing != nil {
-		return fmt.Errorf("%w: %s", errCronRuleExists, rule.ID)
+	if beforeCronRuleSaved != nil {
+		beforeCronRuleSaved(rule.ID)
 	}
 	rule.Enabled = rule.CreatedAt >= 0
 	rule.CreatedAt = time.Now().UnixMilli()
 
-	// 持久化
-	if err := s.saveRule(rule); err != nil {
-		return fmt.Errorf("持久化失败: %w", err)
-	}
-	// 调度
+	// 查重与落盘在同一个写事务里(ID 已存在就报 errCronRuleExists);锁住调度器是为了 cron 条目与 entryMap
+	// 的登记不与别的 AddRule / RemoveRule 交错。
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.createRule(rule); err != nil {
+		if errors.Is(err, ErrCronRuleExists) {
+			return fmt.Errorf("%w: %s", errCronRuleExists, rule.ID)
+		}
+		return fmt.Errorf("持久化失败: %w", err)
+	}
 	s.schedule(rule)
 	log.Printf("[scheduler] 新增规则 %s: %s → agent=%s type=%s enabled=%v",
 		rule.ID, rule.CronExpr, rule.AgentID, rule.TaskType, rule.Enabled)
 	return nil
+}
+
+// createRule 新建规则:落盘是「不存在才建」。没有 store(不持久化)时无从查重,规则只登记在内存里。
+func (s *Scheduler) createRule(rule CronRule) error {
+	if s.store == nil {
+		return nil
+	}
+	return s.store.CreateCronRule(rule)
 }
 
 // RemoveRule 删除规则。
@@ -158,7 +175,8 @@ func (s *Scheduler) executeRule(rule CronRule) {
 
 	// 生成任务请求
 	task := proto.TaskRequest{
-		TaskID:  "cron-" + rule.ID + "-" + time.Now().Format("150405"),
+		// 任务 ID 带纳秒戳:此前是「时分秒」——同一秒里触发两次(间隔型规则跑久了必然撞上)ID 相同,后一次覆盖前一次的记录
+		TaskID:  "cron-" + rule.ID + "-" + fmt.Sprint(uniqueNano()),
 		Type:    rule.TaskType,
 		AgentID: rule.AgentID,
 		Payload: rule.Payload,
@@ -168,14 +186,18 @@ func (s *Scheduler) executeRule(rule CronRule) {
 	// 持久化任务(复用 store;2026 租户加固:继承规则的租户)
 	if s.store != nil {
 		now := time.Now().UnixMilli()
-		s.store.SaveTask(StoredTask{
+		// 新建:ID 已存在时不覆盖(此前落盘出错被丢掉)
+		if err := s.store.CreateTask(StoredTask{
 			Request:   task,
 			Status:    StatusPending,
 			CreatedAt: now, // P1-C5 修复:填充时间戳
 			UpdatedAt: now, // 否则 reaper 误判超时秒数立即回收
 			Submitted: "cron:" + rule.ID,
 			Tenant:    rule.Tenant,
-		})
+		}); err != nil {
+			log.Printf("[scheduler] 规则 %s 的任务 %s 落盘失败: %v", rule.ID, task.TaskID, err)
+			return
+		}
 	}
 
 	// 审计

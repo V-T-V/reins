@@ -11,11 +11,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"time"
 
+	"github.com/V-T-V/reins/internal/taskstore"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -117,7 +119,11 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			Submitted: id.auditLabel(),
 			Tenant:    id.Tenant,
 		}
-		if err := r.store.SaveTask(queued); err != nil {
+		if err := r.store.CreateTask(queued); err != nil { // 新建不覆盖:与 POST /api/tasks 同
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("缓存离线任务失败: %w", err)))
 			return
 		}
@@ -150,6 +156,17 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if r.store != nil {
+		now := time.Now().UnixMilli()
+		// 新建走 CreateTask(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来
+		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
+			log.Printf("[task] 持久化失败(继续投递): %v", err)
+		}
+	}
 	metrics.Inc("submitted")
 	if r.audit != nil {
 		r.audit.Log(AuditEntry{
@@ -161,10 +178,6 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			Detail:   summarizePayload(task.Type, task.Payload),
 			Tenant:   id.Tenant,
 		})
-	}
-	if r.store != nil {
-		now := time.Now().UnixMilli()
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
 	}
 
 	// 先订阅再投递:Agent 可能在投递后的几毫秒内就回结果,晚订阅会错过终态事件

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/V-T-V/reins/internal/taskstore"
+	"github.com/V-T-V/reins/internal/uniq"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -318,7 +320,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, aid := range agentIDs {
-		taskID := "batch-" + body.Type + "-" + aid + "-" + fmt.Sprint(time.Now().UnixNano()) + "-" + randSuffix(4)
+		taskID := "batch-" + body.Type + "-" + aid + "-" + fmt.Sprint(uniqueNano()) + "-" + randSuffix(4)
 		task := proto.TaskRequest{
 			TaskID:  taskID,
 			Type:    body.Type,
@@ -326,10 +328,15 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 			Payload: body.Payload,
 			Timeout: body.Timeout,
 		}
-		metrics.Inc("submitted")
 		if r.store != nil {
-			r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: time.Now().UnixMilli(), Submitted: id.auditLabel(), Tenant: id.Tenant})
+			// 新建:ID 已存在时不覆盖(uniqueNano + 随机后缀之后实际上撞不了)。建不出来就不投、不记提交、不写审计——
+			// 此前 SaveTask 的错误被丢掉:任务照样往下投,审计里也记一笔「已提交」。
+			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: time.Now().UnixMilli(), Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+				log.Printf("[task] 批量任务落盘失败,跳过 %s: %v", aid, err)
+				continue
+			}
 		}
+		metrics.Inc("submitted")
 		wg.Add(1)
 		go func(agentID, tid string, t proto.TaskRequest) {
 			defer wg.Done()
@@ -676,7 +683,13 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 			Submitted: id.auditLabel(),
 			Tenant:    id.Tenant,
 		}
-		if err := r.store.SaveTask(queued); err != nil {
+		// 新建走 CreateTask:前面那次查重与这里的写入之间没有互斥,并发的同 ID 提交会全部过查重——
+		// CreateTask 在同一个写事务里「不存在才建」
+		if err := r.store.CreateTask(queued); err != nil {
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("缓存离线任务失败: %w", err)))
 			return
 		}
@@ -703,21 +716,8 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// C9 审计：记录任务提交(2026 租户加固:记 Operator/Tenant)
-	metrics.Inc("submitted")
-	if r.audit != nil {
-		r.audit.Log(AuditEntry{
-			Event:    "task_submitted",
-			AgentID:  task.AgentID,
-			TaskID:   task.TaskID,
-			Type:     task.Type,
-			Operator: id.auditLabel(),
-			Detail:   summarizePayload(task.Type, task.Payload),
-			Tenant:   id.Tenant,
-		})
-	}
-
-	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）
+	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）。新建走 CreateTask——前面那次查重与这里的写入之间
+	// 没有互斥,并发的同 ID 提交会全部过查重;CreateTask 在同一个写事务里「不存在才建」。
 	now := time.Now().UnixMilli()
 	stored := StoredTask{
 		Request:   task,
@@ -729,9 +729,27 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		Tenant:    id.Tenant,
 	}
 	if r.store != nil {
-		if err := r.store.SaveTask(stored); err != nil {
+		if err := r.store.CreateTask(stored); err != nil {
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
 			log.Printf("[task] 持久化失败(继续投递): %v", err)
 		}
+	}
+
+	// C9 审计：记录任务提交(2026 租户加固:记 Operator/Tenant)——建成了才记
+	metrics.Inc("submitted")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{
+			Event:    "task_submitted",
+			AgentID:  task.AgentID,
+			TaskID:   task.TaskID,
+			Type:     task.Type,
+			Operator: id.auditLabel(),
+			Detail:   summarizePayload(task.Type, task.Payload),
+			Tenant:   id.Tenant,
+		})
 	}
 
 	// S3 修复:能力感知路由——校验 Agent 是否支持该任务类型(在投递前,不管在线否)
@@ -1048,10 +1066,21 @@ func errMap(err error) map[string]any {
 }
 
 // randSuffix 生成 n 字符的十六进制随机后缀,用于 taskID 去重。
+// uniqueNano 任务 ID 里的「纳秒戳」:进程内严格递增(uniq.Nano)。做成变量是为了测试能换成不动的时钟。
+var uniqueNano = uniq.Nano
+
 func randSuffix(n int) string {
+	// 此前是「连续调 n 次 time.Now()、各取 4 个位」:名字叫随机,其实是时钟位——Windows 上连续调用拿到
+	// 同一个值,「随机后缀」每次都一样。现在用系统随机源;读不到时退化为 uniqueNano 的低位(仍不重复)。
 	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		for i := range b {
+			b[i] = "0123456789abcdef"[byte(uniqueNano()>>(uint(i)*4))&0xf]
+		}
+		return string(b)
+	}
 	for i := range b {
-		b[i] = "0123456789abcdef"[time.Now().UnixNano()>>uint((i+1)*4)&0xf]
+		b[i] = "0123456789abcdef"[b[i]&0xf]
 	}
 	return string(b)
 }
@@ -1363,7 +1392,9 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 	// 生成 ID;调用方给了 ID 就必须是安全的——它进 URL 路径(DELETE /api/crons/{id})与 bbolt 键,
 	// 带斜杠 / 空白的 ID 建出来就删不掉
 	if rule.ID == "" {
-		rule.ID = "cron-" + fmt.Sprint(time.Now().UnixMilli())
+		// 纳秒戳(uniqueNano):此前是毫秒戳——Windows 上系统时间隔一阵才走一格,脚本连着建规则会拿到同一个 ID,
+		// 第二条被当成「规则 ID 已存在」回 409(调用方根本没给 ID)
+		rule.ID = "cron-" + fmt.Sprint(uniqueNano())
 	} else if !validCronRuleID(rule.ID) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("规则 ID 只能由字母、数字、. _ - 组成,最长 64 个字符")))
 		return
@@ -1460,7 +1491,9 @@ func (r *Relay) handleShellOpen(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("agent %s 不在线", body.AgentID)))
 		return
 	}
-	sessionID := "shell-" + fmt.Sprint(time.Now().UnixNano())
+	// 纳秒戳(uniqueNano):此前是裸 time.Now——Windows 上同时打开的两个会话会拿到同一个 ID,Agent 侧与
+	// Relay 的会话表按 ID 认会话,两个终端的输出会串到一起
+	sessionID := "shell-" + fmt.Sprint(uniqueNano())
 	open := proto.ShellOpen{
 		SessionID: sessionID, Cols: body.Cols, Rows: body.Rows, Shell: body.Shell,
 	}
@@ -1643,8 +1676,10 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("sha256 必须是 64 位十六进制")))
 		return
 	}
+	// 调用方没给 transfer_id:纳秒戳(uniqueNano)。此前是裸 time.Now——Windows 上同时发起的两次上传会拿到
+	// 同一个 ID,Relay 与 Agent 都按它登记通道 / 落盘分片,两次上传的分片混进同一个文件
 	if transferID == "" {
-		transferID = "xfer-" + fmt.Sprint(time.Now().UnixNano())
+		transferID = "xfer-" + fmt.Sprint(uniqueNano())
 	}
 
 	conn := r.agents.Conn(agentID)
@@ -1817,8 +1852,9 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	if !r.requireAgentAccess(w, id, agentID) {
 		return
 	}
+	// 调用方没给 transfer_id:纳秒戳(uniqueNano),理由同上传
 	if transferID == "" {
-		transferID = "xfer-" + fmt.Sprint(time.Now().UnixNano())
+		transferID = "xfer-" + fmt.Sprint(uniqueNano())
 	}
 
 	conn := r.agents.Conn(agentID)

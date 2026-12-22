@@ -186,7 +186,8 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	dagID := fmt.Sprintf("dag-%d-%s", time.Now().UnixNano(), randSuffix(4))
+	// 纳秒戳(uniqueNano):撞号时后一个编排顶掉前一个的状态快照(同批量作业)
+	dagID := fmt.Sprintf("dag-%d-%s", uniqueNano(), randSuffix(4))
 	td := &trackedDAG{id: dagID, name: body.Name, createdAt: time.Now(), done: make(chan struct{}), tenant: id.Tenant, owner: id.auditLabel()}
 	// 快照视图节点(按 ID 字典序)与执行闭包共享同一份 dagNodeStatus。
 	statuses := make(map[string]*dagNodeStatus, len(body.Nodes))
@@ -289,7 +290,12 @@ func (r *Relay) executeDAGNode(ctx context.Context, td *trackedDAG, sn *dagSubmi
 		task := proto.TaskRequest{TaskID: taskID, Type: sn.Type, AgentID: aid, Payload: sn.Payload, Timeout: sn.Timeout}
 		now := time.Now().UnixMilli()
 		if r.store != nil {
-			_ = r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: td.owner, Tenant: td.tenant})
+			// 新建:ID 已存在时不覆盖;落盘失败就不投(此前错误被丢掉,投出去的任务可能没有记录)
+			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: td.owner, Tenant: td.tenant}); err != nil {
+				log.Printf("[dag] %s/%s 的任务 %s 落盘失败: %v", td.id, sn.ID, taskID, err)
+				failed = append(failed, fmt.Sprintf("%s: 任务落盘失败: %v", aid, err))
+				continue
+			}
 		}
 		conn := r.agents.Conn(aid)
 		if conn == nil {
