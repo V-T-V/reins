@@ -2,6 +2,36 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-23 任务存储关闭：关库与并发读写是数据竞争、关库不等正在进行的读写（测试 963 → 966）
+
+第五轮第四批，接 #26。对象是 `internal/taskstore.Store`（Relay 的任务库，bbolt）的关闭路径——上一批写存储用例时在竞态检测下撞上过一次，这一批把它查清。做法与前几批相同：先有红用例再修。用例是真 bbolt 文件：第一条要在竞态检测下跑（CI 的 Linux `-race`）才看得出修前的样子，第二条靠接缝在哪个平台上都能确定地验，第三条是行为锁定。
+
+### 修复
+
+- **任务存储关闭时与正在进行的读写是数据竞争，而且关库不等它们返回**。`Store` 里只有 4 个写方法与 `Close` 持同一把互斥锁，其余 20 个方法不加锁读 `s.db`；`Close` 持锁把 `s.db` 置成 nil。三件事：读与写并发是数据竞争（竞态检测下报——每个不持锁的方法各报一次，20 个）；「检查 `s.db` 非 nil → `Close` 把它置成 nil → 调 `s.db.View`」会空指针 panic；`Close` 不等正在跑的读写返回——库在读写进行中被关掉。现在 `Store` 的锁换成读写锁：除了 `Close`，每个方法在用 `s.db` 的整个期间持读锁，`Close` 持写锁等它们都返回再关库。写方法原来持的也是这把锁——它们之间不需要互斥（bbolt 自己把写事务串行、`Batch` 自己合批），所以一律改成读锁：写之间不再排队。关闭之后的行为没变（读方法按 P2-7 回空值，其余报 `ErrStoreClosed`）。
+
+### 变更（升级须知）
+
+- `Store.Close()` 现在要等正在进行的读写返回才关库：一次读写最长多久，Close 就最长等多久（读写都是一次 bbolt 事务的时长，`Store` 的方法里没有在事务中间等外部事件的地方）。Relay 关闭时因此最多多等一个在途事务的时间。
+- 任务写入之间不再在 `Store` 这一层排队（改由 bbolt 自己串行）；对调用方不可见。
+- 上一批两条「读事务刚结束 store 被关」的用例改成关底层的 bbolt 库：`Store.Close` 现在要等读方法返回，而接缝正是在读方法里被调用的——走 `Store.Close` 会自己等自己。它们验的仍是「解析在读事务里做完」。
+
+### 发现但没动（留所有者）
+
+- 按「同类写法」把全仓扫了一遍（有 `Close`、且别的并发方法读同一个字段的）：Relay 的审计日志（`closed` 标记有单独的读写锁，第四轮修的）、Agent 的会话录制器（关库不改字段，对已关闭文件的写只是报错）、内存版任务库（每个方法都持锁，`Close` 是空操作）——没有同样的写法。
+- 其余各项见上一节，不变。
+
+### 验证
+
+- 单元（新增 3 个测试函数，都在 `internal/taskstore/close_race_test.go`；全仓 963 → 966）：
+  - `TestStoreCloseRacingWithEveryOperation`：Store 的 24 个公开操作每个单独一轮——8 个协程不停地只调它，另一个协程把 Store 关掉：不 panic；关了之后这个操作如实说「关了」（优雅降级的 7 个回空值，其余报 `ErrStoreClosed`）。
+  - `TestCloseWaitsForInFlightRead`：接缝把一次 `GetTask` 卡在「读事务已结束、还没返回」上——这期间 `Close` 不该返回；读取一返回，`Close` 才返回；之后读取优雅回空。
+  - `TestStoreOperationsAfterCloseReportClosed`：不带并发的行为锁定——关闭之后哪些方法报错、哪些回空值；重复关闭无事；公开操作登记了 24 个（新加方法要登记）。
+  - 修前证据：竞态检测下（Linux）`TestStoreCloseRacingWithEveryOperation` 恰好 20 个子用例红、20 份 `WARNING: DATA RACE`（写都是 `Store.Close` 的 `s.db = nil`，读是各个不持锁的方法），持锁的 4 个写方法的子用例是绿的；`TestCloseWaitsForInFlightRead` 在 Windows 与 Linux 上都红（「读取还没返回，Close 不该先返回」——不需要竞态检测）。行为锁定那条修前修后都绿。
+  - 变异守护 7 处：4 个方法各去掉读锁（`GetTask` / `ListTasksByStatus` / `UpdateTaskStatus` / `SaveTask`）、`Close` 改成读锁（两处：拿并发用例和接缝用例各杀一次）、`Close` 完全不持锁——在 Linux 竞态检测下全部杀死（前 5 处连跑两遍都是）；其中靠接缝用例的 2 处在 Windows 上（不带竞态检测）也杀死。上一批「事务外解析」的 2 个变异体（N43 / N44）在改过的关库用例上仍然杀死。
+- 门禁：Windows 与 Linux 两套测试全绿（Linux `go test -race`，0 数据竞争）、golangci-lint 0、6 个平台交叉编译、文档计数门禁。
+- 没有另做真机端到端：对象是 Relay 进程内的存储层，用例是真 bbolt 文件。
+
 ## [未发布] — 2026-12-23 任务 ID：同 ID 并发提交互相覆盖、Relay / CLI 自己生成的 ID 撞号、时钟生成的版本号 / 规则 / 快照名撞了静默覆盖（测试 930 → 963）
 
 第五轮第三批，接 #25（12-22 开工，23 收尾）。上一批在基线日志里看到「一个任务 ID 被下发了 58 次」，这一批把任务 ID 从头到尾查了一遍：调用方指定的 `task_id` 并发重复提交会怎样、Relay 与 CLI 自己生成的 ID 会不会撞。做完之后按「拿时钟当 ID / 名字」把全仓再扫一遍，又找到三类同类的：cron 规则的自动 ID 与新建、更新仓库的自动版本号、CLI 的自动快照名，外加六个用裸时钟戳的 ID（`task run` 的任务 ID、批量 / DAG 作业 ID、shell 会话 ID、上传 / 下载的兜底 `transfer_id`）。做法与前几批相同：每条先用测试复现（红）再修（绿）。对象都在 Relay / CLI 进程内，用例是真 Relay + 真 WebSocket + 真 bbolt / 真文件系统；这一批没有另做真机端到端。
