@@ -332,6 +332,7 @@ func logDropThrottled(kind string) {
 type Relay struct {
 	cfg        Config
 	agents     *Registry
+	backlog    *backlogTable // 被 Agent 拒收的任务的补投调度(可为 nil:方法都不做事)
 	console    *EventBus
 	store      TaskStore      // 任务持久化(R2/F1),可为 nil(关闭持久化)
 	ca         *ca.CA         // 内置 CA(C7 身份认证),可为 nil(关闭 mTLS)
@@ -363,6 +364,7 @@ func NewRelay(cfg Config) *Relay {
 	r := &Relay{
 		cfg:     cfg,
 		agents:  NewRegistry(),
+		backlog: newBacklogTable(),
 		console: NewEventBus(),
 		policy:  DefaultCommandPolicy(),
 		tenants: NewTenantManager(), // 默认内存版;有 store 时由 WithTenants 替换为持久化版
@@ -613,6 +615,7 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 	cleanup := func() {
 		if agentID != "" {
 			if r.agents.Unregister(agentID, wc) {
+				r.backlog.forget(agentID)
 				r.console.Broadcast(Event{
 					Kind:    proto.TypeAgentOffline,
 					AgentID: agentID,
@@ -712,6 +715,7 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			// 事件流与日志——见 sanitizeRegister
 			sanitizeRegister(&reg)
 			was := r.agents.Register(reg, wc)
+			r.backlog.reset(agentID)
 			// 注册表条目的租户以绑定为准:全局 admin 注册一个租户 Agent 的 ID 时,归属仍是
 			// 该租户(此前条目租户取连接租户,admin 连接一上来租户就被锁在自己的 Agent 之外)。
 			if t, ok := r.pinnedTenant(agentID); ok && t != wc.tenant {
@@ -760,8 +764,10 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			}
 
 		case proto.TypeTaskNack:
-			// D4：任务拒绝（Agent pool 满/无法执行），回退 pending 等重投
-			// D5：UpdateTaskStatus 自带终态校验
+			// D4：任务拒绝（Agent 工作池满 / 无法执行），回退 pending——之后由 backlog 调度补投
+			// (Agent 每结束一个任务补投一个;没有结束信号时按退避探测;Agent 重连时全量补投)。
+			// 修前回退之后就没人管了:只有 Agent 重连才补投,不重连就一直卡在 pending。
+			// D5：终态校验在 NackToPending 里
 			var nack proto.TaskNack
 			if err := env.Decode(&nack); err == nil && r.store != nil {
 				if !r.taskBelongsTo(agentID, nack.TaskID) {
@@ -769,10 +775,20 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 					continue
 				}
 				metrics.Inc("nacked") // D7
-				if err := r.store.UpdateTaskStatus(nack.TaskID, StatusPending); err == nil {
-					log.Printf("[task] 收到 NACK task=%s reason=%s，回退 pending",
-						nack.TaskID, nack.Reason)
+				// 拒收是背压不是投递失败:退回 pending 的同时把这次投递记的次数退回去
+				moved, err := r.store.NackToPending(nack.TaskID)
+				if err != nil {
+					log.Printf("[task] 收到 NACK task=%s reason=%s,但没能回退: %v", nack.TaskID, nack.Reason, err)
+					continue
 				}
+				if !moved {
+					continue // 已经是 pending(重复的拒收帧 / reaper 已经回退过)
+				}
+				log.Printf("[task] 收到 NACK task=%s reason=%s，回退 pending",
+					nack.TaskID, nack.Reason)
+				r.agents.DecInFlight(agentID) // 这一个不在途了
+				r.backlog.poolFull(agentID, func() { r.retryPending(agentID) })
+				r.pumpPending(agentID)
 			}
 
 		case proto.TypeTaskResult:
@@ -951,10 +967,12 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 		r.rejectForeignTaskFrame(agentID, "task_result", res.TaskID)
 		return
 	}
-	resultTenant := "" // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
+	resultTenant := ""    // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
+	leftInFlight := false // 这条结果让一个在途任务离场了(在途计数要减)
 	if r.store != nil {
 		if t, _ := r.store.GetTask(res.TaskID); t != nil {
 			resultTenant = t.Tenant
+			leftInFlight = inFlightStatus(t.Status)
 		}
 	}
 	if r.store != nil {
@@ -964,12 +982,16 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 		if res.Success {
 			newStatus = StatusCompleted
 		}
+		// 只有这次转换真的成了才减在途:任务已被取消 / 已被 reaper 回退的到这里已是别的状态,
+		// 那条路径已经减过——两边都减会把在途算少
 		if err := r.store.UpdateTaskStatus(res.TaskID, newStatus); err == nil {
 			if res.Success {
 				metrics.Inc("completed") // D7
 			} else {
 				metrics.Inc("failed")
 			}
+		} else {
+			leftInFlight = false
 		}
 	}
 	// C9 审计：记录任务结果
@@ -992,6 +1014,15 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 		Payload: env.Payload,
 		TS:      time.Now().UnixMilli(),
 	})
+
+	// 这一个不在途了(在途计数只在任务离开 dispatched / acknowledged 时减:已取消 / 已被 reaper
+	// 回退的到这里已经减过——修前完成的任务永远算在途,SelectBestAgent 的评分被历史累计带偏)。
+	// 空出来的位置留给被拒的任务:Agent 池满时退回 pending 的任务靠这个信号补投。
+	if leftInFlight {
+		r.agents.DecInFlight(agentID)
+	}
+	r.backlog.slotFreed(agentID)
+	r.pumpIfRefused(agentID)
 }
 
 // handleConsoleWS 处理控制台的 WS 连接（P0 控制台用 SSE+REST，此端点预留兼容）。

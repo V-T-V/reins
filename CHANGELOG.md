@@ -2,6 +2,52 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-22 Relay 调度：工作池满之后 pending 的任务没人补投、投递次数记两次、在途计数只增不减（测试 900 → 930）
+
+第五轮第二批，接 #24。上一批的端到端顺带取证的 Relay 调度缺陷，在这一批修：Agent 同时执行的任务数有上限（`max_concurrent_tasks`，默认 4），池满时 Agent 回 NACK（`pool_full`），Relay 把任务回退 pending——之后就没有人管了。做法与前几批相同：每条先用测试复现（红）再修（绿），最后在真实 Relay + 真实 Windows Agent 与 WSL 里的真实 Linux Agent 上各跑一遍（SDK 走仓库外的探针程序）。
+
+### 修复
+
+- **工作池满之后 pending 的任务没人补投**。修前补投只发生在 Agent **重连**时（`dispatchPendingTasks`），reaper 只扫 dispatched / acknowledged。真实 Relay + 真实 Agent 实测（两个平台一致）：60 个并发下发，Windows 上 52 个、Linux 上 48 个一直卡在 pending，直到调用方超时（约 100 秒）；4 个 8 秒的长任务加 1 个短任务，短任务卡 78 秒后超时。CLI 的 `exec` / `task batch`、SDK、MCP、控制台连发都会撞到。现在 Relay 给每台 Agent 记一份「被拒」状态（`relay/backlog.go`）：Agent 每结束一个任务（结果 / 取消）就空出一个位置，立刻补投一个；没有任何结束信号时按退避探测——间隔 1 秒起、连续被拒翻倍、封顶 30 秒；Agent 重连时照旧全量补投；它名下没有待补的任务时退出被拒状态。不在被拒状态时结果不触发补投（任务在提交的那条路径上直接下发，不和提交者抢同一条刚存下的任务）。
+- **每次投递 Attempt 被记两次**（`MaxTaskAttempts = 5` 实际只允许投 3 次）。`CASDispatchToPending` 已经把 pending → dispatched 与 Attempt +1 一步记好，下发之后又存了一份 dispatched 快照、再 +1。现在 CAS 之后不再回写。
+- **下发之后的回写会盖掉先到的回帧**。Agent 的 ACK / NACK / result 可以快到赶在那份回写之前：任务已被拒收（回退 pending）或已被取消，又被改回 dispatched——被拒的任务要等 reaper 超时才重投，已取消的任务看起来还在跑。和上一条同一个根因，同上修。
+- **拒收会烧掉投递次数**。NACK 走的是 `UpdateTaskStatus(pending)`，只改状态不退次数：等空位的任务每被拒一次就少一次机会，第 5 次之后被 `dispatchTask` 判成「达到最大投递次数」转 failed（真实 Relay 上实测连续被拒的任务 Attempt 2 → 4 → 6）。现在走 `NackToPending`（bbolt 与内存两个存储实现都实现）：回退 pending 的同时把这次投递记的次数退回去；重复的拒收帧什么都不改。
+- **在途任务计数只增不减**。`dispatchTask` 加一，可任务完成（`onTaskResult`）、被拒（NACK）、取消三条路径都不减，只有 reaper 回退时减；`SelectBestAgent` 的评分里在途数乘 10——每完成一个任务就给这台 Agent 永久加 10 分（用例：跑过几个任务的 Agent 哪怕更闲也选不上）。现在三条路径都减，且只在这次状态转换真的成功时减（结果与取消同时到达只减一次）；加一挪到写帧之前——拒收可以快到赶在收尾之前，先减后加会被钳在 0。
+- **并发投递同一条任务时后到的会报错**：补投 / reaper 重投 / 重连补投刚好抢先，`POST /api/tasks` 回 502「转发任务失败」——任务其实在跑。现在 CAS 失败且任务已在途（dispatched / acknowledged）时视为已投递；已终态的仍然报错。
+- **补投的三处细节**（第一版自己引入、审读 diff 时发现，各有一条红用例）：
+  - 过不了租户中央闸的任务（Agent 被改绑到别的租户之后旧租户留下的 pending）会挡住后面的任务——第一版「一出错、只要任务还是 pending 就停下」把它们每次都排在队首，等于换一种形式把「卡在 pending」带回来。现在挑任务时就滤掉（判据与下发前的检查是同一个函数 `taskPassesGate`），只剩这类任务时退出被拒状态。
+  - 两条补投抢同一条任务（结果触发的 / 探测的 / 取消处理的），输掉的那个把凭据白扔了——空着的位置要等下一个任务结束才有信号。现在凭据还回去接着投下一条。
+  - 补投时帧写不出去（连接不行了）还接着往下写。现在停下等重连，这一条回到 pending、在途减回去，并按退避再探（连接没断干净、也不重连的时候也有人重试）。
+
+### 变更（升级须知）
+
+- 被拒（`pool_full`）的任务现在会自动补投，不再依赖 Agent 重连。**升级重启后 Agent 重连，此前卡在 pending 的任务会被一并下发**（修前重连也是这样）——里面有已经不想执行的旧任务的话，升级前先取消。
+- Attempt 的口径变小：一次投递记一次（修前记两次），被拒的投递不计数。按 Attempt 值做监控 / 告警的要看一眼。
+- `POST /api/tasks` 写帧失败时的错误文案多了前缀「任务帧没写出去: 」（HTTP 状态码不变，仍是 502）。
+- 内部包 `internal/taskstore` 的 `TaskStore` 接口新增 `NackToPending(taskID) (bool, error)`（仓库外实现不了这个接口，不影响外部使用者）。
+- `relay` 包里多了两个测试接缝：包级变量 `dispatchWritten` / `dispatchWrite`（nil = 不起作用）。
+
+### 发现但没动（留所有者 / 下一批）
+
+- **Relay 不知道 Agent 的工作池有多大**（协议里没有这个数）：现在全靠信号（空位 / 被拒 / 退避探测），Agent 重连那一下仍是全量补投、超出的会被拒一轮（之后按位置补）。让 Agent 在注册 / 心跳里带上池大小，才能从一开始就按位置投——协议变更，所有者定。
+- **`POST /api/tasks` 写帧失败时回 502，但任务留在 pending**（任务列表里看得见），补投要等 Agent 重连。要么回 202「已排队」，要么把任务判失败——所有者定。
+- **任务存储关闭时与并发读写有数据竞争**（2026-12-22 竞态检测报的，下一批修）：`Store.Close` 加锁写 `s.db = nil`，各方法不加锁读它——关机时若还有处理 goroutine 在跑会撞上，本批的测试收尾就撞了一次。
+- Agent 的 `TrySubmit` 协程没有 recover（`Submit` 有）：任务处理里 panic 会带崩 Agent。
+- `/api/agents` 不暴露在途任务数。
+- 补投每次列出该 Agent 名下全部 pending 任务再按租户滤：待补任务上万时，每个结果都要扫一遍（毫秒级）；没有做按 Agent 的索引。
+- 上一节列的其余各项不变：`UploadCompressed` / `DownloadDecompressed`、MCP 同步调用 / `reins_power` 无二次确认、macOS 没有实测、按标签批量部署、`update rollback`、`health-check` 的退出码语义、`allow_all_roots` 的口径、控制台 CSP、Agent 子进程 `CREATE_NO_WINDOW`。
+
+### 验证
+
+- 单元 / 集成（新增 30 个测试函数：relay 27、internal/taskstore 3；全仓 900 → 930）：
+  - 调度表（`backlog_table_test.go`，定时器换成假的）7 条：退避翻倍与封顶、凭据只在被拒状态下记、凭据上限、探测给一个凭据、补完 / 重连 / 下线各清什么、nil 表什么都不做、零值会武装真的定时器。
+  - Relay 级（`dispatch_backlog_test.go`，假 Agent 是真 WS 连入的一端）20 条：被拒的任务在有空位之后被补投、没有任何信号也自己重试且不成风暴、连续被拒不耗尽投递次数、一次投递只记一次 Attempt、在途计数回到 0、选最闲的 Agent 不被历史带偏、抢在收尾之前到达的 ACK / NACK / result 不被盖掉（接缝 `dispatchWritten` 把收尾挡住）、并发投递同一条任务后到的视为已投递、取消释放在途 / 给被拒的任务腾位置、重连全量补投、结果不抢刚提交的任务、探测只补一个、在途在写帧之前就加（同一个接缝）、结果与取消同时到达只减一次（存储装饰器排出先后）、过不了闸的任务不挡后面的、输掉竞争不白扔凭据（存储装饰器让两条补投同时拿到清单）、帧没写出去就停下并退避再探（接缝 `dispatchWrite`）、超过最大投递次数的不挡后面的、中央闸判据的 7 种情形。
+  - 存储层（`nack_test.go`）3 条：bbolt 与内存两个实现的拒收回退语义（非终态回退并退次数、已是 pending 不动、终态与不存在报错）、状态索引保持一致。
+  - 修前证据：最终版的测试文件原样放到修前的代码〔e08881a〕上跑——12 条能编译的 Relay 级用例里 10 条红，2 条是覆盖用例（重连全量补投、结果不抢刚提交的任务——修前也是对的）；其余用到新符号，编译不过。第二版补的 4 条用例里 2 条在第一版代码上是红的（过不了闸的挡住后面的、帧写不出去不退避再探），1 条是覆盖用例（超过最大投递次数的不挡后面的）；「输掉竞争不白扔凭据」那条在第一版代码上的红是假的（用例前提写错了），修前证据由变异体 M31 给。
+  - 变异守护：39 处写法逐个改回「想当然的写法」，每一处都有用例变红（Windows 上 39 处；另 3 处在 Linux 上各跑一遍）。
+- 端到端（真实 Relay + 真实 Agent + 仓库外的 SDK 探针；只打回环；不发任何电源操作）：Windows 真 Agent 与 WSL 里的真 Linux Agent（dash）各 12 项——60 个并发下发全部完成且每个任务的 Attempt 都是 1、4 个 8 秒的长任务加 1 个短任务都完成且短任务在长任务让出位置之后几秒内返回、「选最闲的 Agent」照常、全程没有任务被判成「达到最大投递次数」。修前同一套脚本两个平台都是 6 过 / 6 不过（Windows 60 个里完成 8 个、Linux 完成 12 个，其余卡到超时）。
+- 门禁：Windows 与 Linux 两套测试全绿（Linux `go test -race`，0 数据竞争）、golangci-lint 0、6 个平台交叉编译、文档计数门禁。
+
 ## [未发布] — 2026-12-22 Go SDK 与 MCP 服务器：Linux / macOS 的 Agent 上跑不了命令、并发下发撞任务 ID、错误没有原因、上传下载被 60 秒总超时掐断（测试 869 → 900）
 
 第五轮第一批，接 #23。前四轮的对象是 CLI 与 Relay；这一批换到 Go SDK（`github.com/V-T-V/reins/client`）与 MCP 服务器 `reins-mcp`（它就是用这个 SDK 写的）。最要紧的一条：**SDK 的 `RunCommand` / `StreamCommand` / `Sysinfo` 只会发 powershell 任务**——真实 Linux Agent 上 Relay 直接回 400「agent … 不支持任务类型 powershell」，SDK 与 MCP 的 `reins_run_command` 对非 Windows 的机器完全不可用，而 MCP 工具的说明里写着「Linux 走 sh」。其次是 Windows 上并发下发会撞任务 ID（200 个并发只有 12 个不同的 ID），以及所有错误都只有一句「HTTP 403」。
