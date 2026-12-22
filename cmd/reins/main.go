@@ -402,9 +402,9 @@ func taskRun(cfg config, args []string) error {
 	// lang 选择优先级:显式 -lang > 目标 Agent OS 推断 > 文件扩展名(.bat/.cmd) > ps1 默认。
 	// 2026-10-27 WSL 实测改进:此前裸 task run -t script -s 对 linux agent 也默认 ps1,
 	// Agent 报"lang=ps1 仅在 Windows 上可用"才知要手动传 lang=sh(错误信息指引了正解,
-	// 但本就该自动)。isLinuxAgent 查询失败返回 false → 回退 ps1 旧行为,向后兼容。
+	// 但本就该自动)。usesShDialect 查询失败返回 false → 回退 ps1 旧行为,向后兼容。
 	langSel := *langFlag
-	if langSel == "" && isLinuxAgent(cfg, *agentID) {
+	if langSel == "" && usesShDialect(cfg, *agentID) {
 		langSel = "sh"
 	}
 	payload, err := buildPayload(*taskType, *command, *script, *payloadFile, langSel)
@@ -1027,20 +1027,13 @@ func cmdFile(cfg config, args []string) error {
 //
 // 解决单请求传 1GB 经 nginx 504 超时的问题。
 func fileUpload(cfg config, args []string) error {
-	// Q3:统一解析分片 flag(剥离 + 应用 + 校验上限)
-	var flagErr error
-	args, flagErr = applyChunkFlags(args)
-	if flagErr != nil {
-		return flagErr
+	cfg, agentID, localPath, remotePath, aerr := fileArgs(cfg, args,
+		"用法: reins file upload -a <agent> [--concurrency N] [--chunk-size 10M] [--chunk-retry 3] <local-path|-> <remote-path>")
+	if aerr != nil {
+		return aerr
 	}
-
-	agentID := extractArg(args, "-a")
-	localPath, remotePath, rest := extractTwoPos(args, "-a", agentID)
-	if len(rest) > 0 {
-		_ = rest
-	}
-	if localPath == "" || remotePath == "" {
-		return errors.New("用法: reins file upload -a <agent> [--concurrency N] [--chunk-size 10M] [--chunk-retry 3] <local-path|-> <remote-path>")
+	if agentID == "" {
+		return errors.New("-a <agent_id> 必填")
 	}
 
 	// 管道模式不支持分片(stdin 无大小)
@@ -1048,9 +1041,6 @@ func fileUpload(cfg config, args []string) error {
 		if fi, err := os.Stat(localPath); err == nil && fi.Size() > chunkThreshold {
 			return fileUploadChunked(cfg, agentID, localPath, remotePath, fi.Size())
 		}
-	}
-	if agentID == "" {
-		return errors.New("-a <agent_id> 必填")
 	}
 
 	// Phase1 直连优先:非管道模式先试直连(Agent 开启 xfer_listen 且同网段可达时
@@ -1191,17 +1181,10 @@ func fileUpload(cfg config, args []string) error {
 // A7:支持 - 作为 localPath,写 stdout(管道: reins file download -a x remote - | gzip > f.gz)
 // O3:大文件(>50MB)自动走分片下载(并发 + 断点续传),经 nginx 不再依赖单连接超时
 func fileDownload(cfg config, args []string) error {
-	// Q3:统一解析分片 flag(剥离 + 应用 + 校验上限)
-	var flagErr error
-	args, flagErr = applyChunkFlags(args)
-	if flagErr != nil {
-		return flagErr
-	}
-
-	agentID := extractArg(args, "-a")
-	remotePath, localPath, _ := extractTwoPos(args, "-a", agentID)
-	if remotePath == "" || localPath == "" {
-		return errors.New("用法: reins file download -a <agent> [--concurrency N] [--chunk-size 10M] <remote-path> <local-path|->")
+	cfg, agentID, remotePath, localPath, err := fileArgs(cfg, args,
+		"用法: reins file download -a <agent> [--concurrency N] [--chunk-size 10M] [--chunk-retry 3] <remote-path> <local-path|->")
+	if err != nil {
+		return err
 	}
 	if agentID == "" {
 		return errors.New("-a <agent_id> 必填")
@@ -1560,7 +1543,7 @@ func apiGet(cfg config, path string, v any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s: %s", path, readError(resp.Body))
+		return apiStatusError(path, resp.StatusCode, readError(resp.Body))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
 		return fmt.Errorf("%s: 解析响应失败: %w", path, err)
@@ -1588,7 +1571,7 @@ func apiPost(cfg config, path string, body any, v any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s: %s", path, readError(resp.Body))
+		return apiStatusError(path, resp.StatusCode, readError(resp.Body))
 	}
 	if v != nil {
 		if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
@@ -1596,6 +1579,16 @@ func apiPost(cfg config, path string, body any, v any) error {
 		}
 	}
 	return nil
+}
+
+// apiStatusError 把 Relay 的 4xx / 5xx 变成 error。403 是策略 / 权限拒绝(命令黑名单、电源操作的标签白名单、
+// 角色与租户边界)——退出码 5「策略拦截」,与 help 里写的一致;修前一律 1,这个退出码只有文件传输被 Agent
+// 拒绝时才会出现。文案不变。
+func apiStatusError(path string, status int, msg string) error {
+	if status == http.StatusForbidden {
+		return errBlocked(path + ": " + msg)
+	}
+	return errors.New(path + ": " + msg)
 }
 
 // readError 读取错误响应体并尝试提取 error 字段。
@@ -1635,87 +1628,53 @@ func formatSize(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// extractArg 从 args 中提取指定 flag 的值(支持 -flag value 和 -flag=value)。
-func extractArg(args []string, flagName string) string {
-	for i, a := range args {
-		if a == flagName && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(a, flagName+"=") {
-			return strings.TrimPrefix(a, flagName+"=")
-		}
+// fileArgs 解析 file upload / download 的参数:目标 Agent、三个分片 flag、恰好两个位置参数。
+// 修前是 extractArg + extractTwoPos:分片 flag 写错(--concurrency abc / --chunk-size -5)被静默忽略、
+// 按默认值继续传;不认识的参数和多余的位置参数悄悄丢掉;写在子命令后面的 --relay / --token 不生效,
+// 连的还是默认地址。
+func fileArgs(cfg config, args []string, usage string) (config, string, string, string, error) {
+	a, err := parseArgs(&cfg, args, "-a", "--concurrency", "--chunk-size", "--chunk-retry")
+	if err != nil {
+		return cfg, "", "", "", err
 	}
-	return ""
+	if err := applyChunkArgs(a); err != nil {
+		return cfg, "", "", "", err
+	}
+	switch {
+	case len(a.pos) == 2:
+	case len(a.pos) > 2:
+		return cfg, "", "", "", fmt.Errorf("%s\n(恰好两个位置参数,多余的是: %s)", usage, strings.Join(a.pos[2:], " "))
+	default:
+		return cfg, "", "", "", errors.New(usage + "\n(需要 <local-path> <remote-path> 两个位置参数;下载时是 <remote-path> <local-path>)")
+	}
+	return cfg, a.Get("-a"), a.pos[0], a.pos[1], nil
 }
 
-// extractTwoPos 从 args 中提取两个位置参数(跳过 flag 及其值)。
-// A7 修复:单独的 "-" 视为位置参数(stdin/stdout 管道),不当作 flag 跳过。
-func extractTwoPos(args []string, skipFlag string, skipVal string) (string, string, []string) {
-	var pos []string
-	skipNext := false
-	for _, a := range args {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if a == skipFlag || (skipVal != "" && a == skipVal) {
-			skipNext = true
-			continue
-		}
-		if strings.HasPrefix(a, skipFlag+"=") || (skipVal != "" && strings.HasPrefix(a, skipVal+"=")) {
-			continue
-		}
-		// "-" 单独是位置参数(管道); 其它 - 开头的是 flag
-		if a != "-" && strings.HasPrefix(a, "-") {
-			continue
-		}
-		pos = append(pos, a)
+// applyChunkArgs 取三个分片 flag 的值(严格:写错了报错,不悄悄用默认值)。
+// --chunk-size 上限 128MB,防 OOM(流式上传后内存占用小,但仍需限制单片大小)。
+func applyChunkArgs(a cmdArgs) error {
+	n, err := a.posCount("--concurrency", concurrencyArg, 1, 1024)
+	if err != nil {
+		return err
 	}
-	if len(pos) >= 2 {
-		return pos[0], pos[1], pos[2:]
-	}
-	if len(pos) == 1 {
-		return pos[0], "", nil
-	}
-	return "", "", nil
-}
-
-// stripValueFlags 从 args 中移除指定的"带值 flag"及其值(如 --concurrency 4 → 都移除)。
-// 用于 fileUpload 在 extractTwoPos 之前清理,避免 flag 的值被误当位置参数。
-// 同时支持 --flag value 和 --flag=value 两种写法。
-func stripValueFlags(args []string, flags ...string) []string {
-	flagSet := make(map[string]bool, len(flags))
-	for _, f := range flags {
-		flagSet[f] = true
-	}
-	var out []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		// --flag=value 形式
-		if eq := strings.IndexByte(a, '='); eq > 0 && flagSet[a[:eq]] {
-			continue
+	concurrencyArg = n
+	if a.Has("--chunk-size") {
+		v := strings.TrimSpace(a.Get("--chunk-size"))
+		size, err := parseSize(v)
+		if err != nil || size <= 0 {
+			return fmt.Errorf("--chunk-size 应为大于 0 的大小(可带 K / M / G),实际 %q", v)
 		}
-		// --flag value 形式
-		if flagSet[a] {
-			i++ // 跳过值
-			continue
+		if size > 128*1024*1024 {
+			return fmt.Errorf("--chunk-size 超过上限 128M: %s", v)
 		}
-		out = append(out, a)
+		chunkSizeArg = size
 	}
-	return out
-}
-
-// flagVal 取 flag 的值(支持 --flag value 和 --flag=value),不存在返回空。
-func flagVal(args []string, name string) string {
-	for i := 0; i < len(args); i++ {
-		if args[i] == name && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(args[i], name+"=") {
-			return args[i][len(name)+1:]
-		}
+	n, err = a.posCount("--chunk-retry", chunkMaxRetryArg, 1, 1000)
+	if err != nil {
+		return err
 	}
-	return ""
+	chunkMaxRetryArg = n
+	return nil
 }
 
 // parseSize 解析带单位的大小字符串("10M"/"1G"/"5242880"),返回字节数。
@@ -1738,36 +1697,6 @@ func parseSize(s string) (int64, error) {
 		return 0, err
 	}
 	return n * mult, nil
-}
-
-// applyChunkFlags 解析并应用分片相关的三个 flag(--concurrency/--chunk-size/--chunk-retry),
-// 同时从 args 中剥离它们(避免 extractTwoPos 把 flag 的值误当位置参数)。
-// Q3:抽公共函数消除 fileUpload/fileDownload 的重复解析逻辑(两处逐字相同)。
-// 返回剥离 flag 后的 args;chunk-size 超过 128MB 上限返回 error。
-func applyChunkFlags(args []string) ([]string, error) {
-	// 先从原始 args 解析 flag 值(此时 flag 还在),再做剥离(给 extractTwoPos 用)。
-	// 顺序不能反:strip 后 flag 消失,flagVal 就找不到了。
-	if v := flagVal(args, "--concurrency"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			concurrencyArg = n
-		}
-	}
-	if v := flagVal(args, "--chunk-size"); v != "" {
-		if n, err := parseSize(v); err == nil && n > 0 {
-			// R3:上限 128MB,防 OOM(流式上传后内存占用小,但仍需限制单片大小)
-			if n > 128*1024*1024 {
-				return args, fmt.Errorf("--chunk-size 超过上限 128M: %s", v)
-			}
-			chunkSizeArg = n
-		}
-	}
-	if v := flagVal(args, "--chunk-retry"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			chunkMaxRetryArg = n
-		}
-	}
-	args = stripValueFlags(args, "--concurrency", "--chunk-size", "--chunk-retry")
-	return args, nil
 }
 
 // === 进度跟踪(上传/下载共用,P0-#2 修复 ContentLength=-1 降级)===
@@ -1970,7 +1899,7 @@ func printUsage() {
   task run -a <agent> -c <cmd>   下发命令并等待结果
   task stream -a <agent> -c <cmd> 流式执行(SSE 实时 stdout)
   exec -a <a1,a2> -c <cmd>       多 Agent 并行执行
-  deploy batch <pb.json> --tag <t> 多 Agent 并行部署
+  exec --tag <k=v> -c <cmd>      按标签选目标(批量部署:对每个 Agent 各跑一次 deploy run)
   workflow run <wf.json>         多步编排(条件+变量提取+on_failure)
   shell open -a <agent>          交互式终端(录屏归档)
   rules read -a <agent> [-p dir] 加载被部署项目的 .reins/rules.md 规则
@@ -1990,7 +1919,10 @@ func printUsage() {
   deploy run <playbook.json>     多步编排(upload→exec→verify)
   deploy validate <playbook>     校验 playbook
   tunnel -L <port>:<h>:<p> -a <a> 端口转发(SSH -L 体验)
-  update push -a <agent> --ver <v> Agent 自更新(rename+copy+重启)
+  update upload -f <agent.exe>  上传更新包到 Relay 版本仓库
+  update list                    列出版本仓库里的版本
+  update push -a <agent> --version <v>  Agent 自更新(rename+copy+重启)
+                                 (-f <文件> 直接推本地文件;rollback 尚未实现)
 
 ══════════════════════════════════════════════
  主从救援 (Master-Slave Rescue)

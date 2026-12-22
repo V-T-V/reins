@@ -91,7 +91,7 @@ func configSet(cfg config, args []string) error {
 		return fmt.Errorf("键不能为空: %q", kv)
 	}
 
-	linux := isLinuxAgent(cfg, agentID)
+	linux := usesShDialect(cfg, agentID)
 	// 1. 备份:失败就不动原文件
 	if linux {
 		_, err = runOpsScript(cfg, agentID, configBackupSh(filePath), 5)

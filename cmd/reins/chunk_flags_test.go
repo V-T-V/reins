@@ -1,134 +1,10 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
-
-// TestApplyChunkFlags 验证 Q3 抽出的分片 flag 解析(三 flag + 上限 + 剥离)。
-func TestApplyChunkFlags(t *testing.T) {
-	// 保存/恢复全局默认值(测试间隔离)
-	origCS, origConc, origRetry := chunkSizeArg, concurrencyArg, chunkMaxRetryArg
-	defer func() {
-		chunkSizeArg, concurrencyArg, chunkMaxRetryArg = origCS, origConc, origRetry
-	}()
-
-	t.Run("三 flag 空格形式", func(t *testing.T) {
-		chunkSizeArg, concurrencyArg, chunkMaxRetryArg = origCS, origConc, origRetry
-		args := []string{"--concurrency", "8", "--chunk-size", "20M", "--chunk-retry", "5", "file.bin", "remote.bin"}
-		out, err := applyChunkFlags(args)
-		if err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if concurrencyArg != 8 {
-			t.Errorf("concurrency = %d, want 8", concurrencyArg)
-		}
-		if chunkSizeArg != 20*1024*1024 {
-			t.Errorf("chunkSize = %d, want %d", chunkSizeArg, 20*1024*1024)
-		}
-		if chunkMaxRetryArg != 5 {
-			t.Errorf("retry = %d, want 5", chunkMaxRetryArg)
-		}
-		// flag 应被剥离,只留位置参数
-		if len(out) != 2 || out[0] != "file.bin" || out[1] != "remote.bin" {
-			t.Errorf("剥离后 args = %v, want [file.bin remote.bin]", out)
-		}
-	})
-
-	t.Run("等号形式", func(t *testing.T) {
-		chunkSizeArg, concurrencyArg, chunkMaxRetryArg = origCS, origConc, origRetry
-		args := []string{"--concurrency=2", "--chunk-size=5M", "a", "b"}
-		out, err := applyChunkFlags(args)
-		if err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if concurrencyArg != 2 {
-			t.Errorf("concurrency = %d, want 2", concurrencyArg)
-		}
-		if chunkSizeArg != 5*1024*1024 {
-			t.Errorf("chunkSize = %d, want %d", chunkSizeArg, 5*1024*1024)
-		}
-		if len(out) != 2 {
-			t.Errorf("剥离后应剩 2 个位置参数, got %v", out)
-		}
-	})
-
-	t.Run("chunk-size 超上限拒绝", func(t *testing.T) {
-		chunkSizeArg = origCS
-		args := []string{"--chunk-size", "256M", "a", "b"}
-		_, err := applyChunkFlags(args)
-		if err == nil {
-			t.Error("256M 超过 128M 上限应报错")
-		}
-		if !strings.Contains(err.Error(), "128M") {
-			t.Errorf("错误信息应提到 128M 上限, got: %v", err)
-		}
-	})
-
-	t.Run("无 flag 保持默认", func(t *testing.T) {
-		chunkSizeArg, concurrencyArg, chunkMaxRetryArg = origCS, origConc, origRetry
-		args := []string{"file.bin", "remote.bin"}
-		out, err := applyChunkFlags(args)
-		if err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if concurrencyArg != 4 { // 默认值
-			t.Errorf("concurrency = %d, want 默认 4", concurrencyArg)
-		}
-		if len(out) != 2 {
-			t.Errorf("无 flag 时 args 不应变, got %v", out)
-		}
-	})
-
-	t.Run("无效值忽略(不报错)", func(t *testing.T) {
-		chunkSizeArg, concurrencyArg = origCS, origConc
-		args := []string{"--concurrency", "abc", "--chunk-size", "-5", "a", "b"}
-		_, err := applyChunkFlags(args)
-		if err != nil {
-			t.Errorf("无效值应静默忽略而非报错: %v", err)
-		}
-		if concurrencyArg != 4 { // 保持默认
-			t.Errorf("无效 concurrency 应保持默认, got %d", concurrencyArg)
-		}
-	})
-}
-
-// TestStripValueFlags 验证 --flag value 和 --flag=value 的剥离。
-func TestStripValueFlags(t *testing.T) {
-	tests := []struct {
-		name  string
-		args  []string
-		flags []string
-		want  []string
-	}{
-		{"空格形式", []string{"--x", "v", "keep"}, []string{"--x"}, []string{"keep"}},
-		{"等号形式", []string{"--x=v", "keep"}, []string{"--x"}, []string{"keep"}},
-		{"多 flag", []string{"--a", "1", "--b", "2", "k1", "k2"}, []string{"--a", "--b"}, []string{"k1", "k2"}},
-		{"无匹配 flag", []string{"--other", "v", "keep"}, []string{"--x"}, []string{"--other", "v", "keep"}},
-		{"混合", []string{"--a=1", "--b", "2", "k"}, []string{"--a", "--b"}, []string{"k"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := stripValueFlags(tt.args, tt.flags...)
-			if !sliceEq(got, tt.want) {
-				t.Errorf("got %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-// TestFlagVal 验证 flag 值提取。
-func TestFlagVal(t *testing.T) {
-	if v := flagVal([]string{"--x", "val"}, "--x"); v != "val" {
-		t.Errorf("空格形式: got %q want val", v)
-	}
-	if v := flagVal([]string{"--x=val"}, "--x"); v != "val" {
-		t.Errorf("等号形式: got %q want val", v)
-	}
-	if v := flagVal([]string{"--y", "v"}, "--x"); v != "" {
-		t.Errorf("不存在: got %q want empty", v)
-	}
-}
 
 // TestParseSize 验证带单位大小解析。
 func TestParseSize(t *testing.T) {
@@ -163,15 +39,46 @@ func TestParseSize(t *testing.T) {
 	}
 }
 
-// sliceEq 简单字符串切片比较。
-func sliceEq(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+// file upload / download 的参数解析:单独的 "-" 是位置参数(管道),-a=x 与 --flag=x 两种写法都认,
+// flag 写在任意位置。
+func TestFileArgsPositions(t *testing.T) {
+	origCS, origConc, origRetry := chunkSizeArg, concurrencyArg, chunkMaxRetryArg
+	t.Cleanup(func() { chunkSizeArg, concurrencyArg, chunkMaxRetryArg = origCS, origConc, origRetry })
+	usage := "用法"
+	for _, c := range []struct {
+		args        []string
+		agent, a, b string
+	}{
+		{[]string{"local", "remote", "-a", "ag"}, "ag", "local", "remote"},
+		{[]string{"-a=ag", "local", "remote"}, "ag", "local", "remote"},
+		{[]string{"--concurrency", "2", "-", "-"}, "", "-", "-"},
+		{[]string{"-a", "ag", "-", "-", "--chunk-size=5M"}, "ag", "-", "-"},
+		{[]string{"local", "-a", "ag", "--chunk-retry", "9", "remote"}, "ag", "local", "remote"},
+	} {
+		_, agent, a, b, err := fileArgs(config{}, c.args, usage)
+		if err != nil {
+			t.Errorf("fileArgs(%v) 不该报错: %v", c.args, err)
+			continue
+		}
+		if agent != c.agent || a != c.a || b != c.b {
+			t.Errorf("fileArgs(%v) = (%q,%q,%q), want (%q,%q,%q)", c.args, agent, a, b, c.agent, c.a, c.b)
 		}
 	}
-	return true
+	if concurrencyArg != 9 && chunkMaxRetryArg != 9 {
+		t.Errorf("flag 应生效: concurrency=%d retry=%d", concurrencyArg, chunkMaxRetryArg)
+	}
+	if _, _, _, _, err := fileArgs(config{}, []string{"-a"}, usage); err == nil || !strings.Contains(err.Error(), "需要一个值") {
+		t.Errorf("-a 在末尾没有值应报错,实际 %v", err)
+	}
+	dir := t.TempDir()
+	if _, _, local, _, err := fileArgs(config{}, []string{"-a", "ag", filepath.Join(dir, "in.bin"), "remote.bin"}, usage); err != nil || local != filepath.Join(dir, "in.bin") {
+		t.Errorf("本地路径原样保留: %q %v", local, err)
+	}
+	// 多出来的位置参数要点名是哪一个;少一个要说清需要哪两个
+	if _, _, _, _, err := fileArgs(config{}, []string{"a.bin", "b.bin", "c.bin", "-a", "ag"}, usage); err == nil || !strings.Contains(err.Error(), "多余的是: c.bin") {
+		t.Errorf("多出来的位置参数应点名,实际 %v", err)
+	}
+	if _, _, _, _, err := fileArgs(config{}, []string{"a.bin", "-a", "ag"}, usage); err == nil || !strings.Contains(err.Error(), "需要 <local-path> <remote-path>") {
+		t.Errorf("少一个位置参数应说明用法,实际 %v", err)
+	}
 }

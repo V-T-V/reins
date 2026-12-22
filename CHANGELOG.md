@@ -2,6 +2,79 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-22 其余命令的旧参数解析：exec 崩溃 / 死锁、power --delay 被忽略、参数写错不报错；deploy batch 从未接通（测试 844 → 869）
+
+第四轮第五批，接 #22。前四批把 CLI 里最危险的几组命令（运维命令、net / find / config、分片传输）的参数解析换成了严格解析；这一批把**剩下的全部换完**：还在用 `extractArg` / `posArg` / `fmt.Sscanf` / 标准库 `flag` 的命令（exec、power、monitor、sysinfo、update、diagnose / compare / group、inventory / health-check / history、tag、rescue、deploy、workflow alert、file 的参数入口）统一走 `parseArgs`——flag 写错报错、数值写错报错、flag 的值不算位置参数、写在子命令后面的 `--relay / --token / --cacert / --insecure` 照常生效。其中三条是崩溃或「反向执行」：`exec --parallel -1` 是 panic、`--parallel 0` 是死锁；`power shutdown --delay 60` 的空格写法被整个忽略——本机抓包请求体里 `delay=0`，「延迟 60 秒关机」成了立刻关机。
+
+这一批还顺着真机端到端查出并处理了四件不属于参数解析的事：`deploy batch` 在帮助和 README 里写着、却从来没有接进命令分发；只写 `target_tag` 的 playbook 校验放行、到第一步才失败；`update rollback` 什么都没回滚却显示成功；rescue 的两段脚本与本机 CLI 不管远端成没成功都退出码 0。做法与前几批相同：每条先用测试复现（红）再修（绿），真实执行的脚本在本机真的跑一遍。
+
+### 修复
+
+- **`exec --parallel -1` 崩溃、`--parallel 0` 挂死**。修前 `-1` 直接 `panic: makechan: size out of range`，`0` 是所有 goroutine 卡在容量为 0 的信号量上、命令永远不返回；`--parallel abc` / `--timeout abc` 悄悄用默认值。现在是 1 ~ 1000 / 1 ~ 86400 的整数，写错报错（退出码 1）、一个任务都不下发。
+- **`power --delay 60` 被忽略 → 立刻关机**。修前只认 `--delay=60` 一种写法，`--delay 60` 被整个跳过，请求体里 `delay=0`；等号写法下写错的值也不拦（`--delay=abc` 当成 0，负数与超过一天的值原样下发）。现在空格与等号两种写法都认，范围 0 ~ 86400；`--force` / `--yes` / `-y` 是布尔 flag（写了别的值报错）；多出来的位置参数报错。二次确认的提示里回显解析出来的延迟，真机端到端靠这一句确认 `--delay 60` 真的被读到了。
+- **`exec -c` 只会发 powershell 任务**。Linux / macOS 的 Agent 没有 PowerShell 执行器，`reins exec -a <linux-agent> -c "df -h"` 一律被拒。现在按每个目标 Agent 的平台选任务类型（Windows 与平台未知的 → powershell，其余 → sh 脚本）；`-s` 在这个命令里是脚本路径（不是全局 `--relay` 的简写——严格解析把它声明成本地 flag，`--relay` 照常生效）；有 Agent 失败时退出码 2（修前全部失败也是 0）。
+- **`exec -s <脚本>.sh` 从来没有成功过**。`.sh` 的脚本语言标的是 `bash`，Agent 的脚本执行器只认 `ps1 / bat / sh`——真实 Linux Agent 上实测：「不支持的 lang: bash」（单元测试用假 Relay 看不出来，是 Linux 端到端首轮红的）。现在按扩展名定：`.sh` → sh、`.bat / .cmd` → bat、其余 ps1。
+- **`file upload / download` 的分片参数与连接参数**。`--concurrency abc`、`--chunk-size 0`、`--chunk-retry 0` 悄悄用默认值；写在子命令后面的 `--relay / --token` 被丢掉（于是连到默认地址、不带凭据）；多出来的位置参数和不认识的 flag 被忽略。现在全部报错；分片参数范围在解析这一步就校验。
+- **`alert add --gt "90); calc;"` 是一段 PowerShell 注入**。阈值原样拼进巡检命令并「告警规则已创建」；`--gt` 与 `--lt` 同时给时 `--lt` 被悄悄丢掉；`--op` 写错了按 gt。现在阈值必须是数字，两个比较方向二选一，`--op` 只认 gt / lt / ge / le。
+- **`history -n abc` 悄悄用 100、`-n 0` / `-1` 原样拼进查询**（本机实测 `/api/tasks?limit=-1`）。现在 1 ~ 1000。
+- **不认识的参数在 15 个命令上被悄悄忽略**（sysinfo、update push / rollback、diagnose、compare、history、inventory、rescue × 4、deploy run、health-check、group run、tag）：`--force` 拼成 `--forc` 也照常执行。现在一律 `未知参数: X`。
+- **`net ping / dns / trace [::1]` 找不到主机**。方括号是 `host:port` 里隔开端点用的写法，`ping` / `tracert` / `Resolve-DnsName` / `dig` 都不认，修前原样下发；现在去掉方括号，方括号里不是 IP 的在本地拒掉。
+- **`deploy init node extra` 多出来的名称被悄悄丢掉、文件照样生成**（修前用标准库 `flag` 包，靠一个手写的 `reorderInitArgs` 把 flag 挪到名称前面才认「flag 写在后面」；名称后面多出来的位置参数没人管）。现在统一走 `parseArgsSpec`、重排函数删掉：flag 写在名称前后都行、生成的模板跟着 `--template` 走，名称恰好一个。
+- **`deploy run / validate` 的参数**：`--dry-run` 写在文件前面被当成文件名；`deploy run a.json b.json` 的 `b.json` 被忽略、`a.json` 照常部署。现在恰好一个位置参数，`--dry-run` / `-n` 写在前后都行。
+- **`update rollback` 什么都没回滚，却显示成功**。修前打印「⚠️ 手动回滚 Agent」，然后下发一句 `Write-Output 'rollback triggered'`——Agent 上什么都没换。现在如实报「尚未实现」、不发任务（Agent 只会在自更新后 60 秒健康检查失败时自己回滚；要手动回滚用 `update push --version <旧版本> --force`，主从部署里用 `rescue rollback`；`DEPLOYMENT.md`「回滚」一节里原来推荐的正是 `reins update rollback -a <agent>`，一并改掉）。
+- **`update push -f` 推错版本**。修前传完文件再去拉版本列表、取第一项（列表最新在前——别的版本刚传过就推了别的版本；列表拉失败也不报错）。现在版本号取上传响应里的那个（没给 `--version` 时是 Relay 自动生成的）。
+- **rescue：远端失败了，脚本与 CLI 都说成功**。`rescue restart` 的脚本只要最后一句执行了就是退出码 0，服务起不来也一样；`rescue rollback` 改名带 `-ErrorAction SilentlyContinue`，失败了照样往下走并打印「回滚完成」；CLI 这边 `runRescuePS` 等到结果就返回 nil。现在两段脚本都核对服务状态（`RESTART_FAILED` / `ROLLBACK_FAILED` + 非零退出；文件换了但服务没起来时如实说「文件已替换」），CLI 远端失败退出码 2、等不到结果退出码 3；多出来的位置参数与不认识的 flag 报错。
+- **通用的 sh 命令只认 linux 前缀**（结束进程、建目录、tail、改配置、脚本语言推断）：macOS 的 Agent 被发 powershell 任务、被拒。现在凡是 PowerShell 执行器没注册的已知平台都走 sh。用到 `/proc` / systemd 的命令（系统体检、服务管理、进程守护、诊断、对比）只认 Linux，macOS 维持原行为（未验证）。
+- **`inventory --format xml` 悄悄按 json 输出**；**`health-check --schedule` 在 Linux Agent 上也建 PowerShell 巡检规则**（Linux 的 Agent 没有 PowerShell 执行器，规则建了也跑不了），创建失败时退出码仍是 0；**`compare` 采集失败只说一句「采集失败」**，不说哪个 Agent、为什么。现在分别是：报错；只在 Windows 的 Agent 上建、失败退出码 2；说出是哪几个 Agent、原因是什么。
+- **`tag list --tag k=v`**（文件头注释里写的过滤写法）修前碰巧能用：`--tag` 被当成不认识的参数忽略、它的值落成裸的位置参数。换成严格解析后这条写法会断，所以把 `--tag` 正式声明成过滤 flag；裸的 `k=v` 位置参数照旧认，不带 `=` 的位置参数报错。
+- **`deploy batch` 在帮助和 README 里写着「多 Agent 并行部署」，却从来没有接进 `cmdDeploy`**——敲下去是「未知 deploy 子命令: batch」。仓里那个 `cmdDeployBatch` 是个半成品（不看步骤的 action、把每一步都当 PowerShell 命令发、永远返回成功），已删除。现在这个子命令如实报「尚未实现」，帮助与 README 改成实际可用的做法（对每个 Agent 各跑一次 `deploy run`，或 `exec --tag`）。
+- **只写 `target_tag` 的 playbook 校验放行**：`deploy validate` 打印「校验通过」，`deploy run` 要到第一步才失败（exec 步骤报「target_tag 批量部署暂不支持 exec 步骤」，upload 步骤报 `-a <agent_id> 必填`）。按标签批量部署并没有实现——现在校验这一步就拦下并说明。
+- **Relay 回 403 时退出码是 1，不是 help 里写的「5=策略拦截」**。`apiGet` / `apiPost` 对所有 4xx 都回普通 error，退出码 5 只有文件传输被 Agent 拒绝时才会出现。现在命令策略、电源操作的标签白名单、角色 / 租户边界的 403 都是退出码 5；文案不变，其余状态码不变。
+
+### 变更（升级须知）
+
+- **参数写错从「悄悄按默认值 / 忽略」变成报错**（退出码 1）。脚本里如果有拼错的 flag、多出来的位置参数，此前能跑通，现在会停——这是有意的。
+- 退出码的变化：`exec` 有 Agent 失败 → 2；`rescue restart / rollback` 远端失败 → 2、等不到结果 → 3；Relay 回 403 → 5（原 1）；`update rollback` → 1（原 0）。`deploy batch` 修前修后都是退出码 1，只是从「未知子命令」变成「尚未实现」与替代做法。
+- `exec -c` 在 Linux / macOS 的 Agent 上现在会真的执行（修前被拒）——命令要是按 PowerShell 语法写的，在这些 Agent 上会按 sh 执行并报错。
+- `--force`、`--yes`、`-y`、`--dry-run` 这类布尔 flag 写了 `=true` / `=false` 也认，写别的值报错。
+- 只写 `target_tag` 的 playbook 现在校验不过；`deploy batch` 报「尚未实现」。
+- `deploy batch` 从帮助与 README 里拿掉；README「自动化编排」从 6 条改成 5 条。
+
+### 发现但没动（留所有者 / 下一批）
+
+- **按标签批量部署**（`deploy batch`、playbook 的 `target_tag`）要不要做：要做的话得按 `deploy run` 的步骤语义（upload / exec / script / retry / 规则 ack）对每个 Agent 各跑一遍，是个功能，不是补丁。
+- **`update rollback` 没有可用的实现路径**：Agent 只在自更新后 60 秒健康检查失败时自动回滚，没有「回滚」任务类型；手动回滚现在是 `update push --version <旧版本> --force`。要不要加回滚任务类型，留所有者。
+- **`diagnose` 与一次性的 `health-check` 在 Agent 有告警 / 诊断失败时退出码仍是 0**（诊断是报告不是检查；定时巡检的 `health-check --schedule` 创建失败已是 2）。要不要让 `health-check` 按健康状况给退出码，是语义决定。
+- **`health-check --schedule` 的巡检脚本是 PowerShell，Linux 的 Agent 上没有对应物**（现在如实跳过）。
+- **`task run` / `task batch` 仍用标准库 `flag`**（自己的约定：`-tag`、`-t`、`-c`）：写错会报错，只是与其它命令的写法不一致；`task batch -tag` 与 `exec --tag` 是两种拼法。
+- **rescue 两段脚本只在「服务不存在」的真机上跑过真的 `sc.exe`**：服务存在时的停 / 起 / 换文件只用桩验证（本机没有 `reins-slave` 服务，端到端里先确认没有才跑）。
+- **macOS Agent 没有实测**（没有机器）：通用 sh 命令放宽到了 macOS，Linux 专属命令维持原行为。
+- 上一节列的其余各项不变：分片下载的大小以 CLI 探测为准（同一台机器上多个 Agent 的 workspace 探测会撞）、`allow_all_roots` 的文档与实际行为、控制台 CSP / 多语言、Agent 子进程 `CREATE_NO_WINDOW`。
+
+### 验证
+
+- 单元 / 集成（新增 30 个测试函数、删掉 5 个——测的是这一批删掉的辅助函数 `extractArg` / `extractTwoPos` / `stripValueFlags` / `flagVal` / `applyChunkFlags`，净增 25，全在 cmd/reins；两个无标签的测试文件里共 28 个顶层测试：26 个在修前的代码〔5f2e111〕上是红的，另两个是覆盖用例（`TestTagArgsSeparateFlagsFromKeys`、`TestSysinfoDispatch`，修前就是绿的）；真实执行的 `TestRescueScriptsRealExecution` 在修前的代码上编译不过，它的两条对照就是修前的表现）：
+  - 假 Relay 记录每个下发的任务与请求体：`TestExecRejectsBadParallelAndTimeout`（panic 与挂死都包在 8 秒超时里）、`TestExecMatchesTheAgentDialectAndKeepsLocalSFlag`、`TestExecReturnsFailureWhenAgentsFail`、`TestPowerHonoursDelayAndValidatesIt`（请求体里的 delay / force）、`TestMonitorValidatesIntervalAndDuration`、`TestFileCommandsValidateChunkFlags` / `ApplyTrailingConnectionFlags` / `RejectUnknownFlagsAndExtraPositionals`、`TestAlertAddValidatesThreshold`（注入串进不了命令）、`TestLegacyCommandsRejectUnknownFlags`（15 个命令）、`TestHistoryLimitIsStrict`、`TestTagArgsSeparateFlagsFromKeys`、`TestDeployInitParsesFlagsOnEitherSideOfTheName`、`TestUpdateRollbackIsHonest`、`TestUpdatePushUsesTheUploadedVersion`、`TestBoolFlagsAreStrict`、`TestInventoryFormatIsValidated`、`TestHealthCheckScheduleSkipsNonWindowsAndReportsFailures`、`TestCompareReportsWhyCollectionFailed`、`TestDeployBatchIsHonest`、`TestDeployTagOnlyPlaybookIsRejectedUpfront`、`TestDeployRunValidateParseArgs`、`TestRescueRejectsExtraPositionals`、`TestRescueReportsRemoteFailure`、`TestRelayForbiddenIsPolicyBlocked`、`TestGenericShCommandsTreatEveryNonWindowsAgentAsSh`、`TestSysinfoDispatch`（钉住「Linux 专属命令没有跟着放宽」）、`TestNetHostCommandsAcceptBracketedIPv6`、`TestFileArgsPositions`。
+  - 真实执行（Windows PowerShell 5.1，`-EncodedCommand`，与 Agent 同一种调用方式；`sc.exe` / `Start-Sleep` 换成桩，不碰任何服务）：`TestRescueScriptsRealExecution`（7 项）——重启成功 / 起不来 → `RESTART_FAILED`、回滚成功（临时目录里的假 exe 与 `.bak` 真的换了位置）/ 没有 `.bak` 文件不动 / 文件换了但服务没起来 → 如实说明；**两条对照用修前的脚本原文**（只换服务名与安装目录）：同样的桩下起不来也是退出码 0、照样打印「回滚完成」。
+  - 变异守护：把这一批的 29 处写法逐个改回「想当然的写法」，每一处都有用例变红。变异抽检先逮到一个盲区——我原先把「平台判断」一刀切成「非 Windows 都走 sh」，对应用例只测了体检命令、没测通用命令；查下去才分清两类命令（见上），补了用例、两个方向各一个变异体。末遍另有 2 个变异体落不上（一个指向这一批已经删掉的 `cmdDeployBatch`，一个的锚点在代码改成 `switch` 时变了形状）——落不上的不算被杀；换到现存的写法上之后，其中一个对原有的用例是存活的（实测）：`file` 多出来的位置参数「要点名是哪一个」只有端到端在查，单元测试只查报错里有没有「位置参数」。给 `TestFileArgsPositions` 补了两条断言（多出来的要点名、少一个要说清需要哪两个）之后 29 个全部被杀。
+- 端到端（真实 Relay + 真实 Agent + 真实 CLI，只打回环；部署目录与脚本路径带单引号 / 方括号 / 中文）：
+  - Windows Agent：55 项全过——`exec -c` 成功 / 远端退出码 3 → 2、`--parallel -1` / `0` 报错且不下发、`-s` 脚本 + 尾随 `--relay / --token`、`power --delay 60` 在二次确认的提示里回显「延迟 60s」、`--delay abc` 本地拦下、`--delay 60 --yes` 到了真 Relay 被标签白名单拒绝（退出码 5；Agent 故意不带 `power_allowed` 标签，审计里没有任何电源操作下发记录——本机没有执行任何电源操作）、file 分片参数与尾随连接参数、alert 注入被拦 / 合法写法建成规则并核对命令里的阈值后删掉、history、`net ping [::1]`、`deploy batch` 与只写 `target_tag` 的 playbook 如实报错、`deploy run --dry-run` 写在文件前面、`update rollback` 不发任务、rescue 两段脚本在本机真的执行 `sc.exe`（服务不存在 → `RESTART_FAILED` / `ROLLBACK_FAILED: no backup`，退出码 2；跑之前先确认本机没有 `reins-slave` 服务与安装目录）、Agent 全程只收到 powershell 任务与一次 `exec -s` 的 script 任务、power 任务 0 个。
+  - Linux Agent（WSL2 Ubuntu 24.04）：51 项全过——`exec -c` 发的是 script 任务并在远端执行、`exec -s <x>.sh` + 尾随连接参数（修前「不支持的 lang: bash」）、远端失败退出码 2、`net ping [::1]`、`proc kill` / `service list` / `sysinfo` 走 script 任务、Agent 全程 powershell 任务 0 个，以及同一批「参数不对就不下发」的检查。
+  - 修前的表现与红证据留在本机（仓库外的 `D:\Temp\reins-r3\`：`b3-red.txt`、`b3-red-all.json`、`b3-mutants.txt`、`tools\e2e-cliargs-wt.mjs`、`tools\e2e-cliargs-linux.sh`、`e2e-cliargs-win-run*.txt`、`e2e-cliargs-linux-run*.txt`）。
+- 门禁（数字见 AGENTS「指标」）：测试 844 → 869；Windows 857 PASS + 3 SKIP；Linux 846 PASS + 7 SKIP；golangci-lint 0；`-race` 0 数据竞争；六平台交叉编译；`check-docs.sh` 过。
+- 没量的：macOS Agent；`rescue` 在服务真实存在的主从部署上的效果；`deploy run` 的非 dry-run 路径（这一批只动了它的参数解析，执行路径未改、由既有用例守着）。
+
+### 这一批的方法教训
+
+- ★**「参数解析」这个题目会牵出命令本身的问题**：把 15 个命令的参数逐个翻一遍，才看到 `update rollback` 是空操作、`deploy batch` 没接线、rescue 的退出码不看结果、`exec -c` 只会发 powershell——这些都不是解析 bug，但都是在「这条命令到底做了什么」被逐条核对时露出来的。端到端脚本首轮 48 项里 5 项没过，4 项是我预期写错，1 项是 `deploy batch` 真的没接通。
+- ★**假 Relay 只看得见「发了什么」，看不见「对面的执行器认不认」**：`exec -s <x>.sh` 把语言标成 `bash`，假 Relay 上的用例一直全绿；真实 Linux Agent 上是「不支持的 lang: bash」。请求体里的枚举值（语言 / 任务类型 / 状态名）要对着执行器的入口校验核一遍（`executors/script.go` 只认 ps1 / bat / sh），不能靠测试自己认定。
+- ★**端到端里凡是有破坏性的命令，先让「被测系统拒绝它」**：电源操作给 Agent 故意不带 `power_allowed` 标签——Relay 一律 403，无论 CLI 发出什么本机都不可能真的关机；rescue 脚本会真的执行 `sc.exe`，跑之前先确认本机没有那个服务与安装目录，有就跳过。要验证的量（延迟）改从二次确认的提示里读。
+- ★**变异抽检逮到的是「测试没守的那条线」**：把平台判断改回「只认 linux」，对应用例没红——因为我测的是体检命令，而体检命令根本不走这个判断。一个判断被多处调用时，每类调用点至少要有一个用例；改完分清两类命令（通用的 sh、Linux 专属的 `/proc` / systemd）之后，两个方向各一个变异体才算守住。
+- ★**变异体「落不上」不是「被杀」**：末遍 29 个里有 2 个锚点找不到（一个指向已删除的 `cmdDeployBatch`，一个的锚点在代码改成 `switch` 时变了形状），脚本如实记成 BROKEN、不计入被杀。换到现存的写法上之后，其中一个对原有的用例是存活的（实测）——「`file` 多出来的位置参数要点名」这一条只有端到端在查。代码改了形状之后变异脚本的锚点要跟着对一遍；「失效」一栏要当红看，别因为「被杀数够多」略过。
+- **起名字之前先量它到底做什么**（上一批的教训再犯一次）：`isLinuxAgent` 改名成 `usesShDialect` 时我顺手把语义从「是 Linux」改成「该用 sh」，可它的调用点里有一半是只有 Linux 才有的东西。改名可以，改语义要把每个调用点都看一遍。
+- **对照用原文**：rescue 的两条对照用的是修前脚本的原文（只换服务名与安装目录），在同样的桩下退出码 0、打印「回滚完成」——不是凭记忆复述「以前大概是这样」。
+- **真机上的 PowerShell 5.1 行为先探一下再写脚本**：`$ErrorActionPreference = 'Stop'` 下原生命令往 stderr 写东西、再 `2>$null` 丢掉，5.1 里不会变成终止性错误（`2>&1` 合流才会）——两段 rescue 脚本靠 `2>$null`，先探针确认过才敢留在 `Stop` 下面。
+
 ## [未发布] — 2026-12-22 分片传输：远端操作按平台选方言、路径按字面量；Linux Agent 上 50MB 以上的文件传不了（测试 831 → 844）
 
 第四轮第四批，接 #21。对象是 `file upload / download` 在文件超过 50MB 时在目标机上做的四件事：查已传分片、合并、查大小、查哈希——上一节「发现但没动」里量过，它们全是 powershell 任务，Linux Agent 一律拒收。做法与前几批相同：每条先用测试复现（红）再修（绿），脚本按 Agent 执行器的同一种调用方式真实执行（PowerShell `-EncodedCommand`、`sh <临时文件>`——Linux 门禁上是 dash），最后在真实的 Windows Agent（可执行文件按正式名 `reins-agent.exe` 部署，当前目录不是 workspace）与真实的 Linux Agent（WSL2 Ubuntu 24.04，当前目录同样不是 workspace）上各用 60MB 的文件把分片上传、断点续传、分片下载跑一遍。

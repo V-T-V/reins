@@ -125,7 +125,7 @@ func logsTail(cfg config, args []string) error {
 		banner += ", filter=" + filter.String()
 	}
 	banner += ")\n   Ctrl+C 停止\n"
-	_, err = streamTask(cfg, logsTailRequest(agentID, filePath, lines, timeout, isLinuxAgent(cfg, agentID)), streamOptions{
+	_, err = streamTask(cfg, logsTailRequest(agentID, filePath, lines, timeout, usesShDialect(cfg, agentID)), streamOptions{
 		banner:    banner,
 		rawStdout: true,
 		lineMatch: filter,

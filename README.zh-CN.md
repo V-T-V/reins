@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-844-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-869-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -185,11 +185,10 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | 目录同步 | `sync push/pull`(支持 `-j` 并行) |
 | 端口转发 | `tunnel -L 3306:db:3306` (SSH -L) |
 
-### 自动化编排(6 命令)
+### 自动化编排(5 命令)
 | 能力 | 命令 |
 |------|------|
-| 多步部署 | `deploy run playbook.json` |
-| 批量部署 | `deploy batch pb.json --tag env=prod` |
+| 多步部署 | `deploy run playbook.json`(发给多个 Agent:对每个 Agent 各跑一次;按标签批量部署尚未实现) |
 | 工作流 | `workflow run wf.json` (条件+变量提取+on_failure) |
 | 告警规则 | `alert add --agent X --metric cpu --gt 90` |
 | 健康巡检 | `health-check --tag prod --schedule "*/5 * * * *"` |
@@ -651,12 +650,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 319 |
+| Go 文件 | 322 |
 | 代码行 | 36,200+(非测试 .go,`wc -l`,2026-12-21 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 844(`^func Test` 全仓口径,2026-12-22) |
+| 测试用例 | 869(`^func Test` 全仓口径,2026-12-22) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |

@@ -66,47 +66,6 @@ func TestMatchTag(t *testing.T) {
 	}
 }
 
-func TestExtractArg(t *testing.T) {
-	cases := []struct {
-		args []string
-		want string
-	}{
-		{[]string{"-a", "x", "y"}, "x"},
-		{[]string{"-a=x", "y"}, "x"},
-		{[]string{"y"}, ""},
-		{[]string{"-a"}, ""}, // flag 在末尾没有值:不得越界
-		{[]string{"-ab", "x"}, ""},
-	}
-	for _, c := range cases {
-		if got := extractArg(c.args, "-a"); got != c.want {
-			t.Errorf("extractArg(%q) = %q, want %q", c.args, got, c.want)
-		}
-	}
-}
-
-func TestExtractTwoPos(t *testing.T) {
-	cases := []struct {
-		args []string
-		a, b string
-		rest []string
-	}{
-		{[]string{"local", "remote", "-a", "ag"}, "local", "remote", nil},
-		{[]string{"-a", "ag", "local", "remote", "extra"}, "local", "remote", []string{"extra"}},
-		{[]string{"-a=ag", "local", "remote"}, "local", "remote", nil},
-		{[]string{"local"}, "local", "", nil},
-		{[]string{"-a", "ag"}, "", "", nil},
-		{[]string{"-", "remote"}, "-", "remote", nil},
-		{[]string{"-a", "ag", "-", "-"}, "-", "-", nil},
-		{[]string{}, "", "", nil},
-	}
-	for _, c := range cases {
-		a, b, rest := extractTwoPos(c.args, "-a", extractArg(c.args, "-a"))
-		if a != c.a || b != c.b || strings.Join(rest, ",") != strings.Join(c.rest, ",") {
-			t.Errorf("extractTwoPos(%q) = (%q,%q,%q), want (%q,%q,%q)", c.args, a, b, rest, c.a, c.b, c.rest)
-		}
-	}
-}
-
 func TestFilterCLIXML(t *testing.T) {
 	cases := []struct {
 		in, want string

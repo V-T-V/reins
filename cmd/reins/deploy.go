@@ -35,7 +35,7 @@ import (
 type PlayBook struct {
 	Name      string            `json:"name"`
 	Target    string            `json:"target,omitempty"`     // 单 agent ID
-	TargetTag string            `json:"target_tag,omitempty"` // 或按标签批量(与 target 互斥)
+	TargetTag string            `json:"target_tag,omitempty"` // 按标签批量部署尚未实现:只写它会被校验拦下(此前校验放行、第一步才失败)
 	Workspace string            `json:"workspace,omitempty"`  // 覆盖 agent workspace
 	Vars      map[string]string `json:"vars,omitempty"`
 	Steps     []PlayStep        `json:"steps"`
@@ -77,9 +77,22 @@ func cmdDeploy(cfg config, args []string) error {
 		return deployValidate(cfg, args[1:])
 	case "init":
 		return deployInit(args[1:])
+	case "batch":
+		return deployBatch()
 	default:
-		return fmt.Errorf("未知 deploy 子命令: %s (可用: run validate init)", args[0])
+		return fmt.Errorf("未知 deploy 子命令: %s (可用: run validate init;batch 尚未实现)", args[0])
 	}
+}
+
+// errDeployBatchNotImplemented 是 deploy batch 的如实答复。这个命令在帮助和 README 里写着「多 Agent 并行
+// 部署」,却从来没有接进 cmdDeploy(敲下去是「未知 deploy 子命令」);仓里那个 cmdDeployBatch 是个半成品
+// (不看步骤的 action、把每一步都当 PowerShell 命令发),已删除。要发给多个 Agent:对每个 Agent 各跑一次
+// deploy run,或用 exec --tag / task batch。
+var errDeployBatchNotImplemented = fmt.Errorf("deploy batch 尚未实现(此前的帮助和 README 里写着这个命令,但它从来没有接通)。" +
+	"现在要发给多个 Agent:对每个 Agent 各跑一次 `reins deploy run`,或用 `reins exec --tag <k=v> -c <命令>` / `reins task batch`")
+
+func deployBatch() error {
+	return errDeployBatchNotImplemented
 }
 
 // validatePlaybook 逐项检查 playbook:目标、每个步骤的 action 与必填字段、retry / delay /
@@ -87,8 +100,13 @@ func cmdDeploy(cfg config, args []string) error {
 // deployRun 在执行任何步骤之前先调它,deployValidate 只调它。
 func validatePlaybook(pb *PlayBook) []string {
 	var problems []string
-	if pb.Target == "" && pb.TargetTag == "" {
+	switch {
+	case pb.Target == "" && pb.TargetTag == "":
 		problems = append(problems, "playbook 缺少 target 或 target_tag")
+	case pb.Target == "":
+		// 修前校验放行:步骤全部发往空的 agent_id,到第一步才失败(exec 步骤报「暂不支持」、upload 步骤把
+		// agent_id 留空发出去)
+		problems = append(problems, "按标签批量部署尚未实现:playbook 只写了 target_tag,请写 target(单个 Agent 的 ID);要发给多个 Agent 就对每个 Agent 各跑一次")
 	}
 	if len(pb.Steps) == 0 {
 		problems = append(problems, "playbook 没有 steps")
@@ -138,10 +156,15 @@ func playbookProblemsError(problems []string) error {
 // 2026-12-17 之前它只做 JSON 反序列化就打印「校验通过」:缺 target、未知 action、exec 缺 cmd、
 // upload 缺 src/dst 这些一跑就炸的问题全放行,要到部署进行到那一步才报错。
 func deployValidate(cfg config, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("用法: reins deploy validate <playbook.json>")
+	// 修前 args[0] 就是文件,多出来的位置参数和不认识的 flag 被悄悄忽略
+	a, err := parseArgs(&cfg, args)
+	if err != nil {
+		return err
 	}
-	pb, err := loadPlaybook(args[0])
+	if len(a.pos) != 1 {
+		return fmt.Errorf("用法: reins deploy validate <playbook.json>(恰好一个位置参数,多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	pb, err := loadPlaybook(a.pos[0])
 	if err != nil {
 		return err
 	}
@@ -150,11 +173,7 @@ func deployValidate(cfg config, args []string) error {
 	}
 	fmt.Printf("✅ playbook 校验通过\n")
 	fmt.Printf("   名称: %s\n", pb.Name)
-	if pb.Target != "" {
-		fmt.Printf("   目标: %s\n", pb.Target)
-	} else if pb.TargetTag != "" {
-		fmt.Printf("   目标标签: %s\n", pb.TargetTag)
-	}
+	fmt.Printf("   目标: %s\n", pb.Target)
 	if pb.Workspace != "" {
 		fmt.Printf("   workspace: %s\n", pb.Workspace)
 	}
@@ -174,16 +193,15 @@ func deployValidate(cfg config, args []string) error {
 
 // deployRun 执行 playbook。
 func deployRun(cfg config, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("用法: reins deploy run <playbook.json> [--dry-run]")
+	// 修前 args[0] 就是文件、其余参数里找 --dry-run:多出来的位置参数和不认识的 flag 都被悄悄忽略
+	a, err := parseArgsSpec(&cfg, args, argSpec{bool: []string{"--dry-run", "-n"}})
+	if err != nil {
+		return err
 	}
-	path := args[0]
-	dryRun := false
-	for _, a := range args[1:] {
-		if a == "--dry-run" || a == "-n" {
-			dryRun = true
-		}
+	if len(a.pos) != 1 {
+		return fmt.Errorf("用法: reins deploy run <playbook.json> [--dry-run](恰好一个位置参数,多余的是: %s)", strings.Join(a.pos, " "))
 	}
+	path, dryRun := a.pos[0], a.Has("--dry-run") || a.Has("-n")
 	pb, err := loadPlaybook(path)
 	if err != nil {
 		return err
@@ -194,11 +212,7 @@ func deployRun(cfg config, args []string) error {
 	}
 
 	fmt.Printf("🚀 部署: %s (dry-run=%v)\n", pb.Name, dryRun)
-	target := pb.Target
-	if target == "" {
-		target = "tag:" + pb.TargetTag
-	}
-	fmt.Printf("   目标: %s\n", target)
+	fmt.Printf("   目标: %s\n", pb.Target)
 
 	// 部署是最高风险的变更操作:开始前加载项目规则(本地 .reins/rules.md
 	// 打印全文进上下文,或 rules read 缓存 ack),后续所有步骤统一携带。

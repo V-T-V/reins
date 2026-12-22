@@ -65,6 +65,18 @@ func validHost(host string) error {
 	return nil
 }
 
+// plainHost 把 [IPv6] 的写法还原成裸地址。方括号是 host:port 里用来隔开端口的,ping / tracert /
+// Resolve-DnsName / dig 都不认(修前原样下发,`ping [::1]` 报找不到主机);方括号里不是 IP 的拒掉。
+func plainHost(target string) (string, error) {
+	if !strings.HasPrefix(target, "[") {
+		return target, nil
+	}
+	if !strings.HasSuffix(target, "]") || net.ParseIP(target[1:len(target)-1]) == nil {
+		return "", fmt.Errorf("主机名不合法: %q(带方括号时里面要是一个 IPv6 地址)", target)
+	}
+	return target[1 : len(target)-1], nil
+}
+
 // parsePort 端口必须是 1 ~ 65535 的十进制整数(不带正负号、不带空白)。
 func parsePort(s string) (int, error) {
 	if !isAllDigit(s) {
@@ -215,7 +227,11 @@ func netPing(cfg config, args []string) error {
 	if err := validHost(target); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netPingPS(target, count), netPingSh(target, count), 30)
+	host, err := plainHost(target)
+	if err != nil {
+		return err
+	}
+	stdout, err := runOpsDialect(cfg, agentID, netPingPS(host, count), netPingSh(host, count), 30)
 	if err != nil {
 		return fmt.Errorf("ping %s 失败: %w", target, err)
 	}
@@ -237,7 +253,11 @@ func netDNS(cfg config, args []string) error {
 	if err := validHost(domain); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netDNSPS(domain), netDNSSh(domain), 15)
+	host, err := plainHost(domain)
+	if err != nil {
+		return err
+	}
+	stdout, err := runOpsDialect(cfg, agentID, netDNSPS(host), netDNSSh(host), 15)
 	if err != nil {
 		return fmt.Errorf("解析 %s 失败: %w", domain, err)
 	}
@@ -263,7 +283,11 @@ func netTrace(cfg config, args []string) error {
 	if err := validHost(target); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netTracePS(target), netTraceSh(target), 60)
+	host, err := plainHost(target)
+	if err != nil {
+		return err
+	}
+	stdout, err := runOpsDialect(cfg, agentID, netTracePS(host), netTraceSh(host), 60)
 	if err != nil {
 		return fmt.Errorf("traceroute %s 失败: %w", target, err)
 	}
