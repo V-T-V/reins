@@ -32,6 +32,11 @@ type TaskStore interface {
 	DeleteTask(taskID string) error
 	CASDispatchToPending(taskID string) error
 	ReapToPending(taskID string) error
+	// NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去
+	// (拒收是背压不是投递失败——不退次数,等空位的任务重投几次就被 MaxTaskAttempts 判成 poison)。
+	// 返回 true = 这次调用真的退回了;已是 pending 的不改、返回 false;终态 / 不存在返回 error。
+	// 两个实现(bbolt / 内存)都必须实现——补投记账不允许只修一份。
+	NackToPending(taskID string) (bool, error)
 	// AgentTenant 返回 Agent 的服务端绑定租户(2026 租户加固:注册时由 Relay 按连接
 	// 凭据写入,是 Agent 归属的权威来源;离线后仍可查)。未绑定返回 ok=false。
 	// 两个实现(bbolt/内存)都必须实现——归属与租户过滤不允许只修一份。
@@ -251,6 +256,50 @@ func (s *Store) ReapToPending(taskID string) error {
 		}
 		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
 	})
+}
+
+// NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去。
+// 已经是 pending 的(重复的拒收帧、reaper 已经回退过)什么都不改——不然同一条任务每收到一帧就多退一次。
+// 已是终态的返回 error,不修改。
+func (s *Store) NackToPending(taskID string) (bool, error) {
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+	var moved bool
+	err := s.db.Batch(func(tx *bolt.Tx) error {
+		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
+		if raw == nil {
+			return fmt.Errorf("任务 %s 不存在", taskID)
+		}
+		var current StoredTask
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("任务 %s 解析失败: %w", taskID, err)
+		}
+		if isTerminal(current.Status) {
+			return fmt.Errorf("任务 %s 已是终态 %s,拒绝回退", taskID, current.Status)
+		}
+		oldStatus := current.Status
+		if oldStatus == StatusPending {
+			return nil
+		}
+		current.Status = StatusPending
+		if current.Attempt > 0 {
+			current.Attempt--
+		}
+		current.UpdatedAt = time.Now().UnixMilli()
+		data, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
+		idxBucket.Delete(statusKey(oldStatus, taskID))
+		if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
+			return err
+		}
+		moved = true
+		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
+	})
+	return moved, err
 }
 
 // Store 基于 bbolt 的任务持久化层。

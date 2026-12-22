@@ -239,4 +239,26 @@ func (s *MemoryStore) ReapToPending(taskID string) error {
 	return nil
 }
 
+// NackToPending 与 Store 同语义:非终态 → pending 并退回这次记的 Attempt;已是 pending 的不改。
+func (s *MemoryStore) NackToPending(taskID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return false, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	if isTerminal(t.Status) {
+		return false, fmt.Errorf("任务 %s 终态 %s,拒绝回退", taskID, t.Status)
+	}
+	if t.Status == StatusPending {
+		return false, nil
+	}
+	t.Status = StatusPending
+	if t.Attempt > 0 {
+		t.Attempt--
+	}
+	t.UpdatedAt = time.Now().UnixMilli()
+	return true, nil
+}
+
 func (s *MemoryStore) Close() error { return nil }
