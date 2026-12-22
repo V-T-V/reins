@@ -161,13 +161,15 @@ reins/
 > **第五轮第二批(2026-12-22,未随版发布)**:Relay 调度——上一批端到端顺带取证的那条缺陷。最要紧的一条:**Agent 工作池满(`max_concurrent_tasks`,默认 4)之后回退 pending 的任务没人补投**——补投只发生在 Agent 重连的时候;真实 Relay + 真实 Agent 实测(Windows 与 WSL Linux 一致):60 个并发下发,52 / 48 个一直卡在 pending 直到调用方超时,4 个 8 秒长任务加 1 个短任务、短任务卡 78 秒后超时。现在 Relay 给每台 Agent 记一份「被拒」状态(`relay/backlog.go`):Agent 每结束一个任务就补投一个,没有结束信号时按退避探测(1 秒起、翻倍、封顶 30 秒),重连照旧全量补投。同一块里修掉的:每次投递 Attempt 记两次(上限 5 实际只允许 3 次)、下发之后的回写盖掉先到的 ACK / NACK / result、拒收烧投递次数(新 `NackToPending`)、在途计数只增不减(`SelectBestAgent` 被历史累计带偏;结果 / 拒收 / 取消三条路径都减、只在状态转换成功时减)、并发投递同一条任务时后到的回 502。做的时候自己引入、审读 diff 时发现又修掉的三处(各有一条红用例):过不了租户闸的任务挡住后面的、两条补投抢同一条任务时输掉的凭据被白扔、补投时帧写不出去还接着往下写。端到端在真实的 Windows Agent 与 WSL 里的真实 Linux Agent 上各 12 项,修前同一套脚本都是 6 过 / 6 不过。测试 900 → 930,账目见 CHANGELOG `[未发布] — 2026-12-22 Relay 调度` 节。
 >
 > **第五轮第三批(2026-12-22 ~ 23,未随版发布)**:任务 ID——上一批在基线日志里看到「一个任务 ID 被下发了 58 次」。最要紧的一条:**同一个 `task_id` 并发重复提交会互相覆盖**——查重是「先 `GetTask`、再 `SaveTask`」,两步之间没有互斥,`SaveTask` 无条件覆盖(用例:8 个并发全部回 202,任务列表里只剩最后一份;两个租户各给自己的 Agent 提交同一个 ID 也是两个都成功)。现在存储层有 `CreateTask`(bbolt / 内存:同一个写事务里「不存在才建」),普通 / 流式两个端点撞上回 409。**Relay 与 CLI 自己生成的 ID 撞号**:电源操作 / 脚本库运行 / 更新 / 批量的任务 ID 是「前缀 + 裸纳秒戳」(Windows 上同时提交 40 个电源操作只剩 18 条)、cron 任务的 ID 精确到秒(同一秒两次触发互相覆盖)、`randSuffix` 取的是时钟位——现在共用 `internal/uniq`(进程内严格递增的纳秒戳),这些入口的落盘也走 `CreateTask`(撞号是报错,不是覆盖)。顺着「拿时钟当 ID / 名字」把全仓再扫一遍又修掉同类:cron 规则的自动 ID 是毫秒戳、新建规则查重与落盘不原子(两个租户并发同一个规则 ID,两个都 201、同一规则到点触发两遍 → `CreateCronRule` + 持锁)、`task run` 的任务 ID 是毫秒戳(第四轮漏了这一处)、批量 / DAG 作业 ID / shell 会话 ID / 兜底 `transfer_id` 是裸纳秒戳;更新仓库的自动版本号、CLI 的自动快照名精确到秒、撞了静默覆盖(→ 撞名换序号 + 排它创建;显式版本号 / 显式 `--name` 同名覆盖不变)。★收尾时门禁在 Linux 上撞出一个既有的崩溃(不是本批改出来的,自 7-22 引入 bbolt 持久化起就在,v4.8.0 / v4.9.2 / v5.0.0 都含):`Store.GetTask` / `GetResult` 在读事务结束之后才解析指向 bbolt 内存映射的字节,并发写入让库扩容时进程段错误退出 → 解析挪进事务。测试 930 → 963,变异守护 44 处,账目见 CHANGELOG `[未发布] — 2026-12-23 任务 ID` 节。
+>
+> **第五轮第四批(2026-12-23,未随版发布)**:任务存储关闭——上一批写存储用例时在竞态检测下撞上过一次。最要紧的一条:**关库与并发读写是数据竞争,而且关库不等正在进行的读写**——`Store` 里只有 4 个写方法与 `Close` 持同一把互斥锁,其余 20 个方法不加锁读 `s.db`,`Close` 持锁把它置成 nil(竞态检测下 20 个方法各报一次;「检查非 nil → 被置成 nil → 调 `s.db.View`」会空指针 panic;库在读写进行中被关掉)。现在锁换成读写锁:除了 `Close`,每个方法在用 `s.db` 的整个期间持读锁,`Close` 持写锁等它们都返回再关库;写方法之间不再在 `Store` 这一层排队(互斥由 bbolt 负责)。用例 3 条:24 个公开操作每个单独一轮与关库并发(竞态检测下看)、关库等正在进行的读取(接缝,哪个平台都能跑)、关闭后的行为锁定。测试 963 → 966,变异守护 7 处(Linux `-race` 全杀;靠接缝的 2 处 Windows 上也杀),账目见 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节。
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 347 |
-| 代码行 | 38,100+(非测试 .go,`wc -l`,2026-12-23 实测;12-22 的 37,800+、37,300+、36,800+、36,700+、2026-12-21 的 36,200+、2026-12-18 的 34,900+ 是旧口径) |
+| Go 文件 | 348 |
+| 代码行 | 38,100+(非测试 .go,`wc -l`,2026-12-23 实测;同日早些时候的 38,100+、12-22 的 37,800+、37,300+、36,800+、36,700+、2026-12-21 的 36,200+、2026-12-18 的 34,900+ 是旧口径) |
 | Go 包 | 7 核心包(relay/agent/cmd/client/proto/console/executors) |
-| 测试用例 | 963(函数口径,门禁/徽章同源;运行口径 Windows 950 PASS + 4 SKIP、Linux 940 PASS + 7 SKIP〔PowerShell 依赖 / 要 /proc 的用例〕——2026-12-23 实测) |
+| 测试用例 | 966(函数口径,门禁/徽章同源;运行口径 Windows 953 PASS + 4 SKIP、Linux 943 PASS + 7 SKIP〔PowerShell 依赖 / 要 /proc 的用例〕——2026-12-23 实测) |
 | 基准测试 | 35 |
 | CLI 命令 | 50+ |
 | API 端点 | 40+ |
@@ -213,7 +215,7 @@ reins/
 
 ## 测试覆盖(v5.0.0,2026-12-21 复测)
 
-963 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 15 包全绿——Windows 950 PASS + 4 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫、`TestSnapshotShDoesNotListItsOwnPipeline` 与 `TestChunkWorkspaceProbeShFollowsParentChain`〔要 /proc,仅 Linux〕、`TestSDKSysinfoShScriptRunsOnThisHost`〔要真实的 /proc,仅非 Windows;MSYS 的 /proc 是模拟的〕),Linux 940 PASS + 7 SKIP(executors 的 7 个 PowerShell / ps1 依赖用例,既有)。函数口径与运行口径的差 = 平台构建标签孪生文件 + TestMain 助手行 − 3 个 fuzz 目标(`FuzzParseBinaryFrame` / `FuzzParseTunnelFrame` / `FuzzEnvelopeDecode` 以种子语料当普通用例跑,`^func Test` 数不到)。Windows 上不编译 11 个(`//go:build linux` monitor_procfs 3、`!windows` job_unix 2 + exitresult_unix 2 + stream_unix 1 + policy_deny_unix 1 + logs_tail_real_unix 2),Linux 上不编译 18 个(job_windows 2、exitresult_windows 2、stream_windows 1、config_set_windows 1、logs_tail_real_windows 2、ops_ps_real_windows 2、snapshot_windows 1、remote_quoting_windows 3、bracket_paths_windows 1、chunked_remote_windows 2、rescue_scripts_windows 1):Windows 963 − 11 − 1 + 3 = 954(950 PASS + 4 SKIP),Linux 963 − 18 − 1 + 3 = 947(940 PASS + 7 SKIP)(2026-12-21 ~ 22 用 `go list -test` 按 GOOS 取参与编译的测试文件逐包对账:「编译的测试函数 + fuzz 目标」与运行数每个包都相等,只有 proto 运行 49 > 函数 46——差的正是那 3 个 fuzz 目标)。★门禁数的是全部 `^func Test` 行,**含 `TestMain`**;自己的计数脚本若扣掉 `TestMain` 就会比门禁少 1——第四轮先按 764 写进了五份文档,被 `check-docs.sh` 拦下(实测 765)。按包分布与重点验证场景:
+966 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 15 包全绿——Windows 953 PASS + 4 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫、`TestSnapshotShDoesNotListItsOwnPipeline` 与 `TestChunkWorkspaceProbeShFollowsParentChain`〔要 /proc,仅 Linux〕、`TestSDKSysinfoShScriptRunsOnThisHost`〔要真实的 /proc,仅非 Windows;MSYS 的 /proc 是模拟的〕),Linux 943 PASS + 7 SKIP(executors 的 7 个 PowerShell / ps1 依赖用例,既有)。函数口径与运行口径的差 = 平台构建标签孪生文件 + TestMain 助手行 − 3 个 fuzz 目标(`FuzzParseBinaryFrame` / `FuzzParseTunnelFrame` / `FuzzEnvelopeDecode` 以种子语料当普通用例跑,`^func Test` 数不到)。Windows 上不编译 11 个(`//go:build linux` monitor_procfs 3、`!windows` job_unix 2 + exitresult_unix 2 + stream_unix 1 + policy_deny_unix 1 + logs_tail_real_unix 2),Linux 上不编译 18 个(job_windows 2、exitresult_windows 2、stream_windows 1、config_set_windows 1、logs_tail_real_windows 2、ops_ps_real_windows 2、snapshot_windows 1、remote_quoting_windows 3、bracket_paths_windows 1、chunked_remote_windows 2、rescue_scripts_windows 1):Windows 966 − 11 − 1 + 3 = 957(953 PASS + 4 SKIP),Linux 966 − 18 − 1 + 3 = 950(943 PASS + 7 SKIP)(2026-12-21 ~ 22 用 `go list -test` 按 GOOS 取参与编译的测试文件逐包对账:「编译的测试函数 + fuzz 目标」与运行数每个包都相等,只有 proto 运行 49 > 函数 46——差的正是那 3 个 fuzz 目标)。★门禁数的是全部 `^func Test` 行,**含 `TestMain`**;自己的计数脚本若扣掉 `TestMain` 就会比门禁少 1——第四轮先按 764 写进了五份文档,被 `check-docs.sh` 拦下(实测 765)。按包分布与重点验证场景:
 
 | 包 | 测试数 | _test 文件 | 重点场景 |
 |----|--------|--------|----------|
@@ -223,7 +225,7 @@ reins/
 | **proto** | 46 | 5 | 消息编解码/边界/二进制帧/tunnel;Envelope(ID 唯一/错误路径/宽容解码)+Heartbeat omitempty 向后兼容+多消息类型往返[round9] |
 | **internal/wsx** | 5 | 1 | 优先级写引擎(P0 控制帧不被 P1 数据饿死/写错误经 Done 回传/ctx 契约两段分层断言/Start 幂等)+done channel 池化纪律[2026-11-14] |
 | **internal/dagflow** | 14 | 1 | 图校验 8 类非法图逐一拒绝+环点名;串行启动序列 50 次重跑逐位一致;并发峰值恰守上限 3;失败级联+软依赖;ctx 取消 skipped 收尾;带环图不死锁 [v4.5.0];v4.6.0 relay 端到端失败级联剧场 |
-| **internal/taskstore** | 28 | 7 | 存储层任务读写/ListTasksQuery 下推过滤等价性(bbolt/MemoryStore×9 组)+Limit 口径[2026-11-14];租户过滤下推(bbolt/Memory 两存储逐条对拍)+ Agent 归属绑定持久化(重开保持 / 并发首注册只认一个)[2026-11-24];拒收回退 `NackToPending`(bbolt / 内存两实现:非终态回退并退次数、已是 pending 不动、终态与不存在报错、状态索引一致);创建不覆盖 `CreateTask`(bbolt / 内存两实现:建成 → 列得出 → 再建被拒且原记录不动 → CAS 之后仍被拒 → 删除后可重建;已关闭的 store 报错)与定时规则的 `CreateCronRule`(同一段,外加 `SaveCronRule` 仍无条件覆盖);读任务 / 结果的解析在读事务里做(读事务刚结束库就扩容——读出来完好;读事务刚结束 store 被关——这一次读取照常返回、进程不崩,任务 / 结果各一条;复现要先把桶写大到不能内联)[2026-12-23] |
+| **internal/taskstore** | 31 | 8 | 存储层任务读写/ListTasksQuery 下推过滤等价性(bbolt/MemoryStore×9 组)+Limit 口径[2026-11-14];租户过滤下推(bbolt/Memory 两存储逐条对拍)+ Agent 归属绑定持久化(重开保持 / 并发首注册只认一个)[2026-11-24];拒收回退 `NackToPending`(bbolt / 内存两实现:非终态回退并退次数、已是 pending 不动、终态与不存在报错、状态索引一致);创建不覆盖 `CreateTask`(bbolt / 内存两实现:建成 → 列得出 → 再建被拒且原记录不动 → CAS 之后仍被拒 → 删除后可重建;已关闭的 store 报错)与定时规则的 `CreateCronRule`(同一段,外加 `SaveCronRule` 仍无条件覆盖);读任务 / 结果的解析在读事务里做(读事务刚结束库就扩容——读出来完好;读事务刚结束 store 被关——这一次读取照常返回、进程不崩,任务 / 结果各一条;复现要先把桶写大到不能内联);关闭与并发读写(24 个公开操作每个单独一轮:8 个协程只调它、中途关库——不 panic、关了之后如实说「关了」〔优雅降级的 7 个回空值,其余 `ErrStoreClosed`;竞态检测下 20 个不持锁的方法各报一次〕;关库等正在进行的读取返回〔接缝把一次读卡在「事务已结束、还没返回」上〕;关闭后的行为锁定 + 公开操作登记数)[2026-12-23] |
 | **internal/uniq** | 2 | 1 | 进程内严格递增的纳秒戳(Relay 与 CLI 的任务 ID 共用):跟时钟走、时钟不动接着数;32 个协程 × 2000 次不重复[2026-12-22] |
 | **internal/cmdpolicy** | 4 | 2 | 命令策略黑/白名单交集语义/hints 指引 |
 | **internal/ca** | 7 | 1 | 内置 CA/enrollment/CRL |
@@ -235,7 +237,7 @@ reins/
 
 **深度测试(rounds 1-10)**:round 1 修复 `TestMultiAgentRoutingE2E` 永久失败;rounds 2-7 逐层加深(relay 路由 → 执行器 → console → mTLS → 审计 → 多租户);round 8 覆盖批量分发不变量(并发投递/聚合/退避重试/幂等/ctx 取消/进度状态机);rounds 9-10 工作区深度推进——补 SecretStore/ScriptLibrary/buffer_pool/rQueue/Envelope 等弱测模块,修复空闲 Agent 掉线循环(S7 heartbeat_ack)、脚本库路径穿越漏洞、Prom 指标前缀 typo、审计写盘静默丢记录。
 
-**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 63.5%——cmd/reins 57.6%、client 73.1%、agent 40.1%、relay 78.0%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
+**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 64.0%——cmd/reins 57.6%、client 73.1%、agent 40.1%、relay 78.1%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
 
 **测试运行**:`go test ./... -count=1`(单 relay 包约 10s)。基准:`go test ./relay/ -bench=.`(22 项)。
 
@@ -345,6 +347,12 @@ reins/
 - ★**「写大」的用例对 `GetResult` 不确定**:扩容之后新映射可能盖回旧地址,失效的那块内存里数据还是对的——把 `GetResult` 改回去的变异体 N44 拿它去杀、活了下来;改成在接缝里关库(映射一定被解除)的两条用例(任务 / 结果各一条)才确定地死。用例杀不死变异体时先问「这条用例的杀法是不是概率性的」。
 - ★**wsl.exe 的参数里带 `|` 会变成管道**:`wsl.exe … bash x.sh pkg 'A|B' 3` 到了 WSL 里被拆成三条命令(退出码 127、`$3: unbound variable`),第一遍还以为跑过了——正则写进文件、参数传 `@/mnt/d/…/x.txt`;看退出码,别只看最后一行有没有 `ok`。
 
+**第五轮第四批(2026-12-23,任务存储关闭)**:3 测(都在 internal/taskstore),963 → 966;对象是 `Store` 的关闭路径,账目在 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节。这一批的方法教训:
+- ★**并发用例把所有操作混在一起轮着调,杀不死「某一个方法没持锁」**:第一版用例 12 个协程轮着调 24 个操作、中途关库——修前代码上必红(20 份数据竞争报告),但变异守护里「只去掉一个方法的锁」的 4 个变异体全部存活:没持锁的那一次读 `s.db` 被别的访问挤出竞态检测的窗口。改成每个操作单独一轮(8 个协程只调它)才全杀、连跑两遍都是。并发用例的「修前红」和「守得住每一个变异体」是两回事。
+- ★**Windows 全绿不算完(又一次)**:这条缺陷在 Windows 上不带竞态检测完全看不出来(用例修前修后都绿)。给「关库要等正在进行的读取返回」补了一条靠接缝的用例(`afterReadView` 把一次读卡在「事务已结束、还没返回」上),修前在 Windows 与 Linux 上都红——并发语义里能靠卡点确定地验的那部分,不要只交给竞态检测。
+- ★**改并发语义会波及既有用例**:上一批两条「读事务刚结束 store 被关」的用例在接缝里调 `Store.Close`——`Close` 一旦要等读方法返回,就成了自己等自己(读方法持读锁、`Close` 等写锁、读方法在等接缝返回)。改成关底层的 bbolt 库(验的仍是「解析在读事务里做完」),变异体 N43 / N44 在改过的用例上仍然杀死。改锁之前先把「谁会在持锁期间回调出去」过一遍。
+- **变异体清单的三种「编译不过」**(这次三个都踩了):清单里重复声明跑器已有的常量、清单末尾多写一个 `];`、单个替换对套了两层方括号——跑器报 BROKEN 或语法错误。清单的结构约定照着上一份能跑的抄,别凭记忆写。
+
 ---
 
 ## 下一步(Next Steps)
@@ -367,7 +375,7 @@ reins/
 - **`deploy_init` 模板里的示例步骤是 PowerShell 命令**(`Move-Item app.exe.new app.exe -Force` 等;`rescue` 的两处已在第四轮第五批改成 `-LiteralPath` 并核对结果):模板给的是 Windows 的写法,Linux 的 Agent 上 `deploy run` 的 exec 步骤也只会发 powershell 任务——批量部署与 Linux 上的 playbook 一起看。
 - **★ Relay 不知道 Agent 的工作池有多大**(2026-12-22,第五轮第二批之后剩下的;协议变更,所有者定):补投现在全靠信号——Agent 每结束一个任务补投一个、没有信号按退避探测、重连时全量补投;重连那一下超出的会被拒一轮(之后按位置补)。让 Agent 在注册 / 心跳里带上池大小,才能从一开始就按位置投。
 - **`POST /api/tasks` 写帧失败时回 502,但任务留在 pending**(2026-12-22 没动):补投要等 Agent 重连;要么回 202「已排队」,要么把任务判失败——所有者定。
-- **任务存储关闭时与并发读写有数据竞争**(2026-12-22 竞态检测报的,下一批修):`Store.Close` 加锁写 `s.db = nil`,各方法不加锁读它——关机时若还有处理 goroutine 在跑会撞上(本批的测试收尾就撞了一次)。
+- **第五轮第四批已做(2026-12-23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节)**:任务存储关闭与并发读写的数据竞争、关库不等正在进行的读写(`Store` 换读写锁:`Close` 持写锁,其余方法持读锁)。
 - **显式版本号同名覆盖、上传进行中的版本可被下载到半个文件**(2026-12-22 查自动版本号时看到的,没动):`POST /api/updates/upload?version=vX` 再传一次会截断重写,上传中途断开时二进制已被删掉(同名覆盖的场景下只剩旧的 `.sha256`);下载端点边写边读,靠 Agent 的 SHA256 校验拦住。先写临时文件、传完再改名可以做;同名覆盖是保留还是拒绝——所有者定。
 - **传输与隧道的通道登记表按调用方给的 ID 无条件登记**(2026-12-23 收尾时读代码看到的,没动):`POST /api/transfer/upload` / `download` 与打开隧道都用请求里的 `transfer_id` / `tunnel_id` 直接登记等待通道与数据通道,ID 已在进行中时不拒绝——后到的请求顶掉前一个的通道,同一个 Agent 上另一个进行中的传输从此收不到自己的帧(等到超时),后到的请求读到的是前一个传输的数据。下一批用测试复现后修(登记时「已在使用」就回 409)。
 - **第五轮第三批已做(2026-12-22 ~ 23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 任务 ID`)**:同 ID 并发提交只有一个成功(`CreateTask`,bbolt / 内存)、Relay 与 CLI 自己生成的 ID 不撞号(`internal/uniq` 严格递增的纳秒戳;任务 / cron 规则 / `task run` / 批量 / DAG / shell 会话 / 兜底 `transfer_id`)、cron 规则新建的查重与落盘并进一个写事务(`CreateCronRule`)、自动版本号 / 自动快照名撞名不覆盖。
@@ -457,8 +465,6 @@ reins/
 - **Windows 下 Git Bash 直跑 reins.exe 偶发 0xC0000142 崩溃(2026-08-31,sess_610cef8e)**:症状为进程零输出直接退出,退出码 3221225794(=0xC0000142 STATUS_DLL_INIT_FAILED),`agent list`/`task run` 全崩,sleep 8 重试无效,次日自愈。**非代码缺陷**——该 exe 静态导入仅 kernel32.dll,崩溃发生在 loader 阶段(Go runtime 尚未启动),同一二进制(8/19 构建)前后均正常;定位为系统环境瞬态故障(desktop heap/会话资源耗尽或 AV 注入 DLL 初始化失败一类,当日机器同时出现文件被其他进程锁定、`rm: Device or resource busy` 等高负载征兆)。**规避**:`powershell -NoProfile -Command "& 'D:\...\reins.exe' <args>"` 包装调用(换了一条进程创建路径,当日实证恢复;注意时间自愈与包装效果的混杂,下次复现时先做三方对照再下结论)。**复现时的三步定位法**:① 同一 bash 里试 `cmd //c reins.exe version` 和 powershell 包装——隔离"Git Bash 创建进程特有"vs"系统级";② 试 `cmd //c ver`/`ping -n 1 127.0.0.1`——若同样 0xC0000142 则是系统级(desktop heap/AV),与 reins 无关;③ 查事件查看器 Application 日志 0xC0000142 记录与 Defender 操作日志。**连带坑**:`-s` 参数语义是"本地文件路径,os.Stat 失败则原样当脚本内容发远端"(`cmd/reins/main.go` uniqueNano 附近),PowerShell 里路径须用反斜杠;Temp 日期切换会清脚本,用前先 `ls` 确认存在。
 - **退出码 1 ≠ CLI 崩溃**:输出含「任务结果 成功: false / 退出码: 1 / 耗时」+ `reins: 任务执行失败` → 是远端脚本失败(常见为内嵌 JS 双引号/`$` 未转义的 ParserError,stderr 可能 GBK 乱码"锟斤拷"),reins 进程本身正常;无结果块且本地零输出退出才是 CLI 自身问题。远端脚本含引号/`$` 用 here-string `@'...'@` 或 base64;中文关键词用 `[char]0x8D37` 构造防编码损坏。
 
-## 已知坑位(踩坑实录)
-
 - **Windows Defender 拦"未签名新文件 rename 顶替运行中服务 exe"**(2026-09-17,4060 生产更新实证):`os.Rename(新文件 → 服务exe名)` 确定性 Access denied(4 次复现,与账户/ACL 无关——LocalSystem+全控+写测试通过),但同操作回滚(rename 原文件归位)与改名到其它名字、CopyItem 到同目录全部畅通。**绕法(生产验证过的 copy 舞步)**:脚本任务里 `Copy-Item exe→.bak` → `Rename exe→.exe.old-running` → `Copy-Item 新→exe` → 写 `.update-pending` 标记 → `Register-ScheduledTask+Start-ScheduledTask` 延迟重启(分离 powershell 子进程在服务会话内不执行,schtasks /create 又被命令策略拦——按拦截提示走原生 cmdlet)。根治=构建签名。dev 机(已脱敏)无此拦截,标准 push --path 直接过——**同构机器行为不同,更新失败先做 rename/copy 差分测试再选路径**。
 - **线上 relay 的 unit 文件与运行参数漂移**:`-install-token` 在运行进程有、unit 文件没有,systemctl restart 会静默丢参数——替换二进制前 diff `ps` 与 unit 的 ExecStart,以运行态为准补齐再重启(2026-09-17 实操踩到)。
 - **桌面会话里别经 e2e-fusion 平台跑控制台套件(2026-12-18)**:平台的进程驱动器用 `detached: true` 起 relay / agent(子进程没有控制台),而 Agent 给自己的子进程只设 `CREATE_NEW_PROCESS_GROUP`——UI 提交的 powershell 任务会新开可见窗口。按标志位推断、没有实测(实测就得弹一次窗)。要跑同样的步骤就让 relay / agent 继承当前(隐藏的)控制台:verify 技能的 `launch`,或自写脚本里 `spawn` 不设 `windowsHide` / `detached`。
@@ -514,6 +520,7 @@ reins/
 - **单引号里的 `|` 也会被当成管道**(2026-12-22):`node mutate.js … 'N22|N29'` 被拆成两条命令,前一条的输出进了不存在的 `N29'`,只看到「'N29' 不是内部或外部命令」。只跑子集时正则别带 `|`(写 `N2[29]`)。
 - **中文正则不能放在 `node -e` 里**(2026-12-22 又犯):`node -e "…"` 里的中文模式被转码,静默地一行都不匹配、也不报错——模式放进脚本文件,结果落文件再用 Read 看。
 - **`POST /api/tasks` 回 202 时任务帧可能还没到假 Agent**(2026-12-23 门禁上偶发一次):响应写在 WS 写入返回之后,假 Agent 的读循环是另一个 goroutine——数「Agent 收到几条」之前要等它收到(`waitBacklog`),不能在请求返回后立刻数。
+- **取「修前红」时把修好的文件换回修前的版本,跑完再打回补丁要逐字节核对**(2026-12-23):`git checkout HEAD -- <文件>` 之后跑红,再跑补丁脚本——对着事先留的副本 `cmp`,相同才算数(这次留的是 `store.fixed.go`)。补丁脚本自己也要先修到能跑(这次第一版把 `once` 的参数顺序写反了,报出来的锚点是一串空白)。
 
 ## 进入子项目前先读
 
