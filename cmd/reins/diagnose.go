@@ -96,8 +96,14 @@ func cmdTopology(cfg config, args []string) error {
 // === M2: diagnose 批量诊断 ===
 
 func cmdDiagnose(cfg config, args []string) error {
-	tag := extractArg(args, "--tag")
-	agentList := extractArg(args, "-a")
+	a, err := parseArgs(&cfg, args, "--tag", "-a")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("diagnose 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	tag, agentList := a.Get("--tag"), a.Get("-a")
 
 	var agentIDs []string
 	if agentList != "" {
@@ -283,8 +289,14 @@ func groupList(cfg config, args []string) error {
 }
 
 func groupRun(cfg config, args []string) error {
-	tag := extractArg(args, "--tag")
-	command := extractArg(args, "-c")
+	a, err := parseArgs(&cfg, args, "--tag", "-c")
+	if err != nil {
+		return err
+	}
+	tag, command := a.Get("--tag"), a.Get("-c")
+	if len(a.pos) > 0 {
+		return fmt.Errorf("group run 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
 	if tag == "" || command == "" {
 		return fmt.Errorf("用法: reins group run --tag <group> -c <command>")
 	}
@@ -295,27 +307,47 @@ func groupRun(cfg config, args []string) error {
 // === M4: compare 差异分析 ===
 
 func cmdCompare(cfg config, args []string) error {
-	a1 := posArg(args, 0)
-	a2 := posArg(args, 1)
-	if a1 == "" || a2 == "" {
-		return fmt.Errorf("用法: reins compare <agent-1> <agent-2>")
+	a, err := parseArgs(&cfg, args)
+	if err != nil {
+		return err
 	}
+	if len(a.pos) != 2 {
+		return fmt.Errorf("用法: reins compare <agent-1> <agent-2>(恰好两个位置参数)")
+	}
+	a1, a2 := a.pos[0], a.pos[1]
 	fmt.Printf("🔍 对比 %s vs %s\n\n", a1, a2)
 
 	// 并行采集两个 Agent 的信息(各自按平台选方言)
 	var wg sync.WaitGroup
 	var s1, s2 string
+	var e1, e2 error
 	wg.Add(2)
-	go func() { defer wg.Done(); s1, _ = compareCollect(cfg, a1) }()
-	go func() { defer wg.Done(); s2, _ = compareCollect(cfg, a2) }()
+	go func() { defer wg.Done(); s1, e1 = compareCollect(cfg, a1) }()
+	go func() { defer wg.Done(); s2, e2 = compareCollect(cfg, a2) }()
 	wg.Wait()
 
 	// 解析
 	var i1, i2 map[string]interface{}
-	json.Unmarshal([]byte(s1), &i1)
-	json.Unmarshal([]byte(s2), &i2)
-	if i1 == nil || i2 == nil {
-		return fmt.Errorf("采集失败")
+	u1 := json.Unmarshal([]byte(s1), &i1)
+	u2 := json.Unmarshal([]byte(s2), &i2)
+	// 修前采集的错误被丢掉,只说一句「采集失败」
+	bad := func(e, u error, m map[string]interface{}) bool { return e != nil || u != nil || m == nil }
+	if bad(e1, u1, i1) || bad(e2, u2, i2) {
+		var which []string
+		if bad(e1, u1, i1) {
+			which = append(which, a1)
+		}
+		if bad(e2, u2, i2) {
+			which = append(which, a2)
+		}
+		reason := "没有拿到数据"
+		for _, e := range []error{e1, u1, e2, u2} {
+			if e != nil {
+				reason = e.Error()
+				break
+			}
+		}
+		return fmt.Errorf("采集失败: %s 不可用(%s)", strings.Join(which, " 与 "), reason)
 	}
 
 	fmt.Printf("%-20s %-30s %-30s\n", "项目", a1, a2)

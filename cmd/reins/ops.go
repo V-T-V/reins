@@ -24,13 +24,17 @@ import (
 // === sysinfo 一次性系统体检 ===
 
 func cmdSysinfo(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	if agentID == "" {
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	if agentID == "" || len(a.pos) > 0 {
 		return fmt.Errorf("用法: reins sysinfo -a <agent>")
 	}
-	// 平台分派:Linux 走 sh(/proc+df 手拼同构 JSON),Windows 走 PowerShell(P1-4)
+	// 平台分派:Linux 走 sh(/proc+df 手拼同构 JSON),其余走 PowerShell(P1-4)。sh 版依赖 /proc,只认 Linux——
+	// macOS 的 Agent 没有 /proc,维持原行为(未验证)。
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, buildSysinfoScript(true), 15)
 	} else {
@@ -368,7 +372,7 @@ func cmdProc(cfg config, args []string) error {
 		if err := validProcTarget(target); err != nil {
 			return err
 		}
-		if isLinuxAgent(cfg, agentID) {
+		if usesShDialect(cfg, agentID) {
 			_, err = runOpsScript(cfg, agentID, procKillSh(target), 10)
 		} else {
 			_, err = runOpsTask(cfg, agentID, procKillPS(target), 10)
@@ -439,29 +443,30 @@ func procKillSh(target string) string {
 
 // === power 电源操作 ===
 
+// cmdPower 电源操作。--delay 修前只认 --delay=N 一种写法:`--delay 60` 被整个忽略——本机实测请求体里
+// delay=0,「延迟 60 秒关机」成了立刻关机;写错的值(--delay abc / -5)也照样下发。
 func cmdPower(cfg config, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("用法: reins power <shutdown|restart|sleep|lock> -a <agent>")
+	a, err := parseArgsSpec(&cfg, args, argSpec{value: []string{"-a", "--delay"}, bool: []string{"--force", "--yes", "-y"}})
+	if err != nil {
+		return err
 	}
-	agentID := extractArg(args, "-a")
+	if len(a.pos) == 0 {
+		return fmt.Errorf("用法: reins power <shutdown|restart|sleep|lock> -a <agent> [--delay 秒] [--force] [--yes]")
+	}
+	if len(a.pos) > 1 {
+		return fmt.Errorf("power 只接一个位置参数(操作),多余的是: %s", strings.Join(a.pos[1:], " "))
+	}
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
-	force := false
-	yes := false
-	delay := 0
-	for _, a := range args {
-		if a == "--force" {
-			force = true
-		}
-		if a == "--yes" || a == "-y" {
-			yes = true
-		}
-		if strings.HasPrefix(a, "--delay=") {
-			fmt.Sscanf(strings.TrimPrefix(a, "--delay="), "%d", &delay)
-		}
+	force := a.Has("--force")
+	yes := a.Has("--yes") || a.Has("-y")
+	delay, err := a.posCount("--delay", 0, 0, 86400)
+	if err != nil {
+		return err
 	}
-	op := args[0]
+	op := a.pos[0]
 	switch op {
 	case "shutdown", "restart", "sleep", "lock":
 	default:
@@ -507,22 +512,31 @@ func cmdPower(cfg config, args []string) error {
 
 // === monitor 流式监测 ===
 
+// cmdMonitor 流式监测。--interval / --duration 修前是 fmt.Sscanf:写错了(--interval abc)悄悄用默认值,
+// 0 和负数原样交给 Agent。
 func cmdMonitor(cfg config, args []string) error {
-	if len(args) == 0 {
+	a, err := parseArgs(&cfg, args, "-a", "--interval", "--duration")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) == 0 {
 		return fmt.Errorf("用法: reins monitor <top|cpu|mem|disk|net|gpu|svc> -a <agent> [--interval 3] [--duration 60]")
 	}
-	subCmd := args[0]
-	agentID := extractArg(args, "-a")
+	if len(a.pos) > 1 {
+		return fmt.Errorf("monitor 只接一个位置参数(子命令),多余的是: %s", strings.Join(a.pos[1:], " "))
+	}
+	subCmd := a.pos[0]
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
-	interval := 3
-	duration := 60
-	if v := extractArg(args, "--interval"); v != "" {
-		fmt.Sscanf(v, "%d", &interval)
+	interval, err := a.posCount("--interval", 3, 1, 3600)
+	if err != nil {
+		return err
 	}
-	if v := extractArg(args, "--duration"); v != "" {
-		fmt.Sscanf(v, "%d", &duration)
+	duration, err := a.posCount("--duration", 60, 1, 86400)
+	if err != nil {
+		return err
 	}
 
 	// 子命令映射到采集 metrics

@@ -42,13 +42,18 @@ var errTagNotImplemented = fmt.Errorf("标签存在 Agent 自己的配置里(con
 	"要改标签:在 Agent 上修改 config.json 的 tags 后重启 Agent;要由 Relay 侧统一维护标签,目前尚未实现")
 
 // tagArgs 校验 add / remove 的参数(-a 与至少一个 key[=value]),返回 agent 与键列表。
+// 修前是 extractArg + extractPosAll:不认识的参数悄悄丢掉。
 func tagArgs(args []string, wantValue bool) (string, []string, error) {
-	agentID := extractArg(args, "-a")
+	a, err := parseArgs(nil, args, "-a")
+	if err != nil {
+		return "", nil, err
+	}
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return "", nil, fmt.Errorf("-a <agent> 必填")
 	}
 	var keys []string
-	for _, kv := range extractPosAll(args, "-a", agentID) {
+	for _, kv := range a.pos {
 		if wantValue {
 			if !strings.Contains(kv, "=") {
 				return "", nil, fmt.Errorf("标签格式错误(需 key=value): %s", kv)
@@ -89,12 +94,18 @@ func tagRemove(cfg config, args []string) error {
 // tagList 列出标签(按标签名排序,输出稳定)。-a 只看一个 Agent;--tag k=v(或直接给一个
 // key=value)按标签过滤。
 func tagList(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	tagFilter := ""
-	for _, a := range extractPosAll(args, "-a", agentID) {
-		if strings.Contains(a, "=") {
-			tagFilter = a
-			break
+	a, err := parseArgs(&cfg, args, "-a", "--tag")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	tagFilter := a.Get("--tag")
+	for _, p := range a.pos {
+		if !strings.Contains(p, "=") {
+			return fmt.Errorf("tag list 不接位置参数(要按标签过滤写成 --tag key=value): %s", p)
+		}
+		if tagFilter == "" {
+			tagFilter = p
 		}
 	}
 	var resp struct {
@@ -143,27 +154,4 @@ func formatTags(tags map[string]string) string {
 		parts = append(parts, k+"="+tags[k])
 	}
 	return strings.Join(parts, ",")
-}
-
-// extractPosAll 提取所有位置参数(跳过 flag 及其值)。
-func extractPosAll(args []string, skipFlag string, skipVal string) []string {
-	var pos []string
-	skipNext := false
-	for _, a := range args {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if a == skipFlag || (skipVal != "" && a == skipVal) {
-			skipNext = true
-			continue
-		}
-		if strings.HasPrefix(a, skipFlag+"=") || (skipVal != "" && strings.HasPrefix(a, skipVal+"=")) {
-			continue
-		}
-		if a != "-" && !strings.HasPrefix(a, "-") {
-			pos = append(pos, a)
-		}
-	}
-	return pos
 }

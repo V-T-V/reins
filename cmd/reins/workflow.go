@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -207,28 +208,54 @@ func cmdAlert(cfg config, args []string) error {
 	}
 }
 
+// alertAdd 建告警规则(cron 规则,按周期跑一段 PowerShell 检查命令)。--gt / --lt 的值修前原样拼进那段
+// 命令:--gt "90); calc;" 也「告警规则已创建」;--gt 与 --lt 同时给时 --lt 被悄悄丢掉;--op 写错了按 gt。
 func alertAdd(cfg config, args []string) error {
-	agentID := extractArg(args, "--agent")
-	metric := extractArg(args, "--metric")
-	operator := extractArg(args, "--op")
-	thresholdStr := extractArg(args, "--gt")
-	if thresholdStr == "" {
-		thresholdStr = extractArg(args, "--lt")
-		operator = "lt"
+	a, err := parseArgs(&cfg, args, "--agent", "--metric", "--op", "--gt", "--lt", "--cron")
+	if err != nil {
+		return err
 	}
-	if operator == "" {
+	usage := "用法: reins alert add --agent <id> --metric cpu --gt 90 [--op gt|lt|ge|le] [--cron '*/1 * * * *']"
+	if len(a.pos) > 0 {
+		return fmt.Errorf("alert add 不接位置参数(多余的是: %s)\n%s", strings.Join(a.pos, " "), usage)
+	}
+	agentID, metric := a.Get("--agent"), a.Get("--metric")
+	gt, hasGt, err := a.floatFlag("--gt")
+	if err != nil {
+		return err
+	}
+	lt, hasLt, err := a.floatFlag("--lt")
+	if err != nil {
+		return err
+	}
+	if hasGt && hasLt {
+		return fmt.Errorf("--gt 与 --lt 二选一(阈值按大于还是小于比较)")
+	}
+	operator := a.Get("--op")
+	switch {
+	case operator != "":
+	case hasLt:
+		operator = "lt"
+	default:
 		operator = "gt"
 	}
-	cronExpr := extractArg(args, "--cron")
-	if cronExpr == "" {
-		cronExpr = "*/1 * * * *"
+	if !containsStr([]string{"gt", "lt", "ge", "le"}, operator) {
+		return fmt.Errorf("--op 只支持 gt / lt / ge / le,实际 %q", operator)
 	}
-
-	if agentID == "" || metric == "" || thresholdStr == "" {
-		return fmt.Errorf("用法: reins alert add --agent <id> --metric cpu --gt 90 [--cron '*/1 * * * *']")
+	if agentID == "" || metric == "" || (!hasGt && !hasLt) {
+		return fmt.Errorf("%s", usage)
 	}
 	if !containsStr([]string{"cpu", "mem", "disk"}, metric) {
 		return fmt.Errorf("metric 只支持: cpu / mem / disk")
+	}
+	threshold := gt
+	if hasLt {
+		threshold = lt
+	}
+	thresholdText := strconv.FormatFloat(threshold, 'f', -1, 64)
+	cronExpr := a.Get("--cron")
+	if cronExpr == "" {
+		cronExpr = "*/1 * * * *"
 	}
 
 	// 构造检查命令(根据 metric + operator + threshold)
@@ -236,13 +263,13 @@ func alertAdd(cfg config, args []string) error {
 	switch metric {
 	case "cpu":
 		checkCmd = `$cpu=[math]::Round((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples.CookedValue,1);` +
-			`if($cpu ` + psOperator(operator) + ` ` + thresholdStr + `){Write-Output ('ALERT: CPU='+$cpu+'%')};$cpu`
+			`if($cpu ` + psOperator(operator) + ` ` + thresholdText + `){Write-Output ('ALERT: CPU='+$cpu+'%')};$cpu`
 	case "mem":
 		checkCmd = `$os=Get-CimInstance Win32_OperatingSystem;$mem=[math]::Round(($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/$os.TotalVisibleMemorySize*100,1);` +
-			`if($mem ` + psOperator(operator) + ` ` + thresholdStr + `){Write-Output ('ALERT: MEM='+$mem+'%')};$mem`
+			`if($mem ` + psOperator(operator) + ` ` + thresholdText + `){Write-Output ('ALERT: MEM='+$mem+'%')};$mem`
 	case "disk":
 		checkCmd = `$d=Get-PSDrive C;$disk=[math]::Round($d.Used/($d.Used+$d.Free)*100,1);` +
-			`if($disk ` + psOperator(operator) + ` ` + thresholdStr + `){Write-Output ('ALERT: DISK='+$disk+'%')};$disk`
+			`if($disk ` + psOperator(operator) + ` ` + thresholdText + `){Write-Output ('ALERT: DISK='+$disk+'%')};$disk`
 	}
 
 	// 创建 cron 规则
@@ -261,7 +288,7 @@ func alertAdd(cfg config, args []string) error {
 
 	fmt.Printf("✅ 告警规则已创建\n")
 	fmt.Printf("   Agent: %s\n", agentID)
-	fmt.Printf("   条件: %s %s %s%%\n", metric, operatorStr(operator), thresholdStr)
+	fmt.Printf("   条件: %s %s %s%%\n", metric, operatorStr(operator), thresholdText)
 	fmt.Printf("   频率: %s\n", cronExpr)
 	fmt.Printf("   cron ID: %s\n", created.ID)
 	fmt.Printf("   (配 REINS_WEBHOOKS 环境变量可自动推送告警到 Slack/钉钉)\n")

@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -47,13 +48,34 @@ func (a cmdArgs) Has(name string) bool {
 // 全局 flag 一律认得,连接相关的(-s / --relay、-t / --token、--insecure、--cacert)写回 cfg;
 // 其余 "-" 开头的参数不认识就报错。单独的 "-" 是位置参数(stdin / stdout)。
 func parseArgs(cfg *config, args []string, valueFlags ...string) (cmdArgs, error) {
+	return parseArgsSpec(cfg, args, argSpec{value: valueFlags})
+}
+
+// argSpec 是一个子命令声明的参数。
+type argSpec struct {
+	value []string // 带一个值的 flag
+	bool  []string // 不带值的 flag,出现即真(--force、-y;`--force=false` 这种写法也认)
+	local []string // 与全局 flag 同名、但在这个命令里是本地含义的 flag(exec 的 -s 是脚本路径,不是 --relay
+	// 的简写)——照常取值,只是不写回 cfg;与它同义的全局写法(--relay)照常生效
+}
+
+// parseArgsSpec 同 parseArgs,按 spec 声明布尔 flag 与本地同名的 flag。
+func parseArgsSpec(cfg *config, args []string, spec argSpec) (cmdArgs, error) {
 	out := cmdArgs{flags: map[string]string{}}
 	value := map[string]bool{}
 	for _, f := range trailingGlobalValueFlags {
 		value[f] = true
 	}
-	for _, f := range valueFlags {
+	for _, f := range spec.value {
 		value[f] = true
+	}
+	boolean := map[string]bool{}
+	for _, f := range spec.bool {
+		boolean[f] = true
+	}
+	local := map[string]bool{}
+	for _, f := range spec.local {
+		local[f] = true
 	}
 	pending := "" // 正在等值的 flag
 	for _, tok := range args {
@@ -74,8 +96,13 @@ func parseArgs(cfg *config, args []string, valueFlags ...string) (cmdArgs, error
 			} else {
 				pending = name
 			}
-		case name == "--insecure":
-			out.flags[name] = "true"
+		case boolean[name] || name == "--insecure":
+			if hasValue && !strings.EqualFold(v, "true") && !strings.EqualFold(v, "false") {
+				return out, fmt.Errorf("参数 %s 不带值(要写也只能是 %s=true / false),实际 %s", name, name, tok)
+			}
+			if !hasValue || strings.EqualFold(v, "true") {
+				out.flags[name] = "true"
+			}
 		default:
 			return out, fmt.Errorf("未知参数: %s", tok)
 		}
@@ -83,19 +110,24 @@ func parseArgs(cfg *config, args []string, valueFlags ...string) (cmdArgs, error
 	if pending != "" {
 		return out, fmt.Errorf("参数 %s 需要一个值", pending)
 	}
-	applyTrailingGlobals(cfg, out.flags)
+	applyTrailingGlobals(cfg, out.flags, local)
 	return out, nil
 }
 
-// applyTrailingGlobals 把写在子命令后面的连接参数写回 cfg(输出格式不动)。
-func applyTrailingGlobals(cfg *config, flags map[string]string) {
+// applyTrailingGlobals 把写在子命令后面的连接参数写回 cfg(输出格式不动)。local 里的 flag 是这个
+// 命令自己的,与全局同名的那个写法不写回。
+func applyTrailingGlobals(cfg *config, flags map[string]string, local map[string]bool) {
 	if cfg == nil {
 		return
 	}
-	if v := firstFlag(flags, "-s", "--relay"); v != "" {
+	relayFlags := []string{"-s", "--relay"}
+	if local["-s"] {
+		relayFlags = relayFlags[1:]
+	}
+	if v := firstFlag(flags, relayFlags...); v != "" {
 		cfg.relay = v
 	}
-	if v := firstFlag(flags, "-t", "--token"); v != "" {
+	if v := firstFlag(flags, "-t", "--token"); v != "" && !local["-t"] {
 		cfg.token = v
 	}
 	if v := flags["--cacert"]; v != "" {
@@ -128,4 +160,18 @@ func (a cmdArgs) posCount(name string, def, min, max int) (int, error) {
 		return 0, fmt.Errorf("%s 应为 %d ~ %d 的整数,实际 %q", name, min, max, s)
 	}
 	return n, nil
+}
+
+// floatFlag 取严格解析的数值 flag(阈值之类):给了就必须是一个有限的数(NaN / Inf 不算)。
+// 第二个返回值报告这个 flag 给没给——0 也是合法的值,不能拿「等于 0」当「没给」。
+func (a cmdArgs) floatFlag(name string) (float64, bool, error) {
+	if !a.Has(name) {
+		return 0, false, nil
+	}
+	s := strings.TrimSpace(a.Get(name))
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, true, fmt.Errorf("%s 应为数字,实际 %q", name, s)
+	}
+	return f, true, nil
 }

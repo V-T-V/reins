@@ -31,7 +31,19 @@ func agentOS(cfg config, agentID string) string {
 	return ""
 }
 
-// isLinuxAgent 目标 Agent 是否 Linux 平台(未知平台返回 false,走 Windows 方言)。
+// 两个平台判断,别混用:
+//   - usesShDialect:目标 Agent 上有 POSIX shell(PowerShell 执行器只在 Windows 的 Agent 上注册,其余已知
+//     平台 Linux / macOS 都走 sh 脚本)。给通用的 sh 命令用——结束进程、建目录、tail、改配置、脚本语言推断。
+//     修前这些也只认 linux 前缀,macOS 的 Agent 被发 powershell 任务、被拒。
+//   - isLinuxAgent:目标 Agent 是 Linux。给用到 /proc 或 systemd 的命令用(系统体检、服务管理、进程守护、
+//     诊断、对比)——macOS 上没有这两样,这些命令维持原行为(macOS Agent 未验证)。
+//
+// 两者在平台查不到(Agent 不在线)时都是 false,走 Windows 方言(旧行为)。
+func usesShDialect(cfg config, agentID string) bool {
+	osName := agentOS(cfg, agentID)
+	return osName != "" && !strings.HasPrefix(osName, "windows")
+}
+
 func isLinuxAgent(cfg config, agentID string) bool {
 	return strings.HasPrefix(agentOS(cfg, agentID), "linux")
 }

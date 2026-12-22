@@ -70,7 +70,7 @@ func syncPush(cfg config, args []string) error {
 	// 在远端创建目标目录(双方言;原实现把 PS 与 mkdir -p 拼一条,Windows 上
 	// mkdir -p 部分报错靠吞、Linux 上整条是 PS 语法不可用)。建不成就停——此前错误被丢弃,
 	// 每个文件各自失败一遍。
-	linuxTarget := isLinuxAgent(cfg, agentID)
+	linuxTarget := usesShDialect(cfg, agentID)
 	mkdir := func(dir string) error {
 		if linuxTarget {
 			_, err := runOpsScript(cfg, agentID, fmt.Sprintf(`mkdir -p -- %s`, shQuote(dir)), 10)

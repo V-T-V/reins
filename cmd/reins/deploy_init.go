@@ -14,69 +14,44 @@ package main
 
 import (
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
 	"strings"
 )
 
-// reorderInitArgs 把混合顺序的参数重排为 flags-first。
-// Go flag 包在首个位置参数处停止解析——`deploy init myapp --force` 的
-// --force 会被静默丢弃(force 恒 false)。此处把 flag 连同其取值挪到
-// 位置参数之前,支持两种书写顺序。
-func reorderInitArgs(args []string) []string {
-	valueFlags := map[string]bool{"--template": true, "-template": true, "--o": true, "-o": true}
-	var flags, pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if valueFlags[a] && i+1 < len(args) {
-			flags = append(flags, a, args[i+1])
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			flags = append(flags, a)
-			continue
-		}
-		pos = append(pos, a)
-	}
-	return append(flags, pos...)
-}
-
-// deployInit 生成 playbook 模板文件。
+// deployInit 生成 playbook 模板文件。flag 写在名称前后都行;不认识的参数、多余的位置参数都报错
+// (修前用标准库 flag 包 + 手写的重排:名称后面多出来的位置参数被悄悄丢掉)。
 func deployInit(args []string) error {
-	fs := flag.NewFlagSet("deploy init", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "用法: reins deploy init <名称> [--template basic|zip-node] [-o 输出路径] [--force]")
-		fs.PrintDefaults()
-	}
-	template := fs.String("template", "basic", "模板: basic(上传+重启+验证) / zip-node(zip 包+镜像同步+npm+计划任务)")
-	out := fs.String("o", "", "输出路径(默认 <名称>.playbook.json)")
-	force := fs.Bool("force", false, "覆盖已存在的文件")
-	if err := fs.Parse(reorderInitArgs(args)); err != nil {
+	a, err := parseArgsSpec(nil, args, argSpec{value: []string{"--template", "-template", "-o", "--o"}, bool: []string{"--force"}})
+	if err != nil {
 		return err
 	}
-	name := posArg(fs.Args(), 0)
-	if name == "" {
-		return fmt.Errorf("缺少 playbook 名称: reins deploy init <名称> [--template basic|zip-node]")
+	if len(a.pos) != 1 {
+		return fmt.Errorf("用法: reins deploy init <名称> [--template basic|zip-node] [-o 输出路径] [--force](恰好一个位置参数,多余的是: %s)", strings.Join(a.pos, " "))
 	}
+	template := a.Get("--template", "-template")
+	if template == "" {
+		template = "basic"
+	}
+	out := a.Get("-o", "--o")
+	force := a.Has("--force")
+	name := a.pos[0]
 
 	var pb *PlayBook
-	switch *template {
+	switch template {
 	case "basic":
 		pb = basicPlaybook(name)
 	case "zip-node":
 		pb = zipNodePlaybook(name)
 	default:
-		return fmt.Errorf("未知模板: %s (可用: basic zip-node)", *template)
+		return fmt.Errorf("未知模板: %s (可用: basic zip-node)", template)
 	}
 
-	path := *out
+	path := out
 	if path == "" {
 		path = name + ".playbook.json"
 	}
-	if _, err := os.Stat(path); err == nil && !*force {
+	if _, err := os.Stat(path); err == nil && !force {
 		return fmt.Errorf("文件已存在: %s (覆盖请加 --force)", path)
 	}
 	data, err := json.MarshalIndent(pb, "", "  ")
@@ -86,7 +61,7 @@ func deployInit(args []string) error {
 	if err := os.WriteFile(path, append(data, '\n'), 0644); err != nil {
 		return err
 	}
-	fmt.Printf("✅ 已生成 %s (模板 %s,%d 步)\n", path, *template, len(pb.Steps))
+	fmt.Printf("✅ 已生成 %s (模板 %s,%d 步)\n", path, template, len(pb.Steps))
 	fmt.Printf("   下一步: 修改 target/workspace/vars 后 reins deploy validate %s\n", path)
 	return nil
 }
