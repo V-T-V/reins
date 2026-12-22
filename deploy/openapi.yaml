@@ -86,6 +86,8 @@ paths:
                   task_id: { type: string }
                   status: { type: string }
                   agent_id: { type: string }
+        "409":
+          description: task_id 已存在(重复提交;并发提交同一个 task_id 时恰好一个成功,其余 409)
     get:
       summary: 列出任务历史(过滤+分页)
       parameters:
@@ -587,6 +589,7 @@ paths:
         "200":
           description: text/event-stream(task_submitted/task_dispatched/task_progress/task_result 事件;task_progress 的 step=stdout 是任务 stdout 的一块原样字节——powershell 与 script 任务在执行期间陆续推送,message 含换行、可能切在行中间,percent 恒为 0,不是进度文案;其它 step 是进度文案。Agent 离线时回 task_queued 事件,任务落盘待投递;提交与策略拦截写审计,与 POST /api/tasks 一致。单条流最长 600 秒;客户端断开不会取消任务)
         "503": { description: Agent 离线且 Relay 未配置持久化,任务无法排队 }
+        "409": { description: task_id 已存在(并发提交同一个 task_id 时恰好一个成功,其余 409) }
 
   /api/enroll-token:
     post:

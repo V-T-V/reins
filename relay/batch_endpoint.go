@@ -84,7 +84,9 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	batchID := fmt.Sprintf("b-%d-%s", time.Now().UnixNano(), randSuffix(4))
+	// 纳秒戳(uniqueNano)而不是裸 time.Now:Windows 上连续调用常拿到同一个值,同时提交的两个批次会撞号,
+	// 后一个在登记表(sync.Map)里顶掉前一个——前一个批量的进度从此查不到
+	batchID := fmt.Sprintf("b-%d-%s", uniqueNano(), randSuffix(4))
 	progress := newBatchProgress(batchID, len(agentIDs))
 	tb := &trackedBatch{progress: progress, done: make(chan struct{}), createdAt: time.Now(), tenant: id.Tenant}
 	r.batches.Store(batchID, tb)
@@ -127,7 +129,10 @@ func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto
 	_ = ctx
 	now := time.Now().UnixMilli()
 	if r.store != nil {
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: submitted, Tenant: tenant})
+		// 新建:每次尝试的 ID 都不同(带尝试序号);ID 已存在时不覆盖
+		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: submitted, Tenant: tenant}); err != nil {
+			return "", fmt.Errorf("任务落盘失败: %w", err)
+		}
 	}
 	conn := r.agents.Conn(agentID)
 	if conn == nil {

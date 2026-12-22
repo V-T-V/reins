@@ -39,10 +39,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/V-T-V/reins/internal/uniq"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -421,7 +421,9 @@ func taskRun(cfg config, args []string) error {
 		*idemKey = defaultIdemKey(*agentID, *taskType, payload)
 	}
 
-	taskID := "cli-" + *taskType + "-" + fmt.Sprint(time.Now().UnixMilli())
+	// 纳秒戳(uniqueNano):此前是毫秒戳——第四轮把其余命令都换成了 uniqueNano,这一处漏了。Windows 上系统时间
+	// 隔一阵才走一格,背靠背跑两条 `task run` 会拿到同一个 ID,Relay 对重复的 task_id 回 409。
+	taskID := "cli-" + *taskType + "-" + fmt.Sprint(uniqueNano())
 	// 项目规则 ack:显式 > 本地 .reins/rules.md(打印全文,AI 上下文可见)>
 	// rules read 缓存。--no-rules 仅跳过自动来源,显式 --rules-ack 仍生效。
 	ack := *rulesAck
@@ -497,9 +499,6 @@ func taskRun(cfg config, args []string) error {
 // taskFailed 由 waitResult 设置,供 taskRun 判断是否返回任务失败退出码。
 var taskFailed bool
 
-// lastIdemNano 记录 defaultIdemKey 已用的最大纳秒戳,保证同进程内严格递增。
-var lastIdemNano atomic.Int64
-
 // defaultIdemKey 生成 CLI 默认幂等键:内容 hash(可读指纹) + 单调纳秒戳(唯一性)。
 // 时间戳保证每次 CLI 调用都是新执行意图,不命中 Agent 端幂等缓存;
 // hash 前缀保留内容指纹,便于在任务列表中人工识别。
@@ -508,20 +507,10 @@ func defaultIdemKey(agentID, taskType string, payload []byte) string {
 	return fmt.Sprintf("cli-%x-%d", h[:8], uniqueNano())
 }
 
-// uniqueNano 返回严格递增的纳秒戳。Windows time.Now 连续调用可能返回相同时刻
-// (实测同值),CAS 循环保证同进程内每次调用必大于上一次;时钟回拨时退化为 last+1。
-func uniqueNano() int64 {
-	for {
-		now := time.Now().UnixNano()
-		last := lastIdemNano.Load()
-		if now > last && lastIdemNano.CompareAndSwap(last, now) {
-			return now
-		}
-		if lastIdemNano.CompareAndSwap(last, last+1) {
-			return last + 1
-		}
-	}
-}
+// uniqueNano 返回严格递增的纳秒戳(实现挪到了 internal/uniq——Relay 侧的任务 ID 也用它):
+// Windows time.Now 连续调用可能返回相同时刻(实测同值),裸的 UnixNano 拼出来的 ID 会撞。
+// 做成变量是为了测试能换成钉住的序列。
+var uniqueNano = uniq.Nano
 
 // inferScriptDefaults -s 单独出现(未显式 -t)时自动推断 script 任务类型,
 // 且默认超时 60→120s(deploy PlayStep 同款)。显式 -t/--timeout 永远优先。

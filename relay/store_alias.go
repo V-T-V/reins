@@ -32,5 +32,7 @@ const (
 // 错误/构造函数转发。
 var ErrStoreClosed = taskstore.ErrStoreClosed
 
+var ErrCronRuleExists = taskstore.ErrCronRuleExists
+
 func OpenStore(path string) (*Store, error) { return taskstore.OpenStore(path) }
 func NewMemoryStore() *MemoryStore          { return taskstore.NewMemoryStore() }

@@ -37,6 +37,11 @@ type TaskStore interface {
 	// 返回 true = 这次调用真的退回了;已是 pending 的不改、返回 false;终态 / 不存在返回 error。
 	// 两个实现(bbolt / 内存)都必须实现——补投记账不允许只修一份。
 	NackToPending(taskID string) (bool, error)
+	// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改。
+	// SaveTask 是无条件覆盖——「先 GetTask 再 SaveTask」两步之间没有互斥,并发的同 ID 提交会全部过查重、
+	// 互相覆盖(2026-12-22 实测:同一个 task_id 并发提交 8 次,8 个都回 202)。凡是「新建」语义的入口都走它。
+	// 两个实现(bbolt / 内存)都必须实现——创建不覆盖不允许只修一份。
+	CreateTask(task StoredTask) error
 	// AgentTenant 返回 Agent 的服务端绑定租户(2026 租户加固:注册时由 Relay 按连接
 	// 凭据写入,是 Agent 归属的权威来源;离线后仍可查)。未绑定返回 ok=false。
 	// 两个实现(bbolt/内存)都必须实现——归属与租户过滤不允许只修一份。
@@ -386,26 +391,64 @@ func (s *Store) SaveTask(t StoredTask) error {
 	})
 }
 
+// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改——「查有没有」与「写进去」
+// 在同一个写事务里。UpdatedAt 为 0 时填当前时间;同时写状态索引(与 SaveTask 同)。
+func (s *Store) CreateTask(t StoredTask) error {
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = time.Now().UnixMilli()
+	}
+	data, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		id := []byte(t.Request.TaskID)
+		if tx.Bucket([]byte(bucketTasks)).Get(id) != nil {
+			return ErrTaskExists
+		}
+		if err := tx.Bucket([]byte(bucketTasks)).Put(id, data); err != nil {
+			return err
+		}
+		return tx.Bucket([]byte(bucketTasksByStatus)).Put(statusKey(t.Status, t.Request.TaskID), []byte{})
+	})
+}
+
+// afterReadView 测试接缝:GetTask / GetResult 的读事务结束之后调用(测试里在这里让库扩容、重新映射;生产里是 nil)。
+var afterReadView func()
+
 // GetTask 读取单个任务。
 // P2-7：db==nil 返回 nil（优雅降级）。
+//
+// 2026-12-23:解析挪进读事务里。bucket.Get 给的字节直接指向 bbolt 的内存映射,只在这次事务期间有效——
+// 此前在事务结束之后才解析,并发写入让库扩容(重新映射、旧地址被解除映射)时进程段错误退出
+// (Linux 门禁上被「同时提交 40 个电源操作」的用例撞出来一次:fatal error: fault,调用栈 json.Unmarshal ← GetTask)。
 func (s *Store) GetTask(taskID string) (*StoredTask, error) {
 	if s.db == nil {
 		return nil, nil
 	}
-	var raw []byte
+	var t StoredTask
+	found := false
 	err := s.db.View(func(tx *bolt.Tx) error {
-		raw = tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
-		return nil
+		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
+		if raw == nil {
+			return nil
+		}
+		found = true
+		return json.Unmarshal(raw, &t)
 	})
+	if afterReadView != nil {
+		afterReadView()
+	}
 	if err != nil {
 		return nil, err
 	}
-	if raw == nil {
+	if !found {
 		return nil, nil
-	}
-	var t StoredTask
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil, err
 	}
 	return &t, nil
 }
@@ -427,25 +470,29 @@ func (s *Store) SaveResult(taskID string, r proto.TaskResult) error {
 	})
 }
 
-// GetResult 读取任务结果。
+// GetResult 读取任务结果(解析在读事务里做,理由同 GetTask)。
 func (s *Store) GetResult(taskID string) (*proto.TaskResult, error) {
 	if s.db == nil {
 		return nil, nil
 	}
-	var raw []byte
+	var r proto.TaskResult
+	found := false
 	err := s.db.View(func(tx *bolt.Tx) error {
-		raw = tx.Bucket([]byte(bucketResults)).Get([]byte(taskID))
-		return nil
+		raw := tx.Bucket([]byte(bucketResults)).Get([]byte(taskID))
+		if raw == nil {
+			return nil
+		}
+		found = true
+		return json.Unmarshal(raw, &r)
 	})
+	if afterReadView != nil {
+		afterReadView()
+	}
 	if err != nil {
 		return nil, err
 	}
-	if raw == nil {
+	if !found {
 		return nil, nil
-	}
-	var r proto.TaskResult
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, err
 	}
 	return &r, nil
 }
@@ -625,9 +672,40 @@ func (s *Store) DeleteTask(taskID string) error {
 // ErrStoreClosed 存储已关闭。
 var ErrStoreClosed = errors.New("store closed")
 
+// ErrTaskExists CreateTask 时 task_id 已存在——新建不许覆盖(要覆盖用 SaveTask)。
+var ErrTaskExists = errors.New("task already exists")
+
 // --- H2 Cron 规则持久化 ---
 
-// SaveCronRule 保存定时任务规则。
+// ErrCronRuleExists CreateCronRule 时规则 ID 已存在——新建不许覆盖(要覆盖用 SaveCronRule)。
+var ErrCronRuleExists = errors.New("cron rule already exists")
+
+// CreateCronRule 新建定时规则:ID 已存在时返回 ErrCronRuleExists、什么都不改。
+// SaveCronRule 是无条件覆盖——调度器此前「先查再存」且两步之间没有互斥,并发的同 ID 提交会全部过查重、互相覆盖
+// (2026-12-22 实测:两个租户同时用同一个规则 ID 建规则,两个都回 201)。新建语义的入口走它。
+func (s *Store) CreateCronRule(rule CronRule) error {
+	data, err := json.Marshal(rule)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(bucketCrons))
+		if err != nil {
+			return err
+		}
+		if bucket.Get([]byte(rule.ID)) != nil {
+			return ErrCronRuleExists
+		}
+		return bucket.Put([]byte(rule.ID), data)
+	})
+}
+
+// SaveCronRule 保存定时任务规则(无条件覆盖;新建走 CreateCronRule)。
 func (s *Store) SaveCronRule(rule CronRule) error {
 	if s.db == nil {
 		return ErrStoreClosed
