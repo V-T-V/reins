@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-869-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-900-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -627,6 +627,8 @@ result, _ := c.StreamCommand(ctx, "agent-1", "ping 8.8.8.8", 30, func(event stri
 info, _ := c.Sysinfo("agent-1")
 ```
 
+`RunCommand` / `StreamCommand` / `Sysinfo` 按目标 Agent 的平台选 shell——Windows 走 PowerShell,Linux / macOS 走 `sh`(命令按目标 Agent 的 shell 语法写),混合机群上同一个调用都能用。错误带 Relay 的原因(策略 / 标签白名单 / 租户),不只是一个 HTTP 状态码;`Files().Upload` 带大小与 SHA256,Agent 落盘后核对。
+
 ### MCP Server(AI 客户端原生接入)
 
 `reins-mcp`(每个 Release 附带)把同样的运维能力暴露为 [Model Context Protocol](https://modelcontextprotocol.io) stdio 服务——纯标准库零新依赖。Claude Desktop / Cursor / 任何 MCP 客户端:
@@ -642,7 +644,7 @@ info, _ := c.Sysinfo("agent-1")
 }
 ```
 
-14 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。
+14 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。工具参数先在服务器里校验:缺必填项、数值超出范围会直接回 `isError` 并点名是哪个参数,不会向 Relay 发请求。
 
 ---
 
@@ -650,12 +652,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 322 |
+| Go 文件 | 331 |
 | 代码行 | 36,200+(非测试 .go,`wc -l`,2026-12-21 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 869(`^func Test` 全仓口径,2026-12-22) |
+| 测试用例 | 900(`^func Test` 全仓口径,2026-12-22) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |

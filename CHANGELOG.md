@@ -2,6 +2,78 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-22 Go SDK 与 MCP 服务器：Linux / macOS 的 Agent 上跑不了命令、并发下发撞任务 ID、错误没有原因、上传下载被 60 秒总超时掐断（测试 869 → 900）
+
+第五轮第一批，接 #23。前四轮的对象是 CLI 与 Relay；这一批换到 Go SDK（`github.com/V-T-V/reins/client`）与 MCP 服务器 `reins-mcp`（它就是用这个 SDK 写的）。最要紧的一条：**SDK 的 `RunCommand` / `StreamCommand` / `Sysinfo` 只会发 powershell 任务**——真实 Linux Agent 上 Relay 直接回 400「agent … 不支持任务类型 powershell」，SDK 与 MCP 的 `reins_run_command` 对非 Windows 的机器完全不可用，而 MCP 工具的说明里写着「Linux 走 sh」。其次是 Windows 上并发下发会撞任务 ID（200 个并发只有 12 个不同的 ID），以及所有错误都只有一句「HTTP 403」。
+
+端到端还顺带取证了一条 **Relay 调度的既有缺陷**（工作池满之后 pending 的任务没人补投，见「发现但没动」）——它涉及任务状态机，不在这批里修。做法与前几批相同：每条先用测试复现（红）再修（绿），最后在真实 Relay + 真实 Windows Agent 与 WSL 里的真实 Linux Agent 上各跑一遍（MCP 走 stdio JSON-RPC，SDK 走仓库外的探针程序）。
+
+### 修复
+
+- **`RunCommand` / `StreamCommand` / `Sysinfo` 在 Linux / macOS 的 Agent 上一律失败**。修前三处都只发 powershell 任务；对真实 Linux Agent 实测，Relay 回 400「agent … 不支持任务类型 powershell (能力: [script monitor file browse update shell xfer_offset update_dl])」。现在按目标 Agent 的平台选任务类型（Agent 列表的 `os` 字段是 `runtime.GOOS/runtime.GOARCH`）：Windows 与平台未知的（列表里查不到，或这个凭据看不了列表）维持 powershell——原本能用的调用不因为多出来的这次查询而失败；其余平台发 sh 脚本。**命令要按目标 Agent 的 shell 语法写**（按 PowerShell 写的命令在 Linux 上会按 sh 执行并报错）。平台查询受调用方的 ctx 约束（`StreamCommand` 取消时不被它卡住）。
+- **非 Windows 上的 `Sysinfo`**：一段 POSIX sh（Linux 门禁与 CI 上是 dash），输出与 Windows 版同字段的 JSON——`hostname / os / cpu / memTotal / memFree`；`cpu` 取 1 秒内 `/proc/stat` 的忙时间占比（%），没有 `/proc` 的平台是 `null`；内存单位与 Windows 版一致（MB）。
+- **任务 ID 撞号**。`Tasks().Run` / `StreamCommand` / 上传的 ID 是 `sdk-<纳秒戳>`：Windows 上 `time.Now` 连续调用常拿到同一个值——200 个并发下发只有 12 个不同的 task_id（单测实测），真实 Relay 上 4 个并发就有 1 个失败。现在纳秒戳之后带进程内递增序号。
+- **下载的 transfer_id 写死成 `dl-compress`**。Relay 按 transfer_id 给数据分流（`xferChannels[transferID]`，同 ID 的后一次注册顶掉前一次）——并发下载的第二次会让第一次永远等不到数据。现在每次下载一个 ID。
+- **错误没有原因**。`GET /api/agents: HTTP 403`——凭据、角色、标签白名单、路径策略、任务 ID 重复全一个样，SDK 的调用方（和 MCP 那头的 AI）无从判断该怎么办。现在带 Relay 返回的 `error` 字段（响应不是 JSON 就带开头一段原文）：`GET /api/agents: HTTP 403: agent 拒绝: 路径不在 allowed_roots 内`。
+- **`Secrets().Delete` 不看 HTTP 状态**：被拒（403）、凭据不存在（404）都当成功返回。
+- **任务被取消 → 报「任务超时」**。`Tasks().Run` 只把 completed / failed 当终态，被取消的任务要等超时窗口（timeout + 10 秒）走完才报「任务超时」（真实 Relay 上实测：取消已被受理（202），SDK 30 秒后还没返回）。现在终态里认 cancelled，立刻返回「任务已取消」；终态却没有结果也不再返回 `(nil, nil)`（修前 MCP 的 `reins_task_run` 把它显示成 `null`，看着像成功）。
+- **上传 / 下载 / 版本二进制的流被 http 客户端的 60 秒总超时掐断**。`http.Client.Timeout` 连读 body 也算在内：慢链路上大文件传到 60 秒被客户端自己掐断，而 Relay 那头的上限是 30 分钟。现在走流式连接：`Upload` / `Download` 没有 ctx 时上限 30 分钟，`UploadContext` / `DownloadContext` 由调用方的 ctx 决定；`Updates().DownloadStream` 返回的流整次（含读 body）上限 30 分钟。
+- **上传不带大小与校验和**：Agent 落盘后无从核对。现在能回退的 reader（`*os.File`、`bytes.Reader` 等）先算出大小与 SHA256 随请求发给 Relay，Agent 据此核对；不可回退但不超过 64MB 的先读进内存算；再大的不带（如实）。
+- **SDK 没有公开的下载方法**（只有按 gzip 解压的 `DownloadDecompressed`）→ 新增 `Download` / `DownloadContext`（原样字节）。
+- **`SubscribeEvents` 单行上限 256KB**（`bufio.Scanner` 的默认值）：`task_result` 事件带着整段 stdout，超过就「token too long」——整条流悄悄断掉、事件丢了（真实 Relay 上实测：命令输出 2MB，事件一个没收到）。现在用 `StreamExec` 同一个解析器（上限 64MB）；取消订阅返回 ctx 的错误（`errors.Is` 认得出），服务端关流返回 nil。
+- **`SubscribeTaskResult` 在事件流提前结束时干等到超时**：修前只有出错才报，流被服务端正常关掉时什么也不报。现在流一结束就返回「事件流结束: 没等到任务 X 的结果」。
+- **`Sysinfo` / `RunCommand` 失败不说原因**：「sysinfo 失败」；「exit 127: exit exit status 127」（真实 Linux Agent 上 `Get-Date` 的报错是 `sh: 1: Get-Date: not found`，在 stderr 里，错误里没有）。现在带退出码与 stderr 的第一行；MCP 的 `reins_run_command` 失败时把远端 stderr 全文（至多 4000 字符）附在错误里。
+- **MCP 服务器**：
+  - **工具参数不校验**：空的 `agent_id` 原样下发（Relay 回 400，AI 看到的是一句 HTTP 错误）、`timeout: -1` 与 `86401`、`limit: 100000`（把整份任务历史倒给 AI）、`delay: -1`、缺必填项报的是一句 JSON 解析错误；`task_type` 对、`payload` 缺的任务被下发并在远端失败（显示成一个结果）。现在按 inputSchema 核对必填项、数值范围在服务器里校验（`timeout` 1 ~ 86400、`limit` 1 ~ 1000、`delay` 0 ~ 86400）：isError 并点名是哪个参数，一个请求都不发给 Relay。
+  - **工具处理器 panic 直接冲垮 stdio 循环**（后面的请求全没人处理）→ 变成 isError，服务照常处理下一条。
+  - **stdin 上一行超过 8MB：静默退出码 0**（宿主只看到进程「正常结束」）→ 退出码 1 并在 stderr 说明；超限之前的请求照常得到响应。
+  - `reins_run_command` 的说明写清「命令按目标 Agent 的 shell 语法写」，其余工具的说明里写上参数范围。
+
+### 变更（升级须知）
+
+- SDK：`RunCommand` / `StreamCommand` / `Sysinfo` 在非 Windows 的 Agent 上现在会真的执行（修前被 Relay 以 400 拒绝）。
+- SDK 的错误文案变了：带 Relay 的原因。按旧文案（`…: HTTP 403` 结尾）做匹配的调用方要看一眼。
+- `Tasks().Run`：任务被取消立刻返回错误；终态没有结果返回错误（修前 `(nil, nil)`）。
+- `Upload` / 下载不再受 60 秒限制（没有 ctx 时上限 30 分钟）；`SubscribeEvents` 在取消时返回 `ctx.Err()`。
+- MCP：参数不对不再下发；`limit: 0` 现在报错（修前当 20）；stdin 超长行退出码 1（修前 0）。
+- 新增公开方法：`FileService.Download` / `DownloadContext` / `UploadContext`。
+
+### 发现但没动（留所有者 / 下一批）
+
+- ★**Relay 调度：工作池满之后 pending 的任务没人补投**。Agent 同时执行的任务数有上限（`max_concurrent_tasks`，默认 4）；池满时 Agent 回 NACK（`pool_full`），Relay 把任务回退 pending——但补投只在 Agent **重连**时发生（`dispatchPendingTasks`），reaper 只扫 dispatched / acknowledged。真实 Relay + 真实 Agent 实测：60 个并发下发，52 个卡在 pending 直到 SDK 超时；4 个并发加 1 个还在收尾的任务也会卡 1 个。CLI 的 `exec` / `task batch`、SDK、MCP、控制台连发都会撞到。修法涉及任务状态机（按空位补投，同时避免 NACK 风暴与重复投递），单独立项。
+- 读代码所见、还没用测试坐实：**Relay 的在途任务计数只增不减**。`dispatchTask` 下发时加一，可任务完成（`onTaskResult`）与被拒（NACK）两条路径都不减，只有 reaper 回退时才减；`SelectBestAgent` 的评分是 `CPU×0.4 + 内存×0.3 + 在途数×10`（注释里写着「任务权重最高」）——照读法，每完成一个任务就给这台 Agent 永久加 10 分，7 个任务之后历史累计就压过任何 CPU / 内存差距。和上一条放在同一批修。
+- `UploadCompressed`（发送前 gzip——Agent 落盘的是 gzip 数据，注释里写着「Agent 需在写入前解压」，没有实现）与 `DownloadDecompressed`（假设对端发的是 gzip）这一对名不副实，没动。
+- `Tasks().List(limit)` 在 SDK 侧不设上限（Relay 自己夹到 500）；MCP 侧已经校验。
+- MCP 一次 `tools/call` 是同步的，`notifications/cancelled` 不打断正在执行的工具。
+- `reins_power` 经 MCP 调用没有二次确认（CLI 有 `--yes`）：受标签白名单与审计约束，是设计如此；要不要加确认，所有者定。
+- macOS Agent 没有实测（没有机器）：方言选择放宽到了 macOS；sh 版体检在没有 `/proc` 的平台上 `cpu` 是 `null`。
+- 上一节列的其余各项不变：按标签批量部署、`update rollback`、`health-check` 的退出码语义、`allow_all_roots` 的口径、控制台 CSP、Agent 子进程 `CREATE_NO_WINDOW`。
+
+### 验证
+
+- 单元 / 集成（新增 31 个测试函数：client 22、cmd/reins-mcp 9；全仓 869 → 900）：
+  - 能在修前的代码〔ad70775〕上编译的 27 个里 24 个是红的，另 3 个是覆盖用例（`TestSDKDialectFallsBackWhenThePlatformIsUnknown`、`TestSDKSubscribeEventsReturnsCtxErrOnCancel`、`TestMCPAcceptsGoodArgumentsAndPassesThemThrough`）；4 个用到新符号（`serve` / `maxLine` / `idNow` / `sysinfoShScript`），在修前的代码上编译不过。修前证据是把**最终版**的测试文件原样放到修前的代码上跑的（去掉那 4 个）。
+  - 假 Relay（`httptest`）记录每个下发的任务、请求体与 query：`TestSDKRunCommandPicksTheAgentDialect`（Windows / Linux / macOS / 不在列表里四种）、`TestSDKStreamCommandPicksTheAgentDialect`、`TestSDKSysinfoOnNonWindowsAgent`、`TestSDKTaskIDsAreUniqueUnderConcurrency`（200 个并发；修前只有 12 个不同的 ID）、`TestSDKIDsStayUniqueWhenTheClockStandsStill`（把取时间的函数钉成常数——序号那一位在哪个平台上都确定地验到）、`TestSDKSecretDeleteReportsFailure`、`TestSDKErrorsCarryTheRelayReason`（GET / POST / DELETE / 上传）、`TestSDKRunReturnsWhenTheTaskIsCancelled`、`TestSDKRunDoesNotReturnNilWithoutAnError`、`TestSDKUploadSendsSizeAndChecksum`（`bytes.Reader` 与 `*os.File`）、`TestSDKDownloadsUseDistinctTransferIDs`、`TestSDKUpdateDownloadStreamIsNotCutShort`、`TestSDKSubscribeEventsAcceptsLargeEvents`、`TestSDKSubscribeTaskResultReturnsWhenTheStreamEnds`、`TestSDKSysinfoFailureSaysWhy`、`TestSDKRunCommandFailureIncludesStderr`；MCP 侧 `TestMCPRejectsBadArgumentsBeforeCallingTheRelay`（14 种无效参数，一种都不碰 Relay）、`TestMCPRunCommandPicksTheAgentDialect`、`TestMCPTaskWithNoResultIsNotOk`、`TestMCPToolPanicBecomesIsError`、`TestMCPErrorTextCarriesTheRelayReason`、`TestMCPRunCommandFailureShowsStderr`、`TestMCPServeReportsOversizedLine`、`TestMCPServeAnswersEachRequestOnce`。
+  - 真实执行：sh 版体检脚本在 Linux 门禁 / CI 上真的跑一遍（dash + 真实的 `/proc`：字段齐全、cpu / 内存是数字）；Windows 上跳过——MSYS 的 `/proc` 是模拟的（`/proc/stat` 全 0），起进程又慢。
+  - 白盒三条：把带总超时的 http 客户端的 `Timeout` 调到 200ms、假 Relay 等 600ms 再回——上传、下载、版本二进制的流都不经过它（修前都被掐断）。
+  - 变异守护：把这一批的 30 处写法逐个改回「想当然的写法」，每一处都有用例变红（Windows 上 28 处、Linux 上 3 处——体检脚本的两处与任务 ID 的序号那处只在 Linux 上跑得到 / 才有意义；任务 ID 那条把时钟钉死之后两边都杀）。变异抽检逮到两件事：MCP「不追加 stderr」对原有用例存活——SDK 的错误里已经带了 stderr 第一行，同一个断言两处都能满足，把关键信息放到第二行才分得清；任务 ID 的序号在 Linux 上本来就不重复，把取时间的函数做成变量、钉成常数才杀得掉。
+- 端到端（真实 Relay + 真实 Agent + 真实 `reins-mcp`〔stdio JSON-RPC〕+ 仓库外的 SDK 探针；只打回环；Agent 不带 `power_allowed` 标签——电源操作 Relay 一律拒绝，本机不可能真的关机）：
+  - Windows Agent：36 项全过——MCP 的 initialize / tools/list（14 个工具、没有 `required:null`）、`reins_run_command`、6 种无效调用一个任务都不下发（Relay 的任务计数不变）、`reins_sysinfo`、`reins_task_run`、`reins_power` 被拒且错误带原因、stdin 超长行退出码 1；SDK 的 `RunCommand` / `StreamCommand` / `Sysinfo`、并发下发、上传 3MB（`bytes.Reader`）与 12MB（`*os.File`）后远端 SHA256 一致、`Download` 两份、三个并发 `Download` 各是各的内容、删除不存在的凭据报错、电源被拒带原因、任务被取消后很快返回「已取消」、`SubscribeEvents` 收到 2MB 的 `task_result` 事件、`DownloadStream`（20MB）与上传的一致、不存在的版本 / 错的 token 带原因；全程没有任何电源任务下发。修前同一套脚本：16 过 / 17 不过（另 2 项基线没有对应的 API）。
+  - Linux Agent（WSL2 Ubuntu 24.04，dash）：34 项全过——同一批检查，外加「PowerShell 语法的命令按 sh 执行并报找不到命令、错误带 stderr」。修前同一套脚本：11 过 / 20 不过——`reins_run_command` / `RunCommand` / `StreamCommand` / `Sysinfo` 在 Linux Agent 上全是 `POST /api/tasks: HTTP 400`。
+  - 修前的表现与红证据留在本机（仓库外的 `D:\Temp\reins-r3\`：`b4-red-base-final.json` 与 `b4-red-base-final-summary.json`〔27 个里 24 红 / 3 绿逐个列名〕、`b4-mutants-win-final2.txt`、`b4-mut-wsl-*-final2.txt`、`tools\e2e-sdkmc-wt.mjs`、`tools\e2e-sdkmc-linux.sh`、`e2e-sdkmc-win-run5.txt`、`e2e-sdkmc-linux-run4.txt` 与它们对基线的 `*-base-run1.txt`、`evidence-poolfull\`）。
+- 门禁（数字见 AGENTS「指标」）：测试 869 → 900；Windows 887 PASS + 4 SKIP；Linux 877 PASS + 7 SKIP；golangci-lint 0；`-race` 0 数据竞争；六平台交叉编译；`check-docs.sh` 过。第一遍最终轮 lint 报过 6 条 `bodyclose`（SDK 里「读完再关」包成了辅助函数，linter 只认调用点上的 `resp.Body.Close()`）→ 拆成只负责读的 `drainBody`、关流留在调用点上（行为不变），之后端到端、变异守护、门禁在最终代码上整个重跑了一遍。
+- 没量的：macOS Agent；上传 / 下载在真实慢链路上超过 60 秒的情形（用白盒替代）；工作池满时的行为只取证、没修。
+
+### 这一批的方法教训
+
+- ★**端到端里「怎么都过不了」的那一项，先读被测系统的日志再改脚本**：60 个并发 SDK 任务 52 个超时，第一反应是把并发数调小绕过去；翻 Relay 日志才看到一行行 `收到 NACK … reason=pool_full，回退 pending`，再对着代码确认补投只在 Agent 重连时发生。压不上去的不是脚本，是被测系统的一个缺陷。
+- ★**变异体对原有用例存活，先问是测试没守、还是两处改动重叠**：MCP「不追加 stderr」那个变异体对刚写的用例存活——不是用例没写，是 SDK 的错误里已经带了 stderr 第一行，同一个断言两处都能满足。重叠的修复要有各自分得开的断言（关键信息放到第二行）。
+- ★**时钟相关的用例把时钟钉死**：任务 ID 的序号在 Linux 上杀不掉（纳秒戳本来就不重复）——把取时间的函数做成变量、钉成常数，哪个平台都确定地验；真实时钟那条并发用例留着当复现。
+- ★**基线没有对应的 API 时，对照脚本标 n/a，不硬凑**：SDK 修前没有公开的 `Download`，端到端对基线跑时那两项如实标成 n/a，修前证据由客户端单测给（写死 `dl-compress` 的三次下载 ID 相同）。
+- **平台分支的用例要在那个平台上跑**：变异脚本的「失效」一栏要当红看——三个变异体因为改完留下没用的 import / 引用了不存在的变量而编译不过，换成能编译的写法才算数；只在 Linux 上跑的用例在 Windows 上是 SKIP，变异体当然「存活」。
+- **白盒替代慢链路**：没法在测试里等 60 秒，就把客户端的 Timeout 调小、让假 Relay 等得比它久——测的是「这条路走不走那个带总超时的客户端」，不是 60 秒这个数。
+- ★**门禁脚本的退出码必须反映结果**：自己的一条龙门禁只把各步的退出码打印出来、自己永远退出 0——第一遍最终轮 lint 报着 6 条，它照样收尾于「gates exit=0」，是逐行读输出才发现的。改成任一步不过就非零退出，并拿修前那份导出做了红绿对照（旧脚本退出 0、新脚本退出 1）。这和本仓 `check-docs.sh` 在 2026-11-18 修掉的 `set -e` 静默死是同一类病：看门禁要把每一步的结果读到，别只认最后一行的退出码。
+
 ## [未发布] — 2026-12-22 其余命令的旧参数解析：exec 崩溃 / 死锁、power --delay 被忽略、参数写错不报错；deploy batch 从未接通（测试 844 → 869）
 
 第四轮第五批，接 #22。前四批把 CLI 里最危险的几组命令（运维命令、net / find / config、分片传输）的参数解析换成了严格解析；这一批把**剩下的全部换完**：还在用 `extractArg` / `posArg` / `fmt.Sscanf` / 标准库 `flag` 的命令（exec、power、monitor、sysinfo、update、diagnose / compare / group、inventory / health-check / history、tag、rescue、deploy、workflow alert、file 的参数入口）统一走 `parseArgs`——flag 写错报错、数值写错报错、flag 的值不算位置参数、写在子命令后面的 `--relay / --token / --cacert / --insecure` 照常生效。其中三条是崩溃或「反向执行」：`exec --parallel -1` 是 panic、`--parallel 0` 是死锁；`power shutdown --delay 60` 的空格写法被整个忽略——本机抓包请求体里 `delay=0`，「延迟 60 秒关机」成了立刻关机。
