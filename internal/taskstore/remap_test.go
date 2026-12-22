@@ -89,9 +89,14 @@ func TestGetTaskAndResultSurviveRemapAfterReadView(t *testing.T) {
 	}
 }
 
-// TestGetTaskFinishesParsingBeforeCloseUnmaps 读事务结束之后 store 被关闭(映射被解除):解析已经做完,进程不崩。
+// closeUnderlyingDB 关掉底层的 bbolt 库(映射被解除),不动 s.db、不经 Store 的锁。
+func closeUnderlyingDB(s *Store) { _ = s.db.Close() }
+
+// TestGetTaskFinishesParsingBeforeCloseUnmaps 读事务结束之后底层的库被关闭(映射被解除):解析已经做完,进程不崩。
 //
-// 与上一条同一个缺陷的确定性版本:Close 一定把映射解除——修前接缝里一关,随后去解析那块已解除映射的内存就是段错误。
+// 与上一条同一个缺陷的确定性版本:关库一定把映射解除——修前接缝里一关,随后去解析那块已解除映射的内存就是段错误。
+// 这里关的是底层的 bbolt 库、不走 Store.Close:第五轮第四批起 Store.Close 要等正在进行的读写返回(它们持读锁),
+// 而接缝正是在读方法里被调用的——走 Store.Close 会自己等自己。
 func TestGetTaskFinishesParsingBeforeCloseUnmaps(t *testing.T) {
 	s := newFilledStore(t)
 	if err := s.SaveTask(StoredTask{Request: proto.TaskRequest{TaskID: "c1", Type: proto.TaskPowerShell, AgentID: "a", Payload: []byte(`{"command":"Get-Date"}`), Timeout: 30}, Status: StatusDispatched, Tenant: "acme"}); err != nil {
@@ -100,7 +105,7 @@ func TestGetTaskFinishesParsingBeforeCloseUnmaps(t *testing.T) {
 	closed := 0
 	afterReadView = func() {
 		closed++
-		_ = s.Close()
+		closeUnderlyingDB(s)
 	}
 	t.Cleanup(func() { afterReadView = nil })
 
@@ -109,11 +114,11 @@ func TestGetTaskFinishesParsingBeforeCloseUnmaps(t *testing.T) {
 		t.Fatalf("接缝应触发 1 次,实际 %d 次", closed)
 	}
 	if err != nil || got == nil || got.Request.TaskID != "c1" || got.Status != StatusDispatched || got.Tenant != "acme" {
-		t.Fatalf("读事务结束之后 store 被关:这一次读取应照常返回 c1,实际 %+v (err=%v)", got, err)
+		t.Fatalf("读事务结束之后 底层的库被关:这一次读取应照常返回 c1,实际 %+v (err=%v)", got, err)
 	}
-	// 库已经关了:之后的读取如实回空(优雅降级),接缝不再触发
-	if got, err := s.GetTask("c1"); got != nil || err != nil || closed != 1 {
-		t.Fatalf("关闭之后再读应优雅回空,实际 %+v (err=%v,closed=%d)", got, err, closed)
+	// 库已经关了(Store 不知道:s.db 还指着它):之后再读不崩——如实报错
+	if got, err := s.GetTask("c1"); err == nil {
+		t.Fatalf("底层库关了之后再读应报错,实际 %+v", got)
 	}
 }
 
@@ -126,7 +131,7 @@ func TestGetResultFinishesParsingBeforeCloseUnmaps(t *testing.T) {
 	closed := 0
 	afterReadView = func() {
 		closed++
-		_ = s.Close()
+		closeUnderlyingDB(s)
 	}
 	t.Cleanup(func() { afterReadView = nil })
 
@@ -135,9 +140,9 @@ func TestGetResultFinishesParsingBeforeCloseUnmaps(t *testing.T) {
 		t.Fatalf("接缝应触发 1 次,实际 %d 次", closed)
 	}
 	if err != nil || res == nil || !res.Success || res.Stdout != "ok" {
-		t.Fatalf("读事务结束之后 store 被关:这一次读取应照常返回结果,实际 %+v (err=%v)", res, err)
+		t.Fatalf("读事务结束之后 底层的库被关:这一次读取应照常返回结果,实际 %+v (err=%v)", res, err)
 	}
-	if res, err := s.GetResult("c1"); res != nil || err != nil || closed != 1 {
-		t.Fatalf("关闭之后再读应优雅回空,实际 %+v (err=%v,closed=%d)", res, err, closed)
+	if res, err := s.GetResult("c1"); err == nil {
+		t.Fatalf("底层库关了之后再读应报错,实际 %+v", res)
 	}
 }
