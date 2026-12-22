@@ -384,7 +384,9 @@ systemctl restart reins-relay
 
 ```bash
 # Relay:换旧二进制重启
-# Agent:reins update rollback -a <agent>
+# Agent:没有单独的「回滚」命令(reins update rollback 尚未实现)。自更新后 60 秒健康检查失败会自动回滚;
+#       手动回滚 = 把旧版本再推一次:reins update push -a <agent> --version <旧版本> --force
+#       (主从部署的从节点用 reins rescue rollback)
 ```
 
 ---
