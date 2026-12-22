@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-869-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-900-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -193,6 +193,8 @@ out, _  := c.RunCommand("agent-1", "Get-Date", 10)
 res, _  := c.StreamCommand(ctx, "agent-1", "ping 8.8.8.8", 30, func(ev string, d json.RawMessage) { fmt.Println(ev, string(d)) })
 ```
 
+`RunCommand` / `StreamCommand` / `Sysinfo` pick the shell from the target Agent's platform — PowerShell on Windows, `sh` on Linux / macOS — so one call works across a mixed fleet (write the command in the target's shell syntax). Errors carry the Relay's reason (policy, tag whitelist, tenant) rather than a bare HTTP status; `Files().Upload` sends the size and SHA256, and the Agent checks what lands on disk against that checksum.
+
 Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo root (e.g. "never kill the kiosk shell during business hours", "exclude node_modules/ from deploys"). Agents must `rules read` (content-fingerprint ack, 30s cache) before mutation tasks are accepted; edit the rules and old acks are rejected immediately. The rejection never echoes the fingerprint, so "skip reading, replay the ack" doesn't work.
 
 ### MCP server (native AI-client integration)
@@ -210,14 +212,14 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 }
 ```
 
-14 curated tools (`reins_run_command`, `reins_list_agents`, `reins_batch_run`, `reins_power`, cron, …) with JSON-Schema inputs — the [AI-agent quickstart](#ai-agent-quickstart--claude-on-a-real-windows-box) above is this path. Full tool list and per-client configs: [docs/mcp.md](./docs/mcp.md); TypeScript reference implementation: [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp). The rules gate applies regardless of client — MCP, SDK or CLI hit the same execution-layer checkpoint.
+14 curated tools (`reins_run_command`, `reins_list_agents`, `reins_batch_run`, `reins_power`, cron, …) with JSON-Schema inputs — the [AI-agent quickstart](#ai-agent-quickstart--claude-on-a-real-windows-box) above is this path. Full tool list and per-client configs: [docs/mcp.md](./docs/mcp.md); TypeScript reference implementation: [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp). The rules gate applies regardless of client — MCP, SDK or CLI hit the same execution-layer checkpoint. Tool arguments are validated in the server first: a missing required field or an out-of-range number comes back as `isError` naming the parameter, and nothing is sent to the Relay.
 
 ## Project stats
 
 | | |
 |---|---|
-| Go files / LOC | 322 / 36,800+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-22) |
-| Tests / benchmarks | 869 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-22) |
+| Go files / LOC | 331 / 37,300+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-22) |
+| Tests / benchmarks | 900 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-22) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |

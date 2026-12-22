@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -145,12 +144,13 @@ func (c *Client) StreamExec(ctx context.Context, task proto.TaskRequest, handler
 	}
 }
 
-// StreamCommand 快捷方式:流式执行 PowerShell 命令。
+// StreamCommand 快捷方式:流式执行命令。任务类型按 Agent 的平台选(Windows 与平台未知的走 PowerShell,
+// 其余走 sh,同 RunCommand——修前一律 powershell,Linux / macOS 的 Agent 一律被拒)。
 func (c *Client) StreamCommand(ctx context.Context, agentID, command string, timeout int, handler StreamHandler) (*proto.TaskResult, error) {
-	payload, _ := json.Marshal(map[string]string{"command": command})
+	taskType, payload := c.shellJob(ctx, agentID, command)
 	task := proto.TaskRequest{
-		TaskID:  fmt.Sprintf("sdk-stream-%d", time.Now().UnixNano()),
-		Type:    "powershell",
+		TaskID:  newID("sdk-stream"),
+		Type:    taskType,
 		AgentID: agentID,
 		Payload: payload,
 		Timeout: timeout,
