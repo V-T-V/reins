@@ -28,7 +28,7 @@ type Config struct {
 	RelayURLs []string          `json:"relay_urls,omitempty"`
 	Token     string            `json:"token,omitempty"`     // 鉴权 token（非 mTLS 模式）/ enrollment token（mTLS 首次注册）
 	Tags      map[string]string `json:"tags,omitempty"`      // 业务标签
-	Heartbeat time.Duration     `json:"heartbeat,omitempty"` // 心跳间隔，默认 15s
+	Heartbeat time.Duration     `json:"heartbeat,omitempty"` // 心跳间隔，默认 15s(写成 "15s" 这样的串;整数按纳秒算)
 	// MTLS 启用 mTLS 模式（wss:// + 客户端证书）。为 true 时 Token 作为 enrollment token（首次），
 	// 证书获取后用 mTLS 连接，不再用 token。为 false 时走 ws://+token 明文模式（向后兼容）。
 	MTLS bool `json:"mtls,omitempty"`
@@ -232,11 +232,7 @@ func loadConfig(args []string) (cmd string, cfg Config, err error) {
 		return "", cfg, err
 	}
 
-	// 默认 AgentID 持久化
-	if cfg.AgentID == "" {
-		cfg.AgentID = generateAgentID()
-		_ = saveConfig(cfg) // 持久化生成的 ID
-	}
+	ensureAgentID(&cfg)
 
 	if len(args) == 0 {
 		return "run", cfg, nil // 服务模式由 SCM 调起，无子命令
@@ -263,16 +259,108 @@ func loadConfig(args []string) (cmd string, cfg Config, err error) {
 	return cmd, cfg, nil
 }
 
+// ensureAgentID 配置里没有 agent_id 时生成一个并持久化(下次启动还是同一个 ID)。
+func ensureAgentID(cfg *Config) {
+	if cfg.AgentID == "" {
+		cfg.AgentID = generateAgentID()
+		_ = saveConfig(*cfg) // 持久化生成的 ID
+	}
+}
+
 // readConfigFile 读配置文件并覆盖到 cfg 上;文件不存在(或读不了)就原样返回 cfg。
 func readConfigFile(path string, cfg Config) (Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return cfg, nil
 	}
-	if err := json.Unmarshal(b, &cfg); err != nil {
+	if err := unmarshalConfig(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("配置文件 %s 解析失败: %w", path, err)
 	}
 	return cfg, nil
+}
+
+// unmarshalConfig 解析配置文件。heartbeat / auto_update 两个时长字段既认纳秒整数(一直以来的写法),
+// 也认 "30s" / "1h" 这样的串——Config 的注释一直推荐后一种,可 time.Duration 自己只读整数,
+// 照着注释写 "1h" 的 Agent 读配置就失败(服务模式下是崩溃循环)。存回文件时仍是整数(回滚到旧版本也读得懂)。
+//
+// 做法:先把这两个键从原文里摘出来,其余的照旧交给 json.Unmarshal,最后按字段名填回去。
+func unmarshalConfig(b []byte, cfg *Config) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	pick := func(key string) (json.RawMessage, bool) {
+		v, ok := raw[key]
+		delete(raw, key)
+		return v, ok
+	}
+	heartbeat, hasHeartbeat := pick("heartbeat")
+	autoUpdate, hasAutoUpdate := pick("auto_update")
+	rest, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(rest, cfg); err != nil {
+		return err
+	}
+	parse := func(key string, v json.RawMessage, dst *time.Duration) error {
+		var n int64
+		if err := json.Unmarshal(v, &n); err == nil {
+			*dst = time.Duration(n)
+			return nil
+		}
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return fmt.Errorf("字段 %s 应当是纳秒整数,或带单位的时长串(如 \"30s\"、\"1h\")", key)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("字段 %s 的时长 %q 认不出(可以写 \"30s\"、\"5m\"、\"1h\")", key, s)
+		}
+		*dst = d
+		return nil
+	}
+	if hasHeartbeat {
+		if err := parse("heartbeat", heartbeat, &cfg.Heartbeat); err != nil {
+			return err
+		}
+	}
+	if hasAutoUpdate {
+		if err := parse("auto_update", autoUpdate, &cfg.AutoUpdateInterval); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// loadServiceConfig 服务模式生效的配置:读文件、补默认值,再把会闯祸的值收回安全范围。
+// 第二个返回值是改了什么(给日志用)。
+func loadServiceConfig(path string) (Config, []string, error) {
+	cfg, err := readConfigFile(path, DefaultConfig())
+	if err != nil {
+		return cfg, nil, err
+	}
+	return cfg, cfg.neutralizeForService(), nil
+}
+
+// neutralizeForService 把「写错了会闯祸」的配置值改到安全范围,返回改了什么。
+//
+// install / run 是配错了就拒绝启动(Validate);服务模式没有人看着,拒绝启动等于远端的 Agent 直接失联,
+// 所以改成「改到安全范围 + 日志里大声说」。只动会让 Agent 自己闯祸的两项;
+// 角色、并发数这些只影响行为选择的值不动(与此前一致)。
+func (c *Config) neutralizeForService() []string {
+	var notes []string
+	// 配置里的整数是纳秒:写 15 的人以为是 15 秒,实际心跳会每秒发上万条。
+	if c.Heartbeat != 0 && c.Heartbeat < 5*time.Second {
+		notes = append(notes, fmt.Sprintf("heartbeat 配的是 %v(不到 5 秒),已按 15s 处理——配置文件里的整数是纳秒,要写秒数请写成 \"15s\" 这样的串", c.Heartbeat))
+		c.Heartbeat = 15 * time.Second
+	}
+	// 同理:30 不是 30 分钟,是 30 纳秒——轮询会把 Relay 的 /api/updates/latest 打满。
+	if c.AutoUpdateInterval != 0 && c.AutoUpdateInterval < time.Minute {
+		notes = append(notes, fmt.Sprintf("auto_update 配的是 %v(不到 1 分钟),已关闭自动更新——要开请写成 \"30m\" 这样的串", c.AutoUpdateInterval))
+		c.AutoUpdateInterval = 0
+	}
+	return notes
 }
 
 // saveConfig 持久化配置到文件（用于服务模式重启后恢复）。
@@ -281,13 +369,14 @@ func saveConfig(cfg Config) error {
 	return saveConfigFile(configPath(), cfg)
 }
 
-// saveConfigFile 把配置写到指定路径(0600)。
+// saveConfigFile 把配置写到指定路径(0600)。先写临时文件再改名:写到一半断电,配置文件不会是半截的
+// (半截的 config.json 读不出来,服务模式下就是崩溃循环)。
 func saveConfigFile(path string, cfg Config) error {
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0600)
+	return atomicWriteFile(path, b, 0600)
 }
 
 // normalizeRelayURL 把用户输入的简写地址补全为完整 WS URL。

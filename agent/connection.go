@@ -52,6 +52,9 @@ func NewAgent(cfg Config, disp *executors.Dispatcher) *Agent {
 // WithCerts 注入 mTLS 证书（C8）。
 func (a *Agent) WithCerts(c *AgentCerts) *Agent { a.certs = c; return a }
 
+// relayURL 当前连的是哪个 Relay(主地址,或故障切换后的备用地址)。
+func (a *Agent) relayURL() string { return a.cfg.RelayURL }
+
 // mtlsHTTPClient 构造用 AgentCerts 的 http.Client（跳过 Relay 证书 ServerName 校验兜底）。
 func mtlsHTTPClient(certs *AgentCerts) *http.Client {
 	tlsCfg := certs.TLSConfig()

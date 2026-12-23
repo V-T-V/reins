@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/V-T-V/reins/executors"
 )
@@ -48,25 +51,27 @@ func run(args []string) int {
 		return 0
 	}
 
-	// 处理无需配置文件的命令
+	// 服务管理命令:管的是「这台机器上装的那个服务」,服务名从配置文件里读(按 -role 装的服务叫
+	// reins-slave / reins-master;此前这几个命令写死了 reins-agent,管不到按角色装的服务)。
+	// 只读配置,不生成 AgentID、不写回。
 	switch args[0] {
 	case "version", "-v", "--version":
 		fmt.Printf("reins-agent %s\n", version)
 		return 0
 	case "uninstall":
-		if err := uninstallService(); err != nil {
+		if err := uninstallService(controlConfig()); err != nil {
 			log.Fatalf("卸载失败: %v", err)
 		}
 		log.Printf("已卸载")
 		return 0
 	case "stop":
-		if err := stopService(); err != nil {
+		if err := stopService(controlConfig()); err != nil {
 			log.Fatalf("停止失败: %v", err)
 		}
 		log.Printf("已停止")
 		return 0
 	case "status":
-		serviceStatus()
+		serviceStatus(controlConfig())
 		return 0
 	case "-h", "--help", "help":
 		fmt.Printf(usage, version)
@@ -98,7 +103,7 @@ func run(args []string) int {
 			log.Fatalf("安装失败: %v", err)
 		}
 	case "start":
-		if err := startService(); err != nil {
+		if err := startService(cfg); err != nil {
 			log.Fatalf("启动失败: %v", err)
 		}
 		log.Printf("已启动")
@@ -110,12 +115,26 @@ func run(args []string) int {
 	return 0
 }
 
+// controlConfig 服务管理命令用的配置:只为了从里面推出服务名。
+// 配置文件没有或读不懂时按默认名字 reins-agent 操作并告警——卸载 / 停止不该因为配置坏了就做不了。
+func controlConfig() Config {
+	cfg, err := readConfigFile(configPath(), Config{})
+	if err != nil {
+		log.Printf("[agent] 配置文件读不了,按默认服务名 reins-agent 操作: %v", err)
+	}
+	return cfg
+}
+
 // runServiceFromConfig 服务模式入口（无参数，从配置文件加载）。
 func runServiceFromConfig() {
-	_, cfg, err := loadConfig(nil)
+	cfg, notes, err := loadServiceConfig(configPath())
 	if err != nil {
 		log.Fatalf("配置加载失败: %v", err)
 	}
+	for _, n := range notes {
+		log.Printf("[agent] 配置已修正: %s", n)
+	}
+	ensureAgentID(&cfg)
 	disp := buildDispatcher(cfg)
 	if err := runServiceMode(cfg, disp); err != nil {
 		log.Fatalf("服务运行失败: %v", err)
@@ -142,6 +161,45 @@ func runForeground(cfg Config, disp *executors.Dispatcher) {
 	}
 }
 
+// agentCertsDir 证书目录(默认是 <exeDir>/data;用例里换成临时目录)。
+var agentCertsDir = agentDataDir
+
+// certRetryDelay 服务模式下注册失败后隔多久再试。
+var certRetryDelay = 5 * time.Second
+
+// setupAgentCertsWithRetry 服务模式用的版本。服务模式没有人看着、ctx 只在停止服务时取消:
+// 此前注册失败只记一条日志就带着「没有证书」去连——断电后 Agent 比 Relay 先起来,就会永远停在
+// 「服务在跑、就是不上线」,直到有人重启服务。现在连不上的那一类失败按退避重试;
+// Relay 明确拒绝的(令牌无效、没开 mTLS)重试也不会变,立刻返回,由调用方按老办法处理。
+func setupAgentCertsWithRetry(ctx context.Context, a *Agent, cfg Config) error {
+	if !cfg.MTLS {
+		return nil
+	}
+	delay := certRetryDelay
+	for {
+		err := setupAgentCerts(ctx, a, cfg)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var refused *httpStatusError
+		if errors.As(err, &refused) && (refused.code < 500 || refused.code == http.StatusServiceUnavailable) {
+			return err
+		}
+		log.Printf("[service] mTLS 证书还没拿到(%v),%v 后再试", err, delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		if delay *= 2; delay > time.Minute {
+			delay = time.Minute
+		}
+	}
+}
+
 // setupAgentCerts 在 mTLS 模式下加载或换取客户端证书，注入到 Agent。
 // 非 mTLS 模式直接返回（向后兼容 ws://+token）。
 // G1 修复（A1）：原实现 enroll 整条链是死代码，从不调用。
@@ -149,7 +207,7 @@ func setupAgentCerts(ctx context.Context, a *Agent, cfg Config) error {
 	if !cfg.MTLS {
 		return nil // 非 mTLS 模式，跳过
 	}
-	certs := NewAgentCerts(cfg.RelayURL, agentDataDir())
+	certs := NewAgentCerts(cfg.RelayURL, agentCertsDir())
 	if err := certs.LoadOrEnroll(ctx, cfg.AgentID, cfg.Token); err != nil {
 		return fmt.Errorf("证书加载/注册失败: %w", err)
 	}

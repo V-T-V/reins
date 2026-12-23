@@ -46,8 +46,14 @@ func (p *program) run() {
 	// M1 主从架构:master 角色启动本地看门狗
 	StartWatchdog(p.cfg)
 	a := NewAgent(p.cfg, p.disp)
-	// G1 修复:服务模式也接线 mTLS(与 runForeground 一致)
-	if err := setupAgentCerts(p.ctx, a, p.cfg); err != nil {
+	// G1 修复:服务模式也接线 mTLS(与 runForeground 一致)。
+	// 连不上的那一类失败在里面按退避重试,拿到证书才往下走;这里拿到的错误只有两种:
+	// 服务被停止(ctx 取消),或 Relay 明确拒绝(令牌无效、没开 mTLS)。
+	if err := setupAgentCertsWithRetry(p.ctx, a, p.cfg); err != nil {
+		if p.ctx.Err() != nil {
+			return // 停止服务
+		}
+		// Relay 明确拒绝:和以前一样记一条日志继续——Relay 没开 mTLS 时,带着 token 照样连得上
 		log.Printf("[service] mTLS 证书初始化失败: %v", err)
 	}
 	if err := a.Run(p.ctx); err != nil && p.ctx.Err() == nil {
@@ -129,8 +135,9 @@ func installService(cfg Config) error {
 	return nil
 }
 
-func uninstallService() error {
-	s, err := serviceNew(&program{}, serviceConfig(Config{}))
+// uninstallService 卸载服务。cfg 只用来推出服务名(按 -role 装的服务叫 reins-slave / reins-master)。
+func uninstallService(cfg Config) error {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -138,24 +145,24 @@ func uninstallService() error {
 	return s.Uninstall()
 }
 
-func startService() error {
-	s, err := serviceNew(&program{}, serviceConfig(Config{}))
+func startService(cfg Config) error {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
 	return s.Start()
 }
 
-func stopService() error {
-	s, err := serviceNew(&program{}, serviceConfig(Config{}))
+func stopService(cfg Config) error {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
 	return s.Stop()
 }
 
-func serviceStatus() {
-	s, err := serviceNew(&program{}, serviceConfig(Config{}))
+func serviceStatus(cfg Config) {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		log.Printf("[agent] %v", err)
 		return
