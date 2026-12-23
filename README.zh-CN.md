@@ -60,7 +60,7 @@
                         │        │ dispatch                                              │
    Web 控制台           │  ┌─────▼──────────────────────────────────────────────────┐  │
    (内嵌前端)           │  │            EventBus + BatchDispatcher(批量分发)         │  │
-                        │  │  TaskStore(bbolt/Redis) + Reaper(超时回收) + Scheduler│  │
+                        │  │  TaskStore(bbolt)      + Reaper(超时回收) + Scheduler│  │
                         │  └─────────────────────┬──────────────────────────────────┘  │
                         │        反向 WS 长连接    │ 智能调度(负载均衡选最优 Agent)    │
                         │  mTLS + 内置 CA + CRL   │ Prometheus /metrics + pprof        │
@@ -85,7 +85,7 @@
 
 **数据流**:CLI/Web → HTTP REST → Relay 路由 → 命令策略校验 → RBAC 多租户鉴权 → 审计 hash chain → EventBus 投递 → 反向 WS → Agent 执行 → 结果回流(SSE/轮询)。
 
-**水平扩展**:多 Relay 通过 Redis 共享 `TaskStore` + Pub/Sub 事件联邦,Agent 多 Relay 故障切换。
+**水平扩展**:目前没有。`TaskStore` 是接口,但只有 bbolt 这一种持久化实现;Redis 后端与多 Relay 之间的事件联邦没有实现(v4.1 的两份草稿在 v4.2 删掉了,从来没有接上 Redis 客户端)。Agent 可以配 `relay_urls` 备用列表,一个 Relay 连不上时改连下一个——各 Relay 之间不共享状态。单 Relay 的实际上限没有压测数据。
 
 ---
 
@@ -228,7 +228,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | **Session 录屏** | asciinema v2,可回放 |
 | **可观测性** | slog + Prometheus + pprof;Agent 本地 `127.0.0.1:7781/metrics`(xfer 计数/会话/重连/uptime) |
 | **Webhook 告警** | Slack/钉钉/企业微信;5 事件(任务失败/Agent 离线/策略拦截/电源操作/证书撤销),`-webhooks` flag 或 `REINS_WEBHOOKS` |
-| **水平扩展** | TaskStore interface + Redis + Pub/Sub |
+| **水平扩展** | 没有实现(`TaskStore` 接口已留,目前只有 bbolt);单 Relay + Agent 的备用 Relay 列表(`relay_urls`,各 Relay 状态不共享) |
 | **智能调度** | `GET /api/scheduler/best` 按 CPU*0.4+内存*0.3+在途任务*10 选最低载 Agent;CPU/内存取 monitor 采样回流(2 分钟 TTL,过期按无数据处理) |
 | **AI Agent SDK** | `client.New()` → 45+ 方法 + 流式执行 |
 
@@ -275,7 +275,7 @@ reins --relay http://<relay-host>:7780 --token <token> monitor top -a <agent-id>
 | 服务器 | `SERVER=<your-server> ./scripts/deploy-to-server.sh` |
 | Nginx 反代 | 见 `nginx-rmm.conf`(子路径部署 + TLS 终端) |
 
-详细操作见 [DEPLOYMENT.md](./DEPLOYMENT.md)。生产建议:Nginx/Traefik 做 TLS 终端,Relay 后端;Agent 通过 `wss://` 连接;多 Relay 共享 Redis。
+详细操作见 [DEPLOYMENT.md](./DEPLOYMENT.md)。生产建议:Nginx/Traefik 做 TLS 终端,Relay 后端;Agent 通过 `wss://` 连接。
 
 ### Agent 自更新(公网链路用 --path 引用模式)
 
@@ -665,7 +665,7 @@ info, _ := c.Sysinfo("agent-1")
 ### 诚实的边界
 
 - **Windows Agent 一等公民**;Linux Agent 覆盖 script/monitor + 15 组方言化运维命令(约 85%)——已在 Ubuntu 24.04/WSL2 实测全链路(linux relay+agent+sh 脚本执行+方言化 sysinfo,Windows CLI 跨系统操作)。
-- **单 Relay 是默认部署形态**;多 Relay 故障切换与 Redis TaskStore/EventBus 联邦已实现并有测试,生产硬化持续中。
+- **单 Relay 是目前唯一的部署形态**:多 Relay 之间共享状态(Redis 后端、事件联邦)没有实现;Agent 的 `relay_urls` 只是连不上时改连下一个 Relay,两边状态各管各的。单 Relay 的实际上限没有压测数据。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
 - **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。

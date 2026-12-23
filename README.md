@@ -39,7 +39,7 @@ It is an open-source alternative to Teleport (access plane) and MeshCentral/Tact
 
 | | |
 |---|---|
-| **Self-hosted, single binary** | Relay is one static Go binary (Docker/Helm/systemd also provided). No database required — bbolt by default, Redis optional for horizontal scale. |
+| **Self-hosted, single binary** | Relay is one static Go binary (Docker/Helm/systemd also provided). No database required — bbolt is embedded, with no external dependency. |
 | **Zero inbound ports** | Agents dial *out* over WebSocket/wss. Your hosts stay unreachable from the internet; NAT and home/office networks just work. |
 | **Windows remote operations, first-class** | PowerShell execution, interactive shell, service/process control, scheduled tasks, screenshots, GUI & browser automation, power ops — see the [Windows capability map](#windows-fleets-first-class) below. |
 | **Enterprise security primitives** | mTLS with built-in CA, per-device client certs, CRL revocation, credentials bound **server-side** to a tenant and role (`tenant:role:secret` — a claimed prefix never decides identity), object-level tenant isolation (agents, tasks, audit, live events, secrets), enforced roles (`viewer` is read-only), command black/allow-lists enforced on both Relay and Agent, append-only audit hash chain, session recording (asciinema v2), secrets with TTL + one-time use. |
@@ -227,7 +227,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 ### Honest limitations
 
 - **Windows agent is first-class**; the Linux agent covers script/monitor + dialect-aware CLI ops (~85%) — validated end-to-end on real Ubuntu 24.04/WSL2 (linux relay + agent, sh-script execution, dialect-aware sysinfo driven from the Windows CLI).
-- **Single Relay is the default deployment**; multi-relay failover and the Redis TaskStore/EventBus federation exist and are tested, but production-hardening continues.
+- **Single Relay is the only deployment shape today.** `TaskStore` is an interface, but bbolt is its only persistent implementation: a Redis backend and event federation between Relays are **not implemented** (the early stubs were removed in v4.2 and never had a Redis client). Agents can list backup Relays (`relay_urls`) and move to the next one when one is unreachable, but Relays do not share state, and the single-Relay ceiling has not been load-tested.
 - **Tenant isolation is not a hard multi-tenant boundary.** Everyone on a Relay shares one process, one command policy and one update repository, and the Relay operator can do anything. Isolate customers or clearance levels with separate Relays.
 - Command blacklist is best-effort by design; enable allow-only mode (`-policy-allow` on Relay, `policy_allow` on Agent) for strict environments.
 - **The web console UI is Chinese-language only.** Its labels, buttons and messages have not been localized, and part of the CLI's output is Chinese as well.
