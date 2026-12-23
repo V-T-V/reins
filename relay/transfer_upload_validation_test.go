@@ -124,6 +124,7 @@ func postUpload(t *testing.T, srv *httptest.Server, agentID, transferID, shaPara
 	return resp.StatusCode, string(body)
 }
 
+// newUploadRelay 起 Relay(开发模式、随机端口)+ 测试 HTTP 服务器;收尾时关掉它。
 func newUploadRelay(t *testing.T) (*Relay, *httptest.Server) {
 	t.Helper()
 	relay := NewRelay(Config{Dev: true, Addr: ":0"})
@@ -131,7 +132,21 @@ func newUploadRelay(t *testing.T) (*Relay, *httptest.Server) {
 	relay.registerHTTP(mux)
 	mux.HandleFunc("/agent", relay.handleAgentWS)
 	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		// 先掐掉还连着的客户端:挂在 ctx.Done 上的处理函数随之返回。Close 要等所有处理函数都返回——
+		// 处理函数卡死时(回归)别让整包测试跟着挂到 go test 的超时:记一行,泄漏这个测试服务器
+		srv.CloseClientConnections()
+		closed := make(chan struct{})
+		go func() {
+			srv.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(10 * time.Second):
+			t.Log("httptest.Server.Close 10 秒没有返回:有处理函数卡住了,泄漏这个测试服务器")
+		}
+	})
 	return relay, srv
 }
 

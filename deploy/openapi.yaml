@@ -260,7 +260,9 @@ paths:
         "202": { description: 数据已发完,Agent 的收尾校验 5 分钟内没有回传(status=uploaded_pending_verification) }
         "400": { description: "agent_id / path 缺失,或 sha256 不是 64 位十六进制" }
         "404": { description: Agent 不在线 }
+        "409": { description: "transfer_id 已在进行中(同一个 ID 的上传 / 下载 / 隧道还没结束;2026-12-23 起,此前照常受理并顶掉先到的通道)" }
         "500": { description: Agent 校验失败(大小或摘要不符,目标端的 .part 已删除) }
+        "502": { description: "Agent 在回 ready 或校验结果之前断线(数据已全部发出时响应里带已发字节数,是否写入成功未知),或 init / 数据帧发不出去" }
 
   /api/transfer/download:
     post:
@@ -274,12 +276,20 @@ paths:
           in: query
           required: true
           schema: { type: string }
+        - name: transfer_id
+          in: query
+          schema: { type: string, description: 调用方不给时 Relay 生成 }
       responses:
         "200":
           description: 文件流
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        "403": { description: Agent 拒绝(文件不存在 / 路径策略不通过) }
+        "404": { description: Agent 不在线 }
+        "409": { description: "transfer_id 已在进行中(2026-12-23 起,此前照常受理并顶掉先到的通道)" }
+        "502": { description: "Agent 在回 ready 之前断线,或 init 发不出去 / Agent 不支持分片下载" }
+        "504": { description: 等待 Agent ready 超时(30 秒)
 
   /api/updates/latest:
     get:
@@ -374,7 +384,23 @@ paths:
               properties:
                 tunnel_id: { type: string }
                 agent_id: { type: string }
+                network: { type: string, description: "缺省 tcp" }
                 target: { type: string }
+      responses:
+        "200":
+          description: 已向 Agent 发出开隧道请求(accepted=false 表示 Agent 拒绝,原因在 reason)。开成功之后要立刻开始 GET /api/tunnel/poll 轮询
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tunnel_id: { type: string }
+                  accepted: { type: boolean }
+                  reason: { type: string }
+        "404": { description: Agent 不在线 }
+        "409": { description: "tunnel_id 已在使用(2026-12-23 起;此前照常 200,并顶掉原来那条隧道的数据通道)" }
+        "502": { description: "Agent 在回 ready 之前断线,或 TunnelOpen 发不出去" }
+        "504": { description: 等待 Agent ready 超时(10 秒)
 
   /api/power:
     post:
@@ -638,14 +664,35 @@ paths:
   /api/tunnel/data:
     post:
       summary: 隧道数据帧(Console→Agent 方向)
+      parameters:
+        - name: tunnel_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: agent_id
+          in: query
+          required: true
+          schema: { type: string }
       responses:
         "200": { description: 已转发 }
+        "404": { description: "隧道不存在或已关闭,或 Agent 不在线(2026-12-23 起;此前不查隧道在不在,照样往下发)" }
+        "502": { description: 帧发不出去 }
 
   /api/tunnel/poll:
     get:
       summary: 隧道数据轮询流(Agent→Console 方向,SSE 式流式拉取)
+      parameters:
+        - name: tunnel_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: agent_id
+          in: query
+          schema: { type: string }
       responses:
-        "200": { description: 隧道数据帧流 }
+        "200": { description: 隧道数据帧流。隧道被关 / Agent 断线时把缓冲里的发完就结束;单条流最长 30 分钟,结束了要重新轮询 }
+        "404": { description: "隧道不存在或已关闭(2026-12-23 起;此前挂成一条空流)" }
+        "409": { description: "这条隧道已有轮询流在读(2026-12-23 起;同一条隧道同时只能有一个轮询)" }
 
   /api/tunnel/close:
     post:

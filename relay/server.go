@@ -52,19 +52,35 @@ type wsConn struct {
 	// routeXferData 锁内只取 session 引用,锁外用 select+done 发送,
 	// 避免持锁阻塞导致死锁(channel 满时消费者断开会双向死锁)。
 	xferMu       sync.Mutex
-	xferChannels map[string]*xferSession                     // transferID → 下载数据会话
+	xferChannels map[string]*xferSession                     // transferID → 下载数据 / 隧道数据会话
 	xferReady    map[string]chan *proto.FileTransferReady    // transferID → ready 信号
 	xferComplete map[string]chan *proto.FileTransferComplete // transferID → 完成信号
+	// xferBusy 进行中的传输 / 隧道占着的 ID(transfer_id / tunnel_id 共用一份:清理按 ID 一把删,占用也按同一份算)。
+	// 登记 channel 之前先在这里占位——已在进行中的 ID 回 409,而不是顶掉前一个的通道(2026-12-23)。
+	xferBusy map[string]struct{}
 }
 
-// xferSession 下载传输会话:data 为数据 channel,done 为取消信号。
+// xferSession 下载传输 / 隧道数据会话:data 为数据 channel,done 为取消信号。
 //
 // P0-C1 修复:done channel 在 unregister/closeAll 时 close,
 // routeXferData 用 select 监听 done 优雅退出,不再持锁阻塞。
+//
+// 2026-12-23:处理函数(下载 / 隧道轮询)也看 done——Agent 断线、传输被取消、隧道被关时立即结束,
+// 把缓冲里已有的数据发完就走(此前数据 channel 本身从不关闭,处理函数也不看 done,一律挂到 30 分钟超时)。
 type xferSession struct {
-	data chan []byte   // 传输数据(满则背压)
-	done chan struct{} // close 时通知生产者(routeXferData)停止发送
+	data chan []byte   // 传输数据(有消费者在读时满则背压)
+	done chan struct{} // close 时通知生产者(routeXferData)与消费者(处理函数)停止
 	once sync.Once
+	// polling 有消费者在读(下载的处理函数 / 接上来的轮询流)。没有消费者时缓冲满了就丢帧,不挡 Agent 的读循环。
+	polling bool
+	// wake 轮询流走了的时候关闭:叫醒正按背压等着的生产者,让它重新看一遍「还有没有人在读」。关闭后换一个新的。
+	wake chan struct{}
+	// tunnel 这是隧道会话(生命周期到隧道关闭为止;文件下载的会话随请求结束)。
+	tunnel bool
+	// idleCheck 隧道开着却一直没有轮询流:到点把这条隧道关掉。
+	idleCheck *time.Timer
+	// dropLogged 没有消费者、缓冲满了开始丢帧时只记一次日志。
+	dropLogged sync.Once
 }
 
 // signalDone 幂等关闭 done channel(防重复 close panic)。
@@ -72,7 +88,42 @@ func (s *xferSession) signalDone() {
 	s.once.Do(func() { close(s.done) })
 }
 
+// tunnelIdle 隧道开着却一直没有轮询流在读,多久之后把它关掉(控制台崩了 / 忘了调 close):
+// 到点清掉会话并通知 Agent 关远端连接。开隧道到控制台开始轮询之间、一条轮询流结束到下一条接上之间,都算「没人轮询」。
+var tunnelIdle = 60 * time.Second
+
+// xferBegin 给一次传输 / 隧道占住 ID;已在进行中返回 false(调用方回 409)。结束走 unregisterXferChannels。
+func (w *wsConn) xferBegin(id string) bool {
+	w.xferMu.Lock()
+	defer w.xferMu.Unlock()
+	if _, busy := w.xferBusy[id]; busy {
+		return false
+	}
+	if w.xferBusy == nil {
+		w.xferBusy = make(map[string]struct{})
+	}
+	w.xferBusy[id] = struct{}{}
+	return true
+}
+
+// xferExists 这个 ID 上有进行中的传输 / 隧道。
+func (w *wsConn) xferExists(id string) bool {
+	w.xferMu.Lock()
+	defer w.xferMu.Unlock()
+	_, busy := w.xferBusy[id]
+	return busy
+}
+
+// xferSession 取这个 ID 上的数据会话(处理函数要看它的 done)。
+func (w *wsConn) xferSession(id string) (*xferSession, bool) {
+	w.xferMu.Lock()
+	defer w.xferMu.Unlock()
+	sess, ok := w.xferChannels[id]
+	return sess, ok
+}
+
 // registerReadyChannel 注册等待 Agent 的 FileTransferReady（A4 修复）。
+// 调用方先经 xferBegin 占住 ID——同一时刻只有一个处理函数会给同一个 ID 登记通道。
 func (w *wsConn) registerReadyChannel(transferID string) chan *proto.FileTransferReady {
 	w.xferMu.Lock()
 	defer w.xferMu.Unlock()
@@ -96,38 +147,146 @@ func (w *wsConn) registerCompleteChannel(transferID string) chan *proto.FileTran
 	return ch
 }
 
-// unregisterXferChannels 清理所有传输通道。
-// P0-#4/P0-C1 修复:close done channel 通知生产者停止;不再持锁阻塞发送。
-func (w *wsConn) unregisterXferChannels(transferID string) {
-	w.xferMu.Lock()
-	if s, ok := w.xferChannels[transferID]; ok {
-		delete(w.xferChannels, transferID)
-		s.signalDone() // 通知 routeXferData 停止发送
+// takeXferLocked 把这个 ID 上的通道与占位全部摘掉(调用方持 xferMu)。
+// P0-#4/P0-C1 修复:close done channel 通知生产者停止;不持锁阻塞发送。
+func (w *wsConn) takeXferLocked(id string) {
+	if s, ok := w.xferChannels[id]; ok {
+		delete(w.xferChannels, id)
+		if s.idleCheck != nil {
+			s.idleCheck.Stop()
+		}
+		s.signalDone() // 通知 routeXferData 与处理函数停止
 	}
-	if ch, ok := w.xferReady[transferID]; ok {
-		delete(w.xferReady, transferID)
+	if ch, ok := w.xferReady[id]; ok {
+		delete(w.xferReady, id)
 		safeCloseReadyChan(ch)
 	}
-	if ch, ok := w.xferComplete[transferID]; ok {
-		delete(w.xferComplete, transferID)
+	if ch, ok := w.xferComplete[id]; ok {
+		delete(w.xferComplete, id)
 		safeCloseCompleteChan(ch)
 	}
+	delete(w.xferBusy, id)
+}
+
+// unregisterXferChannels 结束一次传输 / 隧道:通道全部清掉、ID 的占位释放。
+func (w *wsConn) unregisterXferChannels(transferID string) {
+	w.xferMu.Lock()
+	w.takeXferLocked(transferID)
 	w.xferMu.Unlock()
 }
 
-// registerXferChannel 注册一个传输数据通道,返回只读 channel。
+// registerXferChannel 给文件下载登记数据通道(处理函数从头读到尾),返回只读 channel。
 func (w *wsConn) registerXferChannel(transferID string) <-chan []byte {
+	return w.registerXferData(transferID, true, false).data
+}
+
+// registerTunnelData 给隧道登记数据通道。开隧道时就登记:Agent 一连上目标就可能发来数据
+// (服务端先说话的协议),等到控制台开始轮询才登记的话,前面的帧会被丢掉。
+// 这时还没有轮询流在读(polling=false):缓冲满了就丢帧,不挡 Agent 的读循环。
+func (w *wsConn) registerTunnelData(tunnelID string) *xferSession {
+	return w.registerXferData(tunnelID, false, true)
+}
+
+// registerXferData 登记一个数据通道。
+func (w *wsConn) registerXferData(id string, polling, tunnel bool) *xferSession {
 	w.xferMu.Lock()
 	defer w.xferMu.Unlock()
 	if w.xferChannels == nil {
 		w.xferChannels = make(map[string]*xferSession)
 	}
 	s := &xferSession{
-		data: make(chan []byte, 32), // H3:缓冲减半
-		done: make(chan struct{}),
+		data:    make(chan []byte, 32), // H3:缓冲减半
+		done:    make(chan struct{}),
+		wake:    make(chan struct{}),
+		polling: polling,
+		tunnel:  tunnel,
 	}
-	w.xferChannels[transferID] = s
-	return s.data
+	w.xferChannels[id] = s
+	return s
+}
+
+// 轮询流接隧道数据通道的结果。
+const (
+	pollAttached = iota // 接上了
+	pollMissing         // 隧道不存在(没开过 / 已关闭)
+	pollBusy            // 已有轮询流在读
+)
+
+// pollAttach 给轮询流接上隧道的数据通道。
+func (w *wsConn) pollAttach(tunnelID string) (*xferSession, int) {
+	w.xferMu.Lock()
+	defer w.xferMu.Unlock()
+	s, ok := w.xferChannels[tunnelID]
+	if !ok {
+		return nil, pollMissing
+	}
+	if s.polling {
+		return nil, pollBusy
+	}
+	s.polling = true
+	if s.idleCheck != nil {
+		s.idleCheck.Stop()
+	}
+	return s, pollAttached
+}
+
+// pollDetach 轮询流走了:叫醒正按背压等着的生产者(polling 一变,它们要重新决定等还是丢);
+// 会话还登记着的话,重新开始计「多久没人轮询」。
+func (w *wsConn) pollDetach(tunnelID string, s *xferSession) {
+	w.xferMu.Lock()
+	defer w.xferMu.Unlock()
+	s.polling = false
+	close(s.wake)
+	s.wake = make(chan struct{})
+	if cur, ok := w.xferChannels[tunnelID]; ok && cur == s {
+		w.tunnelIdleCheckLocked(tunnelID)
+	}
+}
+
+// tunnelArmIdle 隧道开成功了:开始计「多久没人轮询」。
+func (w *wsConn) tunnelArmIdle(tunnelID string) {
+	w.xferMu.Lock()
+	defer w.xferMu.Unlock()
+	w.tunnelIdleCheckLocked(tunnelID)
+}
+
+// tunnelIdleCheckLocked 给隧道会话挂上「没人轮询」的到期检查(调用方持 xferMu)。
+func (w *wsConn) tunnelIdleCheckLocked(tunnelID string) {
+	s, ok := w.xferChannels[tunnelID]
+	if !ok || !s.tunnel || s.polling {
+		return
+	}
+	if s.idleCheck != nil {
+		s.idleCheck.Stop()
+	}
+	s.idleCheck = time.AfterFunc(tunnelIdle, func() { w.tunnelExpired(tunnelID) })
+}
+
+// tunnelExpired 到点了这条隧道还是没有轮询流:关掉它——会话清掉(缓冲里的数据没人要了),并通知 Agent 关远端连接。
+func (w *wsConn) tunnelExpired(tunnelID string) {
+	w.xferMu.Lock()
+	s, ok := w.xferChannels[tunnelID]
+	if !ok || s.polling {
+		w.xferMu.Unlock()
+		return
+	}
+	w.takeXferLocked(tunnelID) // 同一把锁里摘掉:和 close / Agent 断线只会有一边清到
+	w.xferMu.Unlock()
+	log.Printf("[tunnel] %s 开着却 %s 没有轮询流,已关闭", tunnelID, tunnelIdle)
+	w.tellAgentTunnelClosed(tunnelID, "idle")
+}
+
+// tellAgentTunnelClosed 通知 Agent 这条隧道关了(远端连接随之关闭)。
+func (w *wsConn) tellAgentTunnelClosed(tunnelID, reason string) {
+	env, err := proto.NewEnvelope(proto.TypeTunnelClose, "relay", w.biz, proto.TunnelClose{TunnelID: tunnelID, Reason: reason})
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := w.writeJSON(ctx, env); err != nil {
+		log.Printf("[tunnel] 通知 Agent 关闭隧道 %s 失败: %v", tunnelID, err)
+	}
 }
 
 // routeXferData 把二进制帧路由到对应 transferID 的 channel。
@@ -135,6 +294,9 @@ func (w *wsConn) registerXferChannel(transferID string) <-chan []byte {
 // P0-C1 修复(关键):锁内只取 session 引用,锁外用 select+done 发送。
 // 旧实现持锁阻塞发送 → channel 满时与 unregister 双向死锁。
 // 现在即使 channel 满,done 关闭后 select 立即退出,不持锁。
+//
+// 2026-12-23:没有消费者在读时(隧道开着、控制台还没开始轮询,或者轮询流已经断了)缓冲满了就丢帧——
+// 不等:等的话 Agent 这条连接的读循环会卡在这条隧道上,心跳和任务结果都进不来;没人在读,等多久都一样。
 func (w *wsConn) routeXferData(transferID string, data []byte, isLast bool) {
 	w.xferMu.Lock()
 	s, ok := w.xferChannels[transferID]
@@ -142,18 +304,36 @@ func (w *wsConn) routeXferData(transferID string, data []byte, isLast bool) {
 	if !ok {
 		return
 	}
-	// 锁外发送:channel 满时阻塞,但 done 关闭后立即退出
-	if len(data) > 0 {
-		select {
-		case s.data <- data:
-		case <-s.done:
-			return // 消费者已退出,丢弃
-		}
+	if len(data) > 0 && !w.pushXferData(transferID, s, data) {
+		return // 会话已结束
 	}
 	if isLast {
+		w.pushXferData(transferID, s, nil) // EOF 标记
+	}
+}
+
+// pushXferData 把一帧放进会话的缓冲(nil 是 EOF 标记);会话已结束返回 false。
+// 有消费者在读时缓冲满了就等(背压);等的过程中消费者走了,不能接着等——所以每一轮都重新取一次
+// 「有没有人在读」和「它变化时会关闭的信号」,没人读、缓冲又满就丢。
+func (w *wsConn) pushXferData(transferID string, s *xferSession, frame []byte) bool {
+	for {
+		w.xferMu.Lock()
+		polling, wake := s.polling, s.wake
+		w.xferMu.Unlock()
+		if !polling && len(s.data) == cap(s.data) {
+			s.dropLogged.Do(func() {
+				log.Printf("[tunnel] %s 没有轮询流在读,缓冲已满,开始丢帧", transferID)
+			})
+			return true // 丢了这一帧,会话还在
+		}
+		// 锁外发送:channel 满时阻塞,但 done 关闭后立即退出
 		select {
-		case s.data <- nil: // EOF 标记
+		case s.data <- frame:
+			return true
 		case <-s.done:
+			return false // 会话已结束
+		case <-wake:
+			// 消费者走了:回到开头重新看
 		}
 	}
 }
@@ -163,17 +343,21 @@ func (w *wsConn) routeXferData(transferID string, data []byte, isLast bool) {
 func (w *wsConn) closeAllXferChannels() {
 	w.xferMu.Lock()
 	defer w.xferMu.Unlock()
-	for id, s := range w.xferChannels {
-		delete(w.xferChannels, id)
-		s.signalDone()
+	ids := make(map[string]struct{}, len(w.xferBusy)+len(w.xferChannels))
+	for id := range w.xferBusy {
+		ids[id] = struct{}{}
 	}
-	for id, ch := range w.xferReady {
-		delete(w.xferReady, id)
-		safeCloseReadyChan(ch)
+	for id := range w.xferChannels {
+		ids[id] = struct{}{}
 	}
-	for id, ch := range w.xferComplete {
-		delete(w.xferComplete, id)
-		safeCloseCompleteChan(ch)
+	for id := range w.xferReady {
+		ids[id] = struct{}{}
+	}
+	for id := range w.xferComplete {
+		ids[id] = struct{}{}
+	}
+	for id := range ids {
+		w.takeXferLocked(id)
 	}
 }
 
@@ -911,6 +1095,8 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			var tc proto.TunnelClose
 			if err := env.Decode(&tc); err == nil {
 				wc.routeXferData(tc.TunnelID, nil, true) // 发 EOF(nil + isLast)
+				// 远端关了:会话一并清掉——轮询流把缓冲发完就结束,之后同一个 tunnel_id 可以再开
+				wc.unregisterXferChannels(tc.TunnelID)
 			}
 
 		default:
