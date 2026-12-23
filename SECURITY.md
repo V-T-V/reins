@@ -118,6 +118,7 @@ The served script puts the server URL, relay URL and this token into single-quot
 - `GET /api/bootstrap` echoes only the caller's own credential. It never returns the credential list.
 - Startup and structured logs never contain credentials: the configuration type redacts itself for `slog`, the startup banner prints no fragment of the token, and startup errors about invalid credentials print labels only. (`-h` still prints defaults taken from environment variables — do not put real credentials in the environment of a shell you log.)
 - Update packages: `version` is restricted to `[A-Za-z0-9._-]` on upload and download, so an update can no longer be written to or read from outside the repository directory; uploading requires the **global** admin credential.
+- Update downloads carry the agent's own credential, so the download address is never taken from whoever triggers the update: with `-external-url` unset, the `download_url` of a download-mode update task is derived from the address **that agent's own connection** used (scheme plus its `Host`, restricted to domain / IP / port characters; otherwise the task falls back to inline). The triggering request's `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` are not used. The agent applies the same rule on its side: it sends its credential only to the origin of its configured `relay_url`, and fetches the package from that origin even when a task points somewhere else. (Earlier builds derived the address from the triggering request and the agent followed it.)
 
 ## Known limits
 

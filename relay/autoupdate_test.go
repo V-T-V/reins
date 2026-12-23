@@ -6,10 +6,13 @@ package main
 //   3. Save 拒收 dev 版本
 //   4. apply download 模式:有 update_dl 能力 → 任务带 download_url 零内联
 //   5. apply 能力门:旧 Agent(无 update_dl)→ 自动降级 legacy 内联
-//   6. relayDownloadURL 推导:ExternalURL 优先/反代头尊重
+//   6. relayDownloadURL 推导:ExternalURL 优先;没配时按 Agent 自己连进来用的地址(操作员请求里的
+//      Host / 反代头不进 download_url——那是 Agent 带着凭证去取包的地方)
+//   7. requestOrigin:连接地址只取连接自己的 Host
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -244,6 +247,47 @@ func TestUpdateApplyDownloadMode(t *testing.T) {
 	}
 }
 
+// 2026-12-24:download_url 的地址不能取操作员请求里的 Host / 反代头——Agent 会带着自己的凭证去这个地址
+// 取包,持有 update 权限的操作员改一下请求头就能把 Agent 的 token 引到别的主机。没配 ExternalURL 时按
+// Agent 自己连进来用的地址拼。
+func TestUpdateApplyIgnoresForgedHostHeaders(t *testing.T) {
+	relay, srv, repo := newUpdateTestRelay(t)
+	if _, _, err := repo.Save("v4.7.1", strings.NewReader("new-agent-bin")); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &updatePayloadSink{m: map[string]any{}}
+	startUpdateCapAgent(t, srv, "dl-agent", []string{"update", "update_dl"}, got)
+	waitFor(t, func() bool { return len(relay.agents.Snapshot()) > 0 })
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/updates/apply",
+		strings.NewReader(`{"agent_id":"dl-agent","version":"v4.7.1","mode":"download"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "attacker.example" // 请求仍发到 srv,但 Host 说是别的主机
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Host", "attacker.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("apply 应 202,实际 %d", resp.StatusCode)
+	}
+
+	waitFor(t, func() bool { _, ok := got.get("download_url"); return ok })
+	u, _ := got.get("download_url")
+	if strings.Contains(u.(string), "attacker.example") {
+		t.Fatalf("download_url 带了操作员请求里的主机(Agent 的凭证会被发到那里): %s", u)
+	}
+	if !strings.HasPrefix(u.(string), srv.URL+"/api/updates/download?version=v4.7.1") {
+		t.Errorf("download_url 应按 Agent 自己连进来的地址拼(%s/…),实际: %s", srv.URL, u)
+	}
+}
+
 func TestUpdateApplyDownloadLegacyFallback(t *testing.T) {
 	relay, srv, repo := newUpdateTestRelay(t)
 	if _, _, err := repo.Save("v4.7.1", strings.NewReader("legacy-bin-content")); err != nil {
@@ -275,25 +319,95 @@ func TestUpdateApplyDownloadLegacyFallback(t *testing.T) {
 	}
 }
 
+// 没配 ExternalURL、这条连接也没留下可信的地址:拼不出下载地址就降级内联,不下发一个空的或猜的地址。
+func TestUpdateApplyFallsBackToInlineWithoutAKnownOrigin(t *testing.T) {
+	relay, srv, repo := newUpdateTestRelay(t)
+	if _, _, err := repo.Save("v4.7.1", strings.NewReader("inline-bin-content")); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &updatePayloadSink{m: map[string]any{}}
+	startUpdateCapAgent(t, srv, "dl-agent", []string{"update", "update_dl"}, got)
+	waitFor(t, func() bool { return len(relay.agents.Snapshot()) > 0 })
+	if conn := relay.agents.Conn("dl-agent"); conn != nil {
+		conn.origin = ""
+	}
+	// 改完过一把注册表的写锁:后面读它的 HTTP 处理协程走的是同一把锁的读锁,竞态检测器认这条先后关系
+	// (「我先写、再发请求、它后读」这种只靠网络保证的先后,检测器不认,会报数据竞争)。
+	relay.agents.mu.Lock()
+	relay.agents.mu.Unlock()
+
+	resp, err := http.Post(srv.URL+"/api/updates/apply", "application/json",
+		strings.NewReader(`{"agent_id":"dl-agent","version":"v4.7.1","mode":"download"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("apply 应 202,实际 %d", resp.StatusCode)
+	}
+
+	waitFor(t, func() bool { _, ok := got.get("binary_b64"); return ok })
+	if _, has := got.get("download_url"); has {
+		t.Error("拼不出 Agent 连得上的地址时不应下发 download_url")
+	}
+	if b64, _ := got.get("binary_b64"); b64.(string) == "" {
+		t.Error("降级路径应携带内联 binary_b64")
+	}
+}
+
 func TestRelayDownloadURLDerivation(t *testing.T) {
-	// ExternalURL 优先
+	const want = "https://relay.example.com/rmm/api/updates/download?version=v1.0.0"
+	// ExternalURL 优先,不看连接
 	r := &Relay{cfg: Config{ExternalURL: "https://relay.example.com/rmm"}}
-	req, _ := http.NewRequest("POST", "http://127.0.0.1:7780/api/updates/apply", nil)
-	if got := r.relayDownloadURL(req, "v1.0.0"); got != "https://relay.example.com/rmm/api/updates/download?version=v1.0.0" {
+	if got := r.relayDownloadURL(nil, "v1.0.0"); got != want {
 		t.Errorf("ExternalURL 推导不符: %s", got)
 	}
-	// 反代头尊重
-	r2 := &Relay{cfg: Config{}}
-	req2, _ := http.NewRequest("POST", "http://127.0.0.1:7780/api/updates/apply", nil)
-	req2.Header.Set("X-Forwarded-Proto", "https")
-	req2.Header.Set("X-Forwarded-Host", "203.0.113.99")
-	if got := r2.relayDownloadURL(req2, "v2.0.0"); !strings.HasPrefix(got, "https://203.0.113.99/") {
-		t.Errorf("反代头推导不符: %s", got)
+	if got := r.relayDownloadURL(&wsConn{origin: "http://10.0.0.9:7780"}, "v1.0.0"); got != want {
+		t.Errorf("配了 ExternalURL 就不该看连接地址: %s", got)
 	}
-	// 裸直连:http + req.Host
-	req3, _ := http.NewRequest("POST", "http://10.1.2.3:7780/x", nil)
-	if got := r2.relayDownloadURL(req3, "v3.0.0"); !strings.HasPrefix(got, "http://10.1.2.3:7780/") {
-		t.Errorf("直连推导不符: %s", got)
+	// 没配 ExternalURL:按这个 Agent 自己连进来用的地址
+	r2 := &Relay{cfg: Config{}}
+	if got := r2.relayDownloadURL(&wsConn{origin: "https://203.0.113.99"}, "v2.0.0"); got != "https://203.0.113.99/api/updates/download?version=v2.0.0" {
+		t.Errorf("按连接地址推导不符: %s", got)
+	}
+	// Agent 不在线 / 它的连接没留下可信的地址:回空串(调用方降级内联),不猜
+	if got := r2.relayDownloadURL(nil, "v3.0.0"); got != "" {
+		t.Errorf("没有连接应回空串,实际: %s", got)
+	}
+	if got := r2.relayDownloadURL(&wsConn{}, "v3.0.0"); got != "" {
+		t.Errorf("连接没留下地址应回空串,实际: %s", got)
+	}
+}
+
+func TestRequestOrigin(t *testing.T) {
+	cases := []struct {
+		name, host, fwdProto, fwdHost, want string
+		tls                                 bool
+	}{
+		{"直连 http", "10.1.2.3:7780", "", "", "http://10.1.2.3:7780", false},
+		{"TLS 直连", "relay.example.com", "", "", "https://relay.example.com", true},
+		{"反代声明 https", "relay.example.com", "https", "", "https://relay.example.com", false},
+		{"反代头不是 https 就按 http", "relay.example.com", "http, https", "", "http://relay.example.com", false},
+		{"X-Forwarded-Host 不取", "10.1.2.3:7780", "", "203.0.113.99", "http://10.1.2.3:7780", false},
+		{"Host 不像主机名", "relay example.com", "", "", "", false},
+		{"Host 为空", "", "", "", "", false},
+	}
+	for _, c := range cases {
+		req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1/x", nil)
+		req.Host = c.host
+		if c.fwdProto != "" {
+			req.Header.Set("X-Forwarded-Proto", c.fwdProto)
+		}
+		if c.fwdHost != "" {
+			req.Header.Set("X-Forwarded-Host", c.fwdHost)
+		}
+		if c.tls {
+			req.TLS = &tls.ConnectionState{}
+		}
+		if got := requestOrigin(req); got != c.want {
+			t.Errorf("%s: requestOrigin = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 

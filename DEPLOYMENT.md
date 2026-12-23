@@ -245,6 +245,8 @@ Relay 要知道自己的对外地址:`/api/bootstrap` 给出的一行安装命�
 reins-relay -addr 127.0.0.1:7780 -external-url https://your-domain.com/rmm -token "<TOKEN>"
 ```
 
+没配 `-external-url` 时,`update push`(download 模式)下发给 Agent 的下载地址按 **这台 Agent 自己连进来用的地址** 拼;操作员请求里的 `Host` / `X-Forwarded-Host` 不取(2026-12-24 起——以前取,持有 update 权限的操作员可以借此让 Agent 把自己的凭证发到别的主机)。Agent 连进来时的 Host 不像域名 / IP / 端口的,拼不出地址,这次更新降级成内联。Agent 那一头同样只认配置里的 `relay_url`:任务里的地址不是它的来源,就按 `relay_url` 重拼。
+
 ```bash
 # Let's Encrypt
 certbot --nginx -d your-domain.com

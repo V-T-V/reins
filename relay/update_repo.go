@@ -322,23 +322,31 @@ type protoUpdateTaskInline struct {
 	Force       bool   `json:"force"`
 }
 
+// requestOrigin 一条连接连进来时用的地址(scheme://host):TLS 直连、或反代声明是 https 的记 https,
+// 其余记 http;host 只取这条连接自己的 Host(X-Forwarded-Host 不取),写法不像主机名 / IP / 端口的回空串。
+func requestOrigin(req *http.Request) string {
+	if !bakeableHost(req.Host) {
+		return ""
+	}
+	scheme := "http"
+	if req.TLS != nil || req.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	return scheme + "://" + req.Host
+}
+
 // relayDownloadURL 推导 /api/updates/download 的外可达地址。
-// ExternalURL 优先(经 nginx 反代/TLS 终端的部署),否则按请求 Host 推导。
-func (r *Relay) relayDownloadURL(req *http.Request, version string) string {
+// ExternalURL 优先(经 nginx 反代/TLS 终端的部署);没配时按 **这个 Agent 自己连进来用的地址** 推导。
+// 2026-12-24 以前这里取的是操作员请求的 Host / X-Forwarded-Host / X-Forwarded-Proto:Agent 拿到地址后
+// 会带着自己的凭证去取包,持有 update 权限的操作员改一下请求头就能把 Agent 的 token 引到别的主机。
+// 两样都没有时回空串,调用方降级成内联。
+func (r *Relay) relayDownloadURL(conn *wsConn, version string) string {
 	base := r.cfg.ExternalURL
 	if base == "" {
-		scheme := "https"
-		if req.TLS == nil {
-			scheme = "http"
+		if conn == nil || conn.origin == "" {
+			return ""
 		}
-		if fp := req.Header.Get("X-Forwarded-Proto"); fp != "" {
-			scheme = fp
-		}
-		host := req.Host
-		if fh := req.Header.Get("X-Forwarded-Host"); fh != "" {
-			host = fh
-		}
-		base = scheme + "://" + host
+		base = conn.origin
 	}
 	return strings.TrimRight(base, "/") + "/api/updates/download?version=" + url.QueryEscape(version)
 }
@@ -463,6 +471,12 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 
 	agentVersion := r.getAgentVersion(body.AgentID)
 
+	// download 模式拼不出这个 Agent 连得上的地址(没配 external_url,它的连接也没留下可信的地址)→ 降级内联
+	if body.Mode == "download" && body.BinaryPath == "" && r.relayDownloadURL(conn, body.Version) == "" {
+		log.Printf("[update] agent %s:没有可用的下载地址(没配 external_url,也拿不到它的连接地址),download 模式降级为 inline", body.AgentID)
+		body.Mode = "inline"
+	}
+
 	// 下发 update 任务:优先 BinaryPath 引用模式(零内联),否则回退 base64 内联。
 	taskID := "update-" + body.AgentID + "-" + fmt.Sprint(uniqueNano())
 	var updatePayload []byte
@@ -470,7 +484,7 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 	if body.Mode == "download" && body.BinaryPath == "" {
 		// download 模式:任务只带下载地址,Agent 自己 HTTP 流式拉取
 		updatePayload, _ = json.Marshal(protoUpdateTaskInline{
-			DownloadURL: r.relayDownloadURL(req, body.Version),
+			DownloadURL: r.relayDownloadURL(conn, body.Version),
 			SHA256:      sha,
 			Version:     body.Version,
 			MinVersion:  agentVersion, // 防降级
