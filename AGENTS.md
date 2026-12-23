@@ -165,13 +165,15 @@ reins/
 > **第五轮第四批(2026-12-23,未随版发布)**:任务存储关闭——上一批写存储用例时在竞态检测下撞上过一次。最要紧的一条:**关库与并发读写是数据竞争,而且关库不等正在进行的读写**——`Store` 里只有 4 个写方法与 `Close` 持同一把互斥锁,其余 20 个方法不加锁读 `s.db`,`Close` 持锁把它置成 nil(竞态检测下 20 个方法各报一次;「检查非 nil → 被置成 nil → 调 `s.db.View`」会空指针 panic;库在读写进行中被关掉)。现在锁换成读写锁:除了 `Close`,每个方法在用 `s.db` 的整个期间持读锁,`Close` 持写锁等它们都返回再关库;写方法之间不再在 `Store` 这一层排队(互斥由 bbolt 负责)。用例 3 条:24 个公开操作每个单独一轮与关库并发(竞态检测下看)、关库等正在进行的读取(接缝,哪个平台都能跑)、关闭后的行为锁定。测试 963 → 966,变异守护 7 处(Linux `-race` 全杀;靠接缝的 2 处 Windows 上也杀),账目见 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节。
 >
 > **第五轮第五批(2026-12-23,未随版发布)**:传输与隧道的通道登记表——文件传输与端口转发隧道的等待 / 数据通道按调用方给的 `transfer_id` / `tunnel_id` 无条件登记。最要紧的几条:**进行中的 ID 被同 ID 的后到请求顶掉**(下载进行中再上传同一个 ID:上传回 200「成功」,下载等到超时)、**隧道开头的数据被丢**(Relay 到控制台开始轮询才登记数据通道,Agent 回 ready 之后才登记会话——SSH 横幅 / 第一个请求就这么没了)、**Agent 断线后下载 / 轮询挂到 30 分钟超时,回 ready 之前断线时上传 / 下载空指针 panic**。现在:登记前先占位(进行中 409)、开隧道时就登记数据通道、轮询接已有会话(并发 409 / 不存在 404)、处理函数看结束信号并回 502;Agent 先登记再回 ready、重复 ID 拒绝;CLI `tunnel open` 被 Relay 拒绝时打印 Relay 的原因。隧道的会话由此改成从开隧道留到隧道关闭,配了三条保障(轮询流断开到下一条接上之间帧先攒着、没人在读时缓冲满了丢帧且等着的帧在轮询流走了时被叫醒、60 秒没有轮询流自动关并通知 Agent)——★注意「没人读的隧道把 Agent 连接挡住」是**这个新生命周期带来的风险**,不是修前的缺陷(修前轮询处理函数退出时即清通道、帧是静默丢的;收尾时实测纠正过一次写错的说法)。用例 24 条:真 Relay + 真 WebSocket + 假 Agent(能把一次传输停在「进行中」)加三条直接调的单元用例。测试 966 → 990,变异守护 32 处(Windows 与 Linux 全杀),账目见 CHANGELOG `[未发布] — 2026-12-23 传输与隧道的通道登记表` 节。
+>
+> **第五轮第六批(2026-12-23,未随版发布)**:Agent 控制面——任务从工作池到回结果、收循环里没隔 panic 的信令、数据面连接、交互式 shell 会话。最要紧的几条:**执行器里一个 panic 带崩整个 Agent 进程**(任务跑在 `TrySubmit` 起的协程里,只有 `Submit` 带 recover:这台机器上全部会话 / 传输 / 隧道一起断,任务没有结果)、**Relay 推来一条不带载荷的 `xfer_ticket` 就能带崩 Agent**(日志里对票据 ID 定长切片,这一支也没隔 panic)、**shell 会话进程退出时最后一段输出会丢**(`cmd.Wait()` 一返回就发 Exit,不等读协程送完;CLI 的 `reins shell` 收到 Exit 就退出)。现在:panic 转成这条任务的失败结果照常回、池加兜底、panic 的失败不进幂等缓存;票据三支信令隔 panic、字段不全不入库;先读完再 Wait、再发 Exit;同一个会话 ID 已在用就拒绝(此前直接覆盖,旧 shell 进程成了孤儿),会话 ID 只认一套安全字符(它直接拼成录屏文件名);数据面连接的写协程绑自己的 ctx(此前每断一次漏一个)、重连退避与主连接同款复位;任务取消句柄按条摘(同一任务 ID 的两段执行重叠时后一段此前取消不了);`lastInput` 读写同锁。用例 11 条:两条「会不会带崩」在子进程里跑,shell 会话起本机真实进程。测试 990 → 1001,变异守护 35 处(Windows 与 Linux 全杀;其中 1 处要在竞态检测下才看得出),账目见 CHANGELOG `[未发布] — 2026-12-23 Agent 控制面` 节。
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 351 |
-| 代码行 | 38,400+(非测试 .go,`wc -l`,2026-12-23 实测;同日早些时候的 38,100+、12-22 的 37,800+、37,300+、36,800+、36,700+、2026-12-21 的 36,200+、2026-12-18 的 34,900+ 是旧口径) |
+| Go 文件 | 352 |
+| 代码行 | 38,600+(非测试 .go,`wc -l`,2026-12-23 实测;同日早些时候的 38,100+、12-22 的 37,800+、37,300+、36,800+、36,700+、2026-12-21 的 36,200+、2026-12-18 的 34,900+ 是旧口径) |
 | Go 包 | 7 核心包(relay/agent/cmd/client/proto/console/executors) |
-| 测试用例 | 990(函数口径,门禁/徽章同源;运行口径 Windows 977 PASS + 4 SKIP、Linux 967 PASS + 7 SKIP〔PowerShell 依赖 / 要 /proc 的用例〕——2026-12-23 实测) |
+| 测试用例 | 1001(函数口径,门禁/徽章同源;运行口径 Windows 988 PASS + 4 SKIP、Linux 978 PASS + 7 SKIP〔PowerShell 依赖 / 要 /proc 的用例〕——2026-12-23 实测) |
 | 基准测试 | 35 |
 | CLI 命令 | 50+ |
 | API 端点 | 40+ |
@@ -217,12 +219,12 @@ reins/
 
 ## 测试覆盖(v5.0.0,2026-12-21 复测)
 
-990 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 15 包全绿——Windows 977 PASS + 4 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫、`TestSnapshotShDoesNotListItsOwnPipeline` 与 `TestChunkWorkspaceProbeShFollowsParentChain`〔要 /proc,仅 Linux〕、`TestSDKSysinfoShScriptRunsOnThisHost`〔要真实的 /proc,仅非 Windows;MSYS 的 /proc 是模拟的〕),Linux 967 PASS + 7 SKIP(executors 的 7 个 PowerShell / ps1 依赖用例,既有)。函数口径与运行口径的差 = 平台构建标签孪生文件 + TestMain 助手行 − 3 个 fuzz 目标(`FuzzParseBinaryFrame` / `FuzzParseTunnelFrame` / `FuzzEnvelopeDecode` 以种子语料当普通用例跑,`^func Test` 数不到)。Windows 上不编译 11 个(`//go:build linux` monitor_procfs 3、`!windows` job_unix 2 + exitresult_unix 2 + stream_unix 1 + policy_deny_unix 1 + logs_tail_real_unix 2),Linux 上不编译 18 个(job_windows 2、exitresult_windows 2、stream_windows 1、config_set_windows 1、logs_tail_real_windows 2、ops_ps_real_windows 2、snapshot_windows 1、remote_quoting_windows 3、bracket_paths_windows 1、chunked_remote_windows 2、rescue_scripts_windows 1):Windows 990 − 11 − 1 + 3 = 981(977 PASS + 4 SKIP),Linux 990 − 18 − 1 + 3 = 974(967 PASS + 7 SKIP)(2026-12-21 ~ 22 用 `go list -test` 按 GOOS 取参与编译的测试文件逐包对账:「编译的测试函数 + fuzz 目标」与运行数每个包都相等,只有 proto 运行 49 > 函数 46——差的正是那 3 个 fuzz 目标)。★门禁数的是全部 `^func Test` 行,**含 `TestMain`**;自己的计数脚本若扣掉 `TestMain` 就会比门禁少 1——第四轮先按 764 写进了五份文档,被 `check-docs.sh` 拦下(实测 765)。按包分布与重点验证场景:
+1001 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 15 包全绿——Windows 988 PASS + 4 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫、`TestSnapshotShDoesNotListItsOwnPipeline` 与 `TestChunkWorkspaceProbeShFollowsParentChain`〔要 /proc,仅 Linux〕、`TestSDKSysinfoShScriptRunsOnThisHost`〔要真实的 /proc,仅非 Windows;MSYS 的 /proc 是模拟的〕),Linux 978 PASS + 7 SKIP(executors 的 7 个 PowerShell / ps1 依赖用例,既有)。函数口径与运行口径的差 = 平台构建标签孪生文件 + TestMain 助手行 − 3 个 fuzz 目标(`FuzzParseBinaryFrame` / `FuzzParseTunnelFrame` / `FuzzEnvelopeDecode` 以种子语料当普通用例跑,`^func Test` 数不到)。Windows 上不编译 11 个(`//go:build linux` monitor_procfs 3、`!windows` job_unix 2 + exitresult_unix 2 + stream_unix 1 + policy_deny_unix 1 + logs_tail_real_unix 2),Linux 上不编译 18 个(job_windows 2、exitresult_windows 2、stream_windows 1、config_set_windows 1、logs_tail_real_windows 2、ops_ps_real_windows 2、snapshot_windows 1、remote_quoting_windows 3、bracket_paths_windows 1、chunked_remote_windows 2、rescue_scripts_windows 1):Windows 1001 − 11 − 1 + 3 = 992(988 PASS + 4 SKIP),Linux 1001 − 18 − 1 + 3 = 985(978 PASS + 7 SKIP)(2026-12-21 ~ 22 用 `go list -test` 按 GOOS 取参与编译的测试文件逐包对账:「编译的测试函数 + fuzz 目标」与运行数每个包都相等,只有 proto 运行 49 > 函数 46——差的正是那 3 个 fuzz 目标)。★门禁数的是全部 `^func Test` 行,**含 `TestMain`**;自己的计数脚本若扣掉 `TestMain` 就会比门禁少 1——第四轮先按 764 写进了五份文档,被 `check-docs.sh` 拦下(实测 765)。按包分布与重点验证场景:
 
 | 包 | 测试数 | _test 文件 | 重点场景 |
 |----|--------|--------|----------|
 | **relay** | 397 | 65 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14];凭据绑定身份 / Agent 归属绑定 / 对象级授权全覆盖(SSE·数据面·脚本库·Secret·批量·更新包·离线缓存——验收锚在加固前代码上 19 红)[2026-11-24/29];第三轮加固 18:注册自报字段收敛(公开部署 Token 带 HTML 能力 / ESC 主机名注册)、`/install.ps1` 单引号烘焙与 Host 校验(13 种非法 Host)、bootstrap 参数、上传摘要校验全链路(5 种畸形摘要 Agent 收不到 init)、cron 规则(不带 enabled 即启用并在 3 秒内触发 / 重复 ID 409)、流式端点审计·离线排队·viewer·快结果不漏、控制台三份拷贝逐字节一致 + 核对脚本(原版 101 条违规)、OpenAPI 契约对账(路径键不重复 + 注册的 /api 路由双向对账;在基线契约上报 3 类问题)[2026-12-18];第四轮 4:stdout 块透传(原样 / 按序 / 全在 task_result 之前,并扇出到控制台事件流)、事件总线丢弃日志限速、审计日志关闭与并发 Log(`-race` 下复现)[2026-12-21];第五轮第二批 27:被拒的任务有空位就补投 / 没信号也退避重试且不成风暴 / 拒收不耗尽投递次数 / 一次投递记一次 Attempt / 在途回到 0 / 选最闲的不被历史带偏 / 抢在收尾前的回帧不被盖掉(接缝挡住收尾) / 并发投递后到的视为已投递 / 取消释放在途并腾位置 / 重连全量补投 / 结果不抢刚提交的 / 探测只补一个 / 在途在写帧之前加 / 结果与取消只减一次(存储装饰器排出先后) / 过不了闸的不挡后面的 / 输掉竞争不白扔凭据 / 帧写不出去就停并退避再探 / 超次数的不挡后面的 / 中央闸判据七种情形;调度表 7(假定时器);第五轮第三批 21:同 ID 并发提交只有一个成功(普通 / 跨租户 / 流式与普通抢同一个 ID / 离线排队)、cron 任务同一秒两次触发是两条任务、同时提交 40 个电源操作是 40 个任务、纳秒戳钉住不动时电源 / cron / 脚本库 / 更新撞号不覆盖、各入口都经过 `uniqueNano`、随机后缀不是时钟位、其余 ID(批量作业 / DAG 作业 / shell 会话 / 上传与下载的兜底 `transfer_id`)里的号来自 `uniqueNano`、cron 规则不带 id 时是纳秒戳且并发同一个规则 ID 只有一个成功(cron 引擎只登记一条)、同步批量里有目标任务建不出来时那台不投 / 不记提交 / 不写审计、自动版本号同一秒先后 / 并发上传不重名且内容与 SHA256 各对各的、只剩旁车的名字也跳过、显式版本号同名仍覆盖[2026-12-22];第五轮第五批 20:传输与隧道的通道登记表(同 ID 的上传 / 下载回 409 且先到的下载拿到完整内容 / 并发同 ID 下载只有一个进行 / 轮询开始前 Agent 发来的数据不丢 / 在用时再开 409 且原来的流照常 / 第二个轮询 409 且第一个照常 / 轮询没开过或已关掉的隧道 404、关隧道后在用的流结束、ID 可再开 / 往不存在的隧道发数据 404 / 有人在读的隧道过了好几个期限也不关〔端到端〕+ 到期检查到点时发现有人在读也不关〔直接调〕/ 最后一条轮询流走了之后到期关掉 / 开成功后一直没人轮询到期关并通知 Agent / 没人在读时的大量帧不挡这台 Agent 的其它消息〔新生命周期的锁定,修前也绿〕/ 轮询流断开后 Agent 的帧不挡这台 Agent 的其它消息〔同上〕/ 有消费者时缓冲满了按背压等、消费者走了等着的帧不再等〔直接对会话验,红在头一版实现上〕/ Agent 断线后下载与轮询立即结束、上传 / 下载 / 开隧道在回 ready 之前断线各回 502、上传在校验结果回来之前断线回 502)[2026-12-23] |
-| **agent** | 95 | 23 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/drain/requeue/flushTo 写失败保留)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13];传输完整性(短摘要在完成路径 / 快路径都不 panic 且路径与会话释放、同路径立刻可重传 / 过大 .part 丢弃 / 等大 .part 快路径回归 / 自更新执行器短摘要)+ 能力标记逐项过 proto 白名单的来回绊线[2026-12-18];第五轮第五批 3:隧道会话登记(同一个 `tunnel_id` 开第二次被拒、不再拨连接、不顶掉第一条 / ready 刚发出去就到的数据写到远端 / 登记的「不存在才登记」兜底与 cancel 配置〔直接调〕)[2026-12-23] |
+| **agent** | 106 | 24 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/drain/requeue/flushTo 写失败保留)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13];传输完整性(短摘要在完成路径 / 快路径都不 panic 且路径与会话释放、同路径立刻可重传 / 过大 .part 丢弃 / 等大 .part 快路径回归 / 自更新执行器短摘要)+ 能力标记逐项过 proto 白名单的来回绊线[2026-12-18];第五轮第五批 3:隧道会话登记(同一个 `tunnel_id` 开第二次被拒、不再拨连接、不顶掉第一条 / ready 刚发出去就到的数据写到远端 / 登记的「不存在才登记」兜底与 cancel 配置〔直接调〕)[2026-12-23];第五轮第六批 11:Agent 控制面(执行器 panic 转失败结果、票据信令校验与隔离、会话先读完再 Exit / 重复 ID 拒绝 / ID 校验、数据连接写协程与重连退避、取消句柄按条摘、`lastInput` 加锁)[2026-12-23] |
 | **executors** | 80 | 20 | PowerShell(中文乱码修复)/脚本 BOM/截图/浏览器/GUI 点击/电源/监控;rules 门禁(发现去重/指纹组合/Dispatcher 校验/op=rules/变更失效闭环)[v4.4.0];平台孪生测试文件(procfs=linux/job=windows与unix 各一份,Windows 跑 windows 侧);路径策略的上级符号链接 / junction(链接目录下的新文件被拒、真实路径命中黑名单的新文件被拒;本机建不了符号链接时跳过)[2026-12-18];第四轮 19:`stdoutTee` 12 项(结果字节不变 / 不在 Write 里外送 / 慢链路不拖住 / 稀疏输出及时到 / 切块 / 丢最旧 / 时间预算 / pump 退出 / 并发写)+ PowerShell 与 sh 的真实执行(四行隔 250ms:第一块在命令结束前到)+ 超时如实报告(`exitResult` 六种组合 + 两个平台真实执行;修前 Windows 12/12 报「exit exit status 1」)[2026-12-21];路径黑名单的系统目录条目在路径边界上匹配(`~/bin`、`/opt/etc-tools` 放行,`/bin/sh`、`.ssh` 照拒;只在非 Windows 上跑)[2026-12-22] |
 | **proto** | 46 | 5 | 消息编解码/边界/二进制帧/tunnel;Envelope(ID 唯一/错误路径/宽容解码)+Heartbeat omitempty 向后兼容+多消息类型往返[round9] |
 | **internal/wsx** | 5 | 1 | 优先级写引擎(P0 控制帧不被 P1 数据饿死/写错误经 Done 回传/ctx 契约两段分层断言/Start 幂等)+done channel 池化纪律[2026-11-14] |
@@ -239,7 +241,7 @@ reins/
 
 **深度测试(rounds 1-10)**:round 1 修复 `TestMultiAgentRoutingE2E` 永久失败;rounds 2-7 逐层加深(relay 路由 → 执行器 → console → mTLS → 审计 → 多租户);round 8 覆盖批量分发不变量(并发投递/聚合/退避重试/幂等/ctx 取消/进度状态机);rounds 9-10 工作区深度推进——补 SecretStore/ScriptLibrary/buffer_pool/rQueue/Envelope 等弱测模块,修复空闲 Agent 掉线循环(S7 heartbeat_ack)、脚本库路径穿越漏洞、Prom 指标前缀 typo、审计写盘静默丢记录。
 
-**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 65.0%——cmd/reins 57.8%、client 73.1%、agent 42.4%、relay 79.8%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
+**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 66.2%——cmd/reins 57.8%、client 73.1%、agent 51.1%、relay 79.7%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
 
 **测试运行**:`go test ./... -count=1`(单 relay 包约 10s)。基准:`go test ./relay/ -bench=.`(22 项)。
 
@@ -358,6 +360,14 @@ reins/
 **第五轮第五批(2026-12-23,传输与隧道的通道登记表)**:24 测(Relay 20 / Agent 3 / CLI 1),966 → 990;账目在 CHANGELOG `[未发布] — 2026-12-23 传输与隧道的通道登记表` 节。这一批的方法教训:
 - ★**从外面打不到的分支,变异体会替你指出来**:Agent 侧「登记时不存在才登记」是并发两次 open 的兜底,前一道拨号前的检查已经把顺序的重复挡住——变异实验去掉它,只走 `HandleOpen` 的用例照样绿。这个窗口中间隔着一次真拨号,从外面没法确定地卡住,只能直接调 `add` 验。兜底逻辑要么有一条直接调它的用例,要么就承认它没被守着。Relay 侧到期检查的「到点时发现有人在读就不关」同理(计时器在轮询流接上时停掉,从外面没法让它正好在那一毫秒点火)。
 - ★**「修了」之后顺着同一条线再问一句「还有没有下一个窗口」**:这一批头一版加了「没人在读时丢帧」,看着把「隧道帧挡住 Agent 连接」修完了;再把「轮询流在读、Agent 正按背压等着,这时轮询流断了」想过一遍,才发现处理函数只在进等待之前看一次「有没有人在读」——等进去之后消费者走了它不知道,还要等到 60 秒到期。★这条从 HTTP 外面写成的用例修前修后都绿(轮询处理函数走了之前还会顺手取走一两帧,生产者多数时候正好趁空隙重新看到「没人读」),换成直接对会话验才确定地红。时序上撞运气的缺陷,端到端用例绿了不算证伪。
+
+**第五轮第六批(2026-12-23,Agent 控制面)**:11 测(Agent 11),990 → 1001;账目在 CHANGELOG `[未发布] — 2026-12-23 Agent 控制面` 节。这一批的方法教训:
+- ★**「会不会带崩进程」放到子进程里考**:panic 带崩的是整个测试进程,测试进程里没法既带崩又断言。用例的场景在子进程里跑(`exec.Command(os.Args[0], "-test.run=^名字$")` 加一个环境变量),父进程只看退出码和输出——修前子进程退出码 2、输出里有 panic 与协程栈(两条栈分别证实了「`TrySubmit` 协程 → `runTask` → `Dispatch`」和「`recvLoop` → `connectAndServe` → `Run`」两条路径)。
+- ★**数协程要按协程块数,不能数栈里的函数名**:同一个协程的栈里写协程的函数名出现两次(帧本身 + 「created by …」)——按字符串数,3 个泄漏数成 6 个。第一次量出来的数和预期对不上时先把数法验证一遍(这次是写了个一次性的诊断用例把栈打出来看)。
+- ★**时序缺陷用「把回调压住」卡成确定的**:「Wait 一返回就发 Exit、不等读协程」是个赛跑,直接跑多半看不出来。让输出帧的回调阻塞在一个通道上(= 网络写还没完成),进程这时已经退出——Exit 先发就确定地暴露;修前那一遍还顺带看到尾部输出整个丢了。先保证红是确定的红,再修。
+- ★**同一个缺陷在相邻代码里还有没有**:读数据连接的重连循环时去对照主连接怎么做的(主连接早有「稳定 60 秒后复位退避」),数据连接没有;读会话的退出路径时对着 `cmd.Wait()` 的文档核了一遍读写顺序。同一类处理在两处各写一份时,拿修过的那处当检查表去读另一处。
+- **修前红取在「基线 + 只供用例用的挂点」上,要在证据里写明**:新用例引用了还不存在的挂点(退避等待函数、登记方法),纯基线编译不过——先加挂点(行为未改)再取红。挂点本身不改行为,但要靠变异体和读 diff 确认这一点。
+- **每条红都要对得上预期的原因**:这一批用例自己写错过两处(「缺 ID」的票据给了 ID、按最新序号判断是哪一段结束)——红的原因和预期不一样时先怀疑用例。
 - ★**同一种写法要按「哪条会被关的通道被谁消费」扫一遍,不要只修撞上的那一处**:撞上的是「等 ready 的通道被关 → 空指针」,同一个处理函数往下 30 行还有「等校验结果的通道被关 → 空指针」,上传 / 下载 / 开隧道三处等 ready 里只有两处判了空、开隧道那处回的是 504「agent 返回空 ready」。按通道的关闭点(`takeXferLocked` 关了哪些)把消费点逐个过一遍才补全。
 - ★**核对锚点用的副本要确认是新的**:变异体清单的锚点是对着「LF 副本」核的,而刷新副本的命令把文件名写成了 `xxx.go.go`——读的一直是开工时的旧副本,「核对过」的行号是旧代码的,三处变异体锚点对不上(方向还反了:旧副本里下载那段超时行没有注释,现行代码里有)。副本脚本打印「副本校验和 = 源校验和」,对不上就停;跑整份清单之前先过一遍只核对锚点的空跑(`MUT_DRY=1`)。
 - **变异体自己死锁不算杀死**:把「轮询不存在的隧道时现登记通道」写成在持着 `xferMu` 时调会去拿同一把锁的登记函数——用例挂到 200 秒被超时判死,看着是 KILLED,实际考的不是想考的东西。变异体要忠实还原修前的行为(锁内直接登记),被断言杀死才算数。顺带把测试服务器的收尾加固(`httptest.Server.Close` 卡住就记一行,不再让整包测试跟着挂到 go test 的超时)。
@@ -404,7 +414,9 @@ reins/
 - **Relay 侧维护标签**:`tag add / remove` 现在如实报「改不了」;要真正可用需要 Relay 侧持久化 + 注册时合并 + 审计 + 角色门——产品决策,留所有者。
 - **控制台 CSP**:`index.html` 仍有静态内联事件处理器,加 CSP 要先把它们挪出去(改加载方式)——所有者定。
 - **Agent 子进程的 `CREATE_NO_WINDOW`**:Agent 给子进程只设 `CREATE_NEW_PROCESS_GROUP`;Agent 自己没有控制台时(被平台 `detached` 拉起、计划任务、wscript 启动器),任务的 PowerShell 会新开可见窗口。所有者定(服务安装形态在会话 0 里不受影响)。
-- **没有深审的面**:`cmd/reins-mcp`、proto 其余消息、Agent 控制面 / sessions / tunnel / win32。
+- **第五轮第六批已做(2026-12-23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 Agent 控制面` 节)**:Agent 控制面(执行器 panic 转失败结果、票据信令的校验与隔离、shell 会话的输出顺序 / 重复 ID / ID 校验、数据面连接的写协程与重连退避、任务取消句柄、`lastInput` 的锁)。
+- **关闭 shell 会话 / `monitor` / 电源操作只结束直接子进程**(2026-12-23 第六批读代码看到,没动):任务进程走 `executors.runManaged`(整棵树收掉),这三处没走——交互会话里起的长驻命令在关掉终端后留着。改不改留所有者。
+- **没有深审的面**:`cmd/reins-mcp`、proto 其余消息、Agent 的自更新 / 注册 / 健康自检 / 直连监听等其余面、win32。
 - **没量的**:`config set` 在非 CJK 代码页机器上的 ANSI 配置(本机代码页 936 实测后外推);控制台在非 Chromium 内核的表现。
 
 **已完成(2026-11-24,租户隔离加固——外部只读审查 `d739e85` 的结论「共享 Relay 的租户隔离没有贯穿实际接口」;信任模型权威表述见 SECURITY.md)**:
@@ -535,6 +547,10 @@ reins/
 - **取「修前红」时把修好的文件换回修前的版本,跑完再打回补丁要逐字节核对**(2026-12-23):`git checkout HEAD -- <文件>` 之后跑红,再跑补丁脚本——对着事先留的副本 `cmp`,相同才算数(这次留的是 `store.fixed.go`)。补丁脚本自己也要先修到能跑(这次第一版把 `once` 的参数顺序写反了,报出来的锚点是一串空白)。
 - **核对用的副本悄悄是旧的**(2026-12-23):给变异体清单核锚点的 LF 副本,刷新命令把文件名写成了 `xxx.go.go`——之后每次「刷新」写的都是另一个文件,读的是开工时的旧副本。表现是「对着副本核过的锚点」在跑器里报 0 次。副本脚本要打印「副本校验和 = 源校验和」并对不上就停;别只看命令没报错。
 - **包在模板字符串里的清单,注释里不能有反引号**(2026-12-23):变异体清单生成器把清单包在 `String.raw` 模板里,清单的一行注释里写了个反引号——整份脚本语法错误,而报错位置指向几行之外的一个 `${…}`。清单里只放代码,说明写在外面。
+
+- **后台执行器把正则里的「|」当成管道(第二次踩)**(2026-12-23):给变异跑器传筛选正则 `^R(0[1-9]|[12][0-9]|3[0-4])\b`,后台任务里被 cmd 拆成几条命令、立刻退出;工作树没留下变异(跑器逐个恢复,校验和核过)。筛选用例的正则改成在脚本里按编号区间拼(`tools/mut-run.js`),命令行里不放「|」。
+- **变异体自己「编译不过」的三种写法**(2026-12-23):`if` 的一侧连同左花括号一起删掉(后面多出一个右花括号)、`%w` 换掉之后多出来的参数(`go test` 自带 vet 的 printf 检查)、替换后变量没用上。报 BROKEN 时开 `MUT_DEBUG=1` 看输出末尾的错误行。
+- **测试输出里带 NUL 的字符,Read 工具读不了**(2026-12-23):不安全的会话 ID 里有 `\x00`,修前它被原样打进日志——测试输出先用 `tr -d '\000'` 洗一遍再读。
 
 ## 进入子项目前先读
 
