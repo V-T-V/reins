@@ -13,28 +13,43 @@ var activeTasks = &taskTable{}
 
 type taskTable struct {
 	mu   sync.RWMutex
-	jobs map[string]context.CancelFunc
+	jobs map[string]*taskHandle
 }
 
-func (t *taskTable) store(id string, cancel context.CancelFunc) {
+// taskHandle 一段执行登记进取消表的那一条。
+// 摘的时候按它比对,不按 ID 无条件删:同一个任务 ID 的两段执行会重叠(断线时被打断的那段还没退出、
+// 重连后重投的那段已经开始),先结束的一段要是把 ID 整个摘掉,后一段从此就取消不了了。
+type taskHandle struct {
+	cancel context.CancelFunc
+}
+
+func (t *taskTable) store(id string, cancel context.CancelFunc) *taskHandle {
+	h := &taskHandle{cancel: cancel}
 	t.mu.Lock()
 	if t.jobs == nil {
-		t.jobs = make(map[string]context.CancelFunc)
+		t.jobs = make(map[string]*taskHandle)
 	}
-	t.jobs[id] = cancel
+	t.jobs[id] = h
 	t.mu.Unlock()
+	return h
 }
 
 func (t *taskTable) load(id string) (context.CancelFunc, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	c, ok := t.jobs[id]
-	return c, ok
+	h, ok := t.jobs[id]
+	if !ok {
+		return nil, false
+	}
+	return h.cancel, true
 }
 
-func (t *taskTable) delete(id string) {
+// deleteIf 表里登记的还是 h 时才摘掉它。
+func (t *taskTable) deleteIf(id string, h *taskHandle) {
 	t.mu.Lock()
-	delete(t.jobs, id)
+	if t.jobs[id] == h {
+		delete(t.jobs, id)
+	}
 	t.mu.Unlock()
 }
 
