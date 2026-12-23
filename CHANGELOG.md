@@ -2,6 +2,67 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-23 PowerShell 反馈面：照着报错改命令，拿到的却是 CLIXML、错的行列号、没有行列号的语法错误（测试 1001 → 1033）
+
+第五轮第七批，接 #29。起因是所有者问「大模型对 Windows PowerShell 不熟，有何解法」——先把「模型实际拿到的是什么」量了一遍（Windows PowerShell 5.1.26100 与 PowerShell 7.6.11、中文系统：58 个探针脚本 + 29 个边角脚本在新老两种调用方式下逐条对拍），再动手。对象是 Agent 的 PowerShell 执行器（`executors/powershell*.go`）和三个入口：CLI `task run`、Go SDK 的 `RunCommand`、Go MCP 的 `reins_run_command`。做法与前几批相同：先有红用例再修。
+
+量到的几件事（都是 5.1 在旧调用方式——「UTF-8 前缀 + 用户脚本」整体 `-EncodedCommand`——下的表现）：写错的命令不改变退出码（`export X=1`、`ls -la`、找不到的路径都是「stderr 里一段报错、后面的语句照常执行、退出码 0」）；stderr 被序列化成 `#< CLIXML` 的 XML，没报错时也有一条「正在准备首次使用模块」的进度记录；报错位置的行号列号算的是整段命令（`所在位置 行:1 字符: 148`），回显出来的那一行是 Agent 的前缀；语法错误只有一句消息、没有行列号；脚本超过约 1.2 万字符进程就起不来；脚本全文（含口令）在进程命令行里看得到。
+
+### 修复
+
+- **MCP 的 `reins_run_command` 成功时只回 stdout，stderr 整个丢掉**。非终止错误既然不改变退出码，工具回给模型的就是「成功」加后面语句的输出——写错的那句没人提。现在回 `stdout`、`exit_code`，stderr 有内容时带上 `stderr` 和一句提醒 `note`（stderr 截到 4000 个字符）；失败时错误里带退出码、第一句报错和远端 stderr。
+- **SDK 与 MCP 拿到的 stderr 是一坨 CLIXML**。此前只有 CLI 一份解码（`cmd/reins/io.go`）：SDK `RunCommand` 失败时的错误文本是 `exit 127: exit exit status 127; #< CLIXML`（取到的第一行是块开头的标记，报错在后面的 XML 里），`reins_task_run` / `reins_task_get` 把原样的 XML 交给模型。解码挪到 `internal/clixml`，三个入口共用；SDK 新增 `RunCommandFull`（交回整份结果，`err` 只表示没拿到结果）和 `CommandFailureError`。
+- **报错位置算的是整段命令，回显的是 Agent 的前缀**。现在行号、列号相对提交的脚本，回显的就是出错的这一句（`At line:1 char:1` + `+ Get-Item -LiteralPath C:/nope/reins-missing`）。
+- **语法错误没有行列号**。现在先用目标机自己的解析器（`Parser::ParseInput`）过一遍：有错时每条报一行 `reins syntax error: line L col C [ErrorId] 消息`，后面跟一行 `reins hint: …`（按 ErrorId 配的 9 种：`&&` / `||`、`??`、三元运算符、双引号里变量后面紧跟冒号、here-string 结束符缩进、少了右引号、大括号没配对、`<` 输入重定向），最后一行 `reins syntax errors: N (nothing was executed)`，退出码 1。PowerShell 本来也是整段解析通过才执行，这里只是把行列号补上。
+- **没报错时 stderr 里也有一条进度记录；脚本超过约 1.2 万字符进程起不来；脚本全文在进程命令行里看得到。** 三条一起解决：脚本改经 stdin 送进去（见下）。
+- **脚本开头的 UTF-8 BOM**：5.1 报「`'<BOM>Write-Output'` 不是命令名」——一个看不见的字符，照着报错改不出来。现在两种调用方式都把开头的 BOM 剥掉；只有 BOM 的命令按空命令拒绝。
+- **既有测试把高危命令真的交给 PowerShell 执行**（这一批的全量测试把它照了出来）。`TestDispatcherPolicyBlocksServiceStop` 断言 `Stop-Service -Name WinDefend -Force` 会被策略拦下——默认策略里从来没有这条规则，那条命令每次测试都真的执行，是测试机上的 Defender 把它拦下的（实测：新调用方式下 PowerShell 报「此脚本包含恶意内容，已被你的防病毒软件阻止」，老调用方式下进程根本起不来——`fork/exec powershell.exe: Access is denied`）；`TestDispatcherPolicyNilSkipsCheck` 更是故意把策略设成 nil 之后真的跑 `Format-Volume -DriveLetter C`，靠「没提权 + 系统盘不让格式化」才没出事。在提权的终端里跑 `go test`、或在没有 Defender 的机器上，就是另一回事。现在：默认策略加两条规则——停 / 改 Defender 的服务（`Stop-Service` / `Set-Service` 对 `WinDefend` / `WdNisSvc` / `WdNisDrv`，含经管道的写法）、`Set-MpPreference -DisableRealtimeMonitoring`（及行为 / IOAV / 脚本扫描监控）`$true`，Relay 与 Agent 共用；这五条用例改成登记「只记录、不执行」的执行器，并断言执行器一次都没被调用。全仓逐个查过，会把高危命令交给真执行器的测试只有这两条（其余是 Relay / 策略层的用例，或带 `-WhatIf`）。
+
+做法（Agent 的 PowerShell 执行器）：
+
+- 默认走 stdin：命令行上只有一段固定的包装脚本（`-Command`），用户脚本经 stdin 送进去（UTF-8）。包装脚本依次做：设输出编码、看语言模式、读 stdin、用解析器过语法、按文本建脚本块（末尾空一行追加一句「最后一句失败就以 1 退出」）、在一个子作用域里点源执行。包装脚本自己的变量用完就删，用户脚本运行期间列变量只多出一个 `$global:__reins_sb`（脚本块自己）。
+- 两种情况走老方式（stderr 在 Agent 上解 CLIXML）：**受约束语言模式的机器**（包装脚本里的 .NET 调用被策略拦掉——包装脚本打印一行带一次性随机串的标记、退出码 97，Agent 认出「退出码 + 标记」后按老方式再跑一遍；一次性串让用户脚本冒充不了这个标记，脚本不会被跑两遍）；**顶层写了 `return` / `break` / `continue` 的脚本**（这几句让脚本块提前返回，「失败后 return」的退出码会从 1 变成 0；一个只分词的小扫描器认这几种写法，注释、字符串、函数体里的不算，拿不准的往「走老方式」偏）。
+- 出错的不一定是脚本里的某一句：「调用脚本块」这一句自己也会出语句级终止错误（报错、`$?` 变假、但不往外抛，后面的语句照常执行）。实测到的一种是脚本在调用时才编译、被 Defender 判成恶意内容——没有「点源之后按 `$?` 退出」的话退出码会是 0。用例用的是不依赖 Defender 的写法：顶层 `param` 带强制参数而没传值。
+- 退出码：36 类脚本新老两种方式逐条对拍，全部一致（`exit N` 照旧；最后一句失败 → 1；最后一句是退出码非 0 的原生命令 → 1 而不是那个码——与此前相同，速查表里写了怎么拿到原生命令的码）。
+
+### 文档
+
+- `docs/powershell-notes.md`：一页速查表，每一条都在 5.1 上实测过，标「钉住」的另外写在 `TestPowerShellDialectFacts` 里——说法变了，测试先红。`reins_run_command` 的工具说明里写明目标是 Windows PowerShell 5.1、不支持 `&&` / `||` / `??` / 三元运算符、非终止错误不改变退出码、`exit $LASTEXITCODE`。
+
+### 变更（升级须知）
+
+- Windows Agent 的内联 PowerShell 任务改走 stdin。调用方看得到的差别：stderr 是纯文本（没有 CLIXML、没有进度记录——自己解析过 `#< CLIXML` 的客户端不受影响，块不再出现）；报错位置相对提交的脚本；语法错误的 stderr 是 `reins syntax error: …` / `reins hint: …` / `reins syntax errors: N (nothing was executed)` 三种行（只认 `ParserError` 字样的客户端要认新格式，CLI 已认）；进程命令行上只有包装脚本（脚本里读 `[Environment]::CommandLine` 看不到自己的脚本了；`MyInvocation.Line` 是包装脚本那一行、此前是空串）；用户脚本运行期间列变量多一个 `$global:__reins_sb`。
+- **顶层的 `param` 块现在生效**。老调用方式里前缀排在前面，`param` 被当成命令名：报一条非终止错误、退出码还是 0（实测 `param($a = 'default')` → `$a` 是空的）。现在 `$a` 是 `default`。
+- 没升级的 Agent 回的 CLIXML 由 CLI / SDK / MCP 解——新旧 Agent 都能用。
+- SDK `RunCommand` 失败时的错误文本 `exit <码>: <error>; <stderr 第一句>` 里不再带「exit exit status N」这句通用说明（和开头的退出码说的是同一件事）；有别的含义的 `error`（超时、平台不支持）照旧带着。
+- MCP `reins_run_command` 成功时多三个键：`exit_code`，以及 stderr 非空才有 `stderr` 与 `note`。
+- 脚本任务（`-t script`、`-File`）没动：最后一句是失败的原生命令、或只是 `Write-Error`，退出码仍是 0（速查表里写了）。
+- **默认命令策略从 32 条加到 34 条**（见上）：`Stop-Service -Name WinDefend`、`Set-MpPreference -DisableRealtimeMonitoring $true` 这类命令 Relay 直接拒、Agent 侧也拒，拒绝信息里提示「确有需要请到目标机本地操作」。`Get-Service` / `Start-Service`、`Set-MpPreference -DisableRealtimeMonitoring $false`、停别的服务都不受影响。
+- **顶层 `param` 带强制参数、没传值的脚本现在以 1 退出**（非交互下不提示）。老调用方式里 `param` 整个不生效，这种脚本会带着一条非终止错误照常跑完、退出码 0。
+
+### 发现但没动（留所有者）
+
+- **受约束语言模式的回落只在「注入的语言模式」下验过**。本机没法模拟（`__PSLockdownPolicy` 环境变量在这台机器上不生效，5.1 与 7 都还是完整语言模式）。真机上的路径是：包装脚本里第一个 .NET 调用被策略拦掉 → 标记 → 老方式。建议在一台真有限制的机器上跑一次 `reins task run -t powershell -c "Write-Output ok"`。
+- **TypeScript 版 `reins-mcp`（另一个仓、npm 包）没动**：它的 `reins_submit_task` / `reins_get_task` 交回去的还是原样的 stderr（新 Agent 是纯文本，没升级的 Agent 是 CLIXML）。
+- **`-t script` 的退出码**：改成「失败就是非 0」是行为变化。
+- **不替用户设 `$ErrorActionPreference = 'Stop'`**：会和此前不一致，而且 5.1 上 `Stop` + 原生命令 `2>&1` 会在第一行 stderr 处中断脚本。
+- **CI 没有 Windows 任务**：这一批新增的用例里 17 条要真的 `powershell.exe`、只在 Windows 上跑，而 CI 的 job 全是 `ubuntu-latest`——它们从没在 CI 上跑过，只在本地门禁跑。加一个 `windows-latest` job（费用、时长）留所有者定。加了的话注意：Windows runner 上 `go test` 是提权运行的——这一批之前，`executors` 里有两条用例会真的执行 `Stop-Service -Name WinDefend` 和 `Format-Volume -DriveLetter C`。
+- 其余各项见前几节，不变。
+
+### 验证
+
+- 实测（2026-12-23，不入库）：58 个探针脚本（5.1 与 7 各一遍）+ 29 个边角脚本在新老调用方式下对拍（退出码全部一致）；调用方式比较过四种（整体 `-EncodedCommand`、函数包装、`-Command -` 逐行、stdin + 脚本块），前三种各有硬伤。
+- 单元（新增 32 个测试函数：executors 21、client 4、cmd/reins-mcp 5、cmd/reins 1、internal/cmdpolicy 1；CLIXML 的 2 个从 `cmd/reins` 挪到 `internal/clixml`；全仓 1001 → 1033）：
+  - 执行器（真的 `powershell.exe`）：没报错时 stderr 为空、报错是文本；回显的是出错的那一句；语法错误带行列号与 ErrorId；9 种语法错误各带提示；3000 行的脚本照常跑；进程命令行上看不到脚本；36 类脚本退出码与老方式逐条对拍；7 类顶层 `return` / `break` / `continue` 的脚本退出码不变；包装脚本用不了时回落且脚本恰好执行一次、4 种「长得像但不重跑」；stdout 分块外送；超时照旧；空命令照旧拒绝；速查表里 15 条说法钉住；一次性串每次不同；开头的 BOM 被忽略；包装脚本的变量不留在用户脚本的作用域里；末尾是反引号、后面没有换行的脚本两种方式都是退出码 1；「调用脚本块」这一句自己出错（顶层 `param` 带强制参数、没传值）也以 1 退出且脚本不执行。分词器与两个提示函数是纯函数（任何平台都跑）：分词器 35 种该认出的写法 / 47 种不该认出的写法，提示按 ErrorId 配的 12 种情形、补提示行的 6 种情形；9 种语法错误的提示另在真的 `powershell.exe` 上各验一遍。
+  - 分发器的命令策略（5 条既有用例改写）：执行器只记录、不执行；4 种高危命令都被拦下、说明是策略、执行器 0 次调用；策略为 nil 时命令原样到执行器（1 次调用）。默认策略新用例：7 种「关掉 Defender」的写法都拦、拒绝信息带提示，5 种相近的写法（看服务、起服务、`$false`、停别的服务）不拦。
+  - SDK：`RunCommandFull` 交回 stderr 与退出码；任务失败与没拿到结果分开；失败文本不是 `#< CLIXML`；有别的含义的 error 照旧带着。MCP：成功时带 stderr / 退出码 / 提醒；stderr 为空时不带；没升级的 Agent 的 CLIXML 被解掉；工具说明点名 5.1 与三处常踩的写法；`reins_task_run` / `reins_task_get` 解 CLIXML。CLI：通用建议认得新格式、Agent 已给具体提示时不叠。
+  - 修前证据（Windows）：执行器 12 条能在老调用方式上取红的里 7 条红（stderr 不是纯文本 / 回显的是前缀 / 语法错误没有行列号 / 没有提示 / 长脚本起不来 / 命令行上看得到脚本 / 退出码对拍）；MCP 4 条红（成功时没有退出码、stderr、提醒；错误文本是 `exit 1: exit exit status 1; #< CLIXML`；任务结果里是 XML）；SDK 1 条红；CLI 1 条红。补量补出来的三条：带 BOM 的脚本退出码 1、`reins-vars-in-scope=6`、`<` 没有提示。分词器的两条（不带括号的 `switch` 里的顶层 `return`）：变异体存活之后补的用例，加规则前红。策略的新用例在加规则前 7 种写法全不拦（红）。
+  - 全量测试第一次跑出一条红，查下去是上面「既有测试把高危命令真的交给 PowerShell」那一条：新调用方式下 `Stop-Service WinDefend` 的结果成了成功——Defender 的拦截是「调用脚本块这一句自己出错」，当时包装脚本里管这一类的那句「点源之后按 `$?` 退出」刚被变异实验判成多余删掉了（对拍表里没有这种情形，变异体假活）。那一句恢复，并补了一条不依赖 Defender 的用例钉着。
+  - 变异守护 108 处：调用方式的选择 9、包装脚本与回落判定 17、分词器 40、提示 12、SDK 6、MCP 14、CLI 2、CLIXML 解码 2、默认策略的新规则 5、分发器先过策略 1——104 处全部杀死（都在 Windows 上跑：其中 82 处是被与平台无关的用例杀死的，Linux 上同样杀得死；另外 22 处杀死它的是要真 `powershell.exe` 的用例——按跑出来的第一条红算，只在 Windows 上验过）；存活的 4 处逐条定性：「语法错误消息里的换行不压平」（防御性——探针里没遇到带换行的报错消息，压平是为了 Agent 侧按行配提示）、「追加的那句和脚本之间少空一行」（结果等价：末尾是反引号续行的脚本在建脚本块那一步出错、回落到老方式，退出码不变；留着空一行是为了让这类脚本走得到新方式）、「不看语言模式」（本机模拟不了受约束语言模式，杀不死；这道检查之外，包装脚本里的 .NET 调用本身也在 try/catch 里）、「`${名字}` 不整段跳过」（只影响「多走一次老方式」，不影响退出码）。第一轮（103 处）另逮出并改掉：分词器认不出不带括号的 `switch $x { … }` 里的顶层 `return`（会让「失败后 return」的退出码从 1 变成 0）、两条用例断言太弱（`RunCommand` 失败时交回的 stderr 没被断言、不在行首的 `reins syntax error` 没被断言不补提示）、三处多余的代码（老方式里关进度条那行——CLIXML 解码已经把进度记录丢了；分词器进作用域时循环层数的归零与恢复）。
+  - 新用例连跑 3 遍，全绿。
+- 门禁：Windows 全量测试全绿；gofmt、`go vet`（Windows / linux / darwin 三种目标）、6 个平台交叉编译、golangci-lint v2.12.2（CI 同版本；在 Windows 上对着 LF 副本跑，0 issues）。**Linux 原生的测试与竞态检测这一批没在本地跑**：开发机的 WSL 卡住（`Wsl/Service/ERROR_TIMEOUT`，里面的进程是所有者的，没重启），以 PR 的 CI（ubuntu、`go test -race`）为准。
+- 没有另做真机端到端：用例直接调真实的 `powershell.exe`，不经 Relay 与 Agent 之间的传输。
+
 ## [未发布] — 2026-12-23 Agent 控制面：执行器 panic 带崩 Agent、畸形票据带崩 Agent、会话最后一段输出丢、数据连接漏协程（测试 990 → 1001）
 
 第五轮第六批，接 #28。对象是 Agent 的控制面：任务从工作池进来到回结果（`pool.go` / `connection.go` 的 `runTask` / `tasks.go` 的取消表）、收循环里几支没隔 panic 的信令（直连票据、传输取消、隧道关闭）、数据面连接的生命周期（`dataconn.go`）、交互式 shell 会话（`session.go` / `recording.go`）。做法与前几批相同：先有红用例再修。「panic 会不会带崩进程」没法在测试进程里直接验——带崩的是整个测试进程——那三条用例的场景在子进程里跑，父进程只看退出码。用例里的 Relay 是一个极简的假 Relay（收注册、按测试下发信令）；shell 会话起的是本机真实的 `cmd.exe` / `sh` / `whoami`。

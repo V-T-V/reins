@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-1001-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1033-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -95,7 +95,7 @@ Windows is where Reins was born. The agent installs as a **native Windows servic
 
 | Windows capability | What you get |
 |---|---|
-| **Remote PowerShell** | `-EncodedCommand` (UTF-16LE) execution with mojibake-safe output; local `.ps1` files auto-BOM'd, uploaded and run remotely in one step (`task run -t script -s app.ps1`) |
+| **Remote PowerShell** | execution with mojibake-safe output — the script is fed over stdin, errors come back as plain text with line/column relative to your script plus hints for Windows PowerShell 5.1 (see [`docs/powershell-notes.md`](docs/powershell-notes.md)); local `.ps1` files auto-BOM'd, uploaded and run remotely in one step (`task run -t script -s app.ps1`) |
 | **Interactive shell** | live PowerShell session from your terminal — every session recorded (asciinema v2, replayable) |
 | **Service & process control** | list/start/stop Windows services (SCM); kill process **trees** via Job Objects — grandchildren don't survive timeouts and become zombie port-squatters |
 | **Scheduled tasks** | manage `Register-ScheduledTask` jobs (incl. `-LogonType Interactive` guidance for desktop-session restarts) |
@@ -218,8 +218,8 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 352 / 38,600+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-23) |
-| Tests / benchmarks | 1001 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-23) |
+| Go files / LOC | 361 / 39,200+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-24) |
+| Tests / benchmarks | 1033 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-24) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
