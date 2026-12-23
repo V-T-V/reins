@@ -654,7 +654,14 @@ func TestBacklogResultsDoNotGrabFreshSubmissions(t *testing.T) {
 		t.Fatalf("保存: %v", err)
 	}
 	a.result("run1")
-	time.Sleep(300 * time.Millisecond)
+	// 等这条结果处理完(状态 → 完成、在途 → 0)再断言「没替提交者把 fresh 投出去」:只睡固定时间的话,
+	// 机器一慢,结果还没处理完就到了断言,投了也看不出来。补投在减在途之后,所以还要留一点送达的时间。
+	waitBacklog(t, "run1 没有完成", 3*time.Second, func() bool {
+		st, _ := taskStatus(s, "run1")
+		return st == StatusCompleted
+	})
+	waitInFlight(t, r, "idle-agent", 0, "run1 的结果处理完之后")
+	time.Sleep(100 * time.Millisecond)
 	if n := a.received("fresh"); n != 0 {
 		t.Fatalf("没被拒过的 Agent,结果不该替提交者把 fresh 投出去(收到 %d 次)", n)
 	}
@@ -692,7 +699,13 @@ func TestBacklogResultsDoNotGrabFreshSubmissions(t *testing.T) {
 		t.Fatalf("保存: %v", err)
 	}
 	a.result("run3")
-	time.Sleep(300 * time.Millisecond)
+	// 同上:先等结果处理完,再留送达的时间
+	waitBacklog(t, "run3 没有完成", 3*time.Second, func() bool {
+		st, _ := taskStatus(s, "run3")
+		return st == StatusCompleted
+	})
+	waitInFlight(t, r, "idle-agent", 0, "run3 的结果处理完之后")
+	time.Sleep(100 * time.Millisecond)
 	if n := a.received("fresh2"); n != 0 {
 		t.Fatalf("已退出被拒状态,结果不该替提交者把 fresh2 投出去(收到 %d 次)", n)
 	}
