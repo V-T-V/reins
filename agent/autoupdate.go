@@ -119,9 +119,9 @@ func (a *Agent) autoUpdateLoop(ctx context.Context) {
 
 // tryAutoUpdate 执行一轮检查+下载+应用。
 func (a *Agent) tryAutoUpdate(ctx context.Context) error {
-	base := deriveRelayHTTPBase(a.cfg.RelayURL)
+	base := deriveRelayHTTPBase(a.relayURL())
 	if base == "" {
-		return fmt.Errorf("relay_url 无法推导 HTTP 基地址: %s", a.cfg.RelayURL)
+		return fmt.Errorf("relay_url 无法推导 HTTP 基地址: %s", a.relayURL())
 	}
 
 	// 1. 查最新

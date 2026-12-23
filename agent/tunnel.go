@@ -183,17 +183,31 @@ func (tm *TunnelManager) CloseAll() {
 	}
 }
 
-// sendReady 发送 TunnelReady 消息(经 writeEnvelope 回传 Relay)。
-// 简化实现:通过全局 wsConn 引用(在 connectAndServe 中注入)。
+// sendReady 发送 TunnelReady 消息(经 connectAndServe 注入的回调回传 Relay)。
 func (tm *TunnelManager) sendReady(ready proto.TunnelReady, success bool) {
-	// 由 connection.go 的 handleTunnelOpen 注入 writeEnvelope 回调
-	if tunnelReadyCb != nil {
-		tunnelReadyCb(ready)
+	tunnelReadyMu.Lock()
+	cb := tunnelReadyCb
+	tunnelReadyMu.Unlock()
+	if cb != nil {
+		cb(ready)
 	}
 }
 
-// tunnelReadyCb 由 connectAndServe 注入的回调,用于回传 TunnelReady。
-var tunnelReadyCb func(proto.TunnelReady)
+// tunnelReadyCb 由 connectAndServe 在每次(重)连接时注入的回调,用于回传 TunnelReady。
+// 换掉它的(重连)和读它的(任务协程发 TunnelReady)不在同一个协程:读写都过 tunnelReadyMu。
+// 此前是个裸的全局变量——无锁读写一个 func 值,竞态检测器下是数据竞态。
+var (
+	tunnelReadyMu sync.Mutex
+	tunnelReadyCb func(proto.TunnelReady)
+)
+
+// swapTunnelReadyCb 换上新的回调,交回旧的。
+func swapTunnelReadyCb(cb func(proto.TunnelReady)) (old func(proto.TunnelReady)) {
+	tunnelReadyMu.Lock()
+	defer tunnelReadyMu.Unlock()
+	old, tunnelReadyCb = tunnelReadyCb, cb
+	return old
+}
 
 // available 隧道功能是否可用(始终可用,纯标准库)。
 func (tm *TunnelManager) available() bool { return true }

@@ -52,16 +52,15 @@ func (l *readyLog) get(i int) (proto.TunnelReady, bool) {
 func captureReadies(t *testing.T, hook func(proto.TunnelReady)) *readyLog {
 	t.Helper()
 	l := &readyLog{}
-	old := tunnelReadyCb
-	tunnelReadyCb = func(r proto.TunnelReady) {
+	old := swapTunnelReadyCb(func(r proto.TunnelReady) {
 		l.mu.Lock()
 		l.all = append(l.all, r)
 		l.mu.Unlock()
 		if hook != nil {
 			hook(r)
 		}
-	}
-	t.Cleanup(func() { tunnelReadyCb = old })
+	})
+	t.Cleanup(func() { swapTunnelReadyCb(old) })
 	return l
 }
 

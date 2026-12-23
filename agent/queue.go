@@ -35,6 +35,9 @@ type pendingResult struct {
 // maxQueueSize 结果队列硬上限(A4:弱网长断线防 OOM)。
 const maxQueueSize = 1000
 
+// maxFlushAttempts 同一条结果当队首时连续发送失败多少次就放弃,给后面的结果让路。
+const maxFlushAttempts = 10
+
 // enqueue 把结果入队。
 func (q *rQueue) enqueue(env proto.Envelope) {
 	q.mu.Lock()
@@ -43,34 +46,6 @@ func (q *rQueue) enqueue(env proto.Envelope) {
 		log.Printf("[queue] 结果队列满(>%d),丢弃最旧(依赖 Relay 重投兜底)", maxQueueSize)
 	}
 	q.results = append(q.results, pendingResult{env: env, addedAt: time.Now()})
-	q.mu.Unlock()
-}
-
-// drain 取出全部待发送结果（发送成功后调用）。
-func (q *rQueue) drain() []pendingResult {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	out := q.results
-	q.results = nil
-	return out
-}
-
-// peek 查看但不出队。
-func (q *rQueue) peek() []pendingResult {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	out := make([]pendingResult, len(q.results))
-	copy(out, q.results)
-	return out
-}
-
-// requeue 把发送失败的结果放回（带递增 attempt）。
-func (q *rQueue) requeue(items []pendingResult) {
-	q.mu.Lock()
-	for _, it := range items {
-		it.attempt++
-		q.results = append(q.results, it)
-	}
 	q.mu.Unlock()
 }
 
@@ -107,17 +82,34 @@ func (q *rQueue) flushTo(wc *wsConn) {
 		writeErr := wc.writeBytes(ctx, data)
 		cancel()
 		if writeErr != nil {
-			// 发送失败:留在队列,停止本次 flush(连接可能已断)
-			item.attempt++
-			if item.attempt >= 10 {
-				log.Printf("[queue] 结果 %s 放弃发送(超10次)", item.env.ID)
-				q.popHead()
-			}
+			// 发送失败:留在队列,停止本次 flush(连接可能已断);累计到上限才丢掉队首
+			q.noteWriteFailure()
 			return
 		}
 		// 发送成功:出队
 		q.popHead()
 	}
+}
+
+// noteWriteFailure 记一次「队首发送失败」:失败次数记在队列里存的那一份上。
+// 累计到 maxFlushAttempts 就丢掉它,给后面的结果让路。
+//
+// 此前是 `item.attempt++`——item 是 peekHead 给的副本,队列里存的那份从来是 0,
+// 「超 10 次放弃」从来没生效过:一条发不出去的结果(单条太大、慢链路上 10 秒发不完)会把后面全部堵死。
+// 每条结果的失败次数只在它自己当队首时累计,各算各的。
+func (q *rQueue) noteWriteFailure() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.results) == 0 {
+		return
+	}
+	q.results[0].attempt++
+	if q.results[0].attempt < maxFlushAttempts {
+		return
+	}
+	log.Printf("[queue] 结果 %s 连续 %d 次发不出去,放弃(给后面的结果让路;Relay 超时后会重投)",
+		q.results[0].env.ID, maxFlushAttempts)
+	q.results = q.results[1:]
 }
 
 // peekHead 查看队首但不移除。

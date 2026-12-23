@@ -33,6 +33,11 @@ type Agent struct {
 	pool  *WorkerPool       // C6 并发限流
 	certs *AgentCerts       // C8 mTLS 证书（nil=非 mTLS 模式）
 	xfer  *xferDirectServer // Phase1 直连监听(nil=未开启)
+	// relay 当前连的是哪个 Relay:配置里的主地址,或故障切换后的备用地址。
+	// Run 在切换时写,数据面连接拨号 / 自动更新轮询读(不在同一个协程)——读写都过 relayMu。
+	// cfg 是只读的:此前 Run 直接改写 a.cfg.RelayURL,既是数据竞态,配置也变成了一次故障切换的结果。
+	relayMu sync.Mutex
+	relay   string
 	// Phase2 数据面连接池(与主连接同生命周期:主断全灭,重连重铸)
 	dataMu    sync.Mutex
 	dataConns []*wsConn
@@ -41,9 +46,10 @@ type Agent struct {
 
 func NewAgent(cfg Config, disp *executors.Dispatcher) *Agent {
 	a := &Agent{
-		cfg:  cfg,
-		disp: disp,
-		pool: NewWorkerPool(cfg.MaxConcurrentTasks), // C6
+		cfg:   cfg,
+		disp:  disp,
+		pool:  NewWorkerPool(cfg.MaxConcurrentTasks), // C6
+		relay: cfg.RelayURL,
 	}
 	currentAgent = a
 	return a
@@ -51,6 +57,24 @@ func NewAgent(cfg Config, disp *executors.Dispatcher) *Agent {
 
 // WithCerts 注入 mTLS 证书（C8）。
 func (a *Agent) WithCerts(c *AgentCerts) *Agent { a.certs = c; return a }
+
+// relayURL 当前连的是哪个 Relay(主地址,或故障切换后的备用地址)。
+// 没有经过 Run 的 Agent(直接拿结构体构造的)还没记过,就用配置里的地址——cfg 构造之后不再变。
+func (a *Agent) relayURL() string {
+	a.relayMu.Lock()
+	cur := a.relay
+	a.relayMu.Unlock()
+	if cur != "" {
+		return cur
+	}
+	return a.cfg.RelayURL
+}
+
+func (a *Agent) setRelayURL(url string) {
+	a.relayMu.Lock()
+	a.relay = url
+	a.relayMu.Unlock()
+}
 
 // mtlsHTTPClient 构造用 AgentCerts 的 http.Client（跳过 Relay 证书 ServerName 校验兜底）。
 func mtlsHTTPClient(certs *AgentCerts) *http.Client {
@@ -114,7 +138,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		// W1:轮询候选 = candidates[relayIdx],失败后 relayIdx++ 切下一个(主→备用→…→回主)
 		chosen := candidates[relayIdx%len(candidates)]
-		a.cfg.RelayURL = chosen
+		a.setRelayURL(chosen)
 		connectStart := time.Now()
 		err := a.connectAndServe(ctx)
 		if pendingRestart {
@@ -211,7 +235,8 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	c, _, err := websocket.Dial(dialCtx, a.cfg.RelayURL, dialOpts) //nolint:bodyclose // coder/websocket:成功时 resp.Body 为 nil,无需关闭
+	relay := a.relayURL()
+	c, _, err := websocket.Dial(dialCtx, relay, dialOpts) //nolint:bodyclose // coder/websocket:成功时 resp.Body 为 nil,无需关闭
 	if err != nil {
 		return err
 	}
@@ -219,7 +244,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	c.SetReadLimit(32 << 20) // 32MiB，支持大截图
 
 	wc := newWSConn(c)
-	log.Printf("[agent] 已连接到 Relay %s", a.cfg.RelayURL)
+	log.Printf("[agent] 已连接到 Relay %s", relay)
 
 	// 子 ctx：连接级取消（断线时让心跳 goroutine 退出）
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -231,10 +256,12 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	defer transfers.CloseAll()
 	// 阶段 3.1:连接断开时关闭所有隧道
 	defer tunnelMgr.CloseAll()
-	// 注入隧道 ready 回调(发 TunnelReady 给 Relay)
-	tunnelReadyCb = func(ready proto.TunnelReady) {
+	// 注入隧道 ready 回调(发 TunnelReady 给 Relay)。这条连接收尾时换回原来的——
+	// 换回调的(重连)和读回调的(任务协程发 TunnelReady)不在同一个协程,读写都过锁。
+	oldReady := swapTunnelReadyCb(func(ready proto.TunnelReady) {
 		_ = wc.writeEnvelope(ctx, proto.TypeTunnelReady, "relay", ready)
-	}
+	})
+	defer swapTunnelReadyCb(oldReady)
 
 	// 1. 发送 register
 	if err := a.sendRegister(connCtx, wc); err != nil {
