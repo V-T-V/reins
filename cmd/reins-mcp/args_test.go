@@ -26,6 +26,8 @@ type mcpRelay struct {
 	withResult bool
 	// failure 非空时任务回成失败:exit 127 + 这段 stderr
 	failure string
+	// result 非空时 GET /api/tasks/{id} 直接回它(按用例定制 stdout / stderr / 退出码)
+	result map[string]any
 	// requests:收到的每个请求 "METHOD PATH?QUERY"
 	requests []string
 	// tasks:POST /api/tasks 收到的任务体
@@ -49,7 +51,7 @@ func (r *mcpRelay) serve(w http.ResponseWriter, req *http.Request) {
 	}
 	r.mu.Lock()
 	r.requests = append(r.requests, req.Method+" "+req.URL.RequestURI())
-	agents, status, withResult, failure := r.agents, r.status, r.withResult, r.failure
+	agents, status, withResult, failure, result := r.agents, r.status, r.withResult, r.failure, r.result
 	switch {
 	case req.Method == "POST" && req.URL.Path == "/api/tasks":
 		r.tasks = append(r.tasks, body)
@@ -69,7 +71,9 @@ func (r *mcpRelay) serve(w http.ResponseWriter, req *http.Request) {
 		ok(map[string]any{"task_id": id, "status": "dispatched"})
 	case req.Method == "GET" && strings.HasPrefix(req.URL.Path, "/api/tasks/"):
 		var res any
-		if withResult {
+		if result != nil {
+			res = result
+		} else if withResult {
 			if failure != "" {
 				res = map[string]any{"task_id": "t-1", "success": false, "stderr": failure, "exit_code": 127, "duration_ms": 5, "error": "exit exit status 127"}
 			} else {

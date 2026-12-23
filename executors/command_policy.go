@@ -13,5 +13,5 @@ import (
 // CommandPolicy 命令安全策略(共享实现)。
 type CommandPolicy = cmdpolicy.Policy
 
-// DefaultCommandPolicy 返回默认高危命令拦截策略(共享 32 条规则)。
+// DefaultCommandPolicy 返回默认高危命令拦截策略(共享 34 条规则)。
 func DefaultCommandPolicy() *CommandPolicy { return cmdpolicy.Default() }

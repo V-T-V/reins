@@ -807,7 +807,10 @@ func detectFileAntiPattern(taskType, command string) (string, bool) {
 func resultFailureHint(stdout, stderr, errMsg string) string {
 	all := stdout + "\n" + stderr + "\n" + errMsg
 	switch {
-	case strings.Contains(all, "ParserError") || strings.Contains(all, "表达式或语句中"):
+	case strings.Contains(all, "reins hint: "):
+		// Agent 已经按这一条语法错误给了具体提示(stderr 里),不再叠一条通用的
+		return ""
+	case strings.Contains(all, "ParserError") || strings.Contains(all, "表达式或语句中") || strings.Contains(all, "reins syntax error: "):
 		return "脚本在远端 PS 5.1 报语法错误(最常见:嵌套引号被吃)。\n把命令写进本地 .ps1 后用 `-t script -s <文件>` 执行:自动 BOM/UTF-8,免转义。"
 	case strings.Contains(all, "路径策略拒绝"):
 		return "目标路径不在 Agent 允许根目录内。上传/写文件请用 workspace 路径,或在 Agent 配置 allowed_roots 追加目标根。"
