@@ -214,7 +214,7 @@ func (a *Agent) dataConnCount() int {
 
 // dataConnURL 构造第 index 条数据连接的 WS 地址(主端点 + ?data=<i>)。
 func (a *Agent) dataConnURL(index int) string {
-	u := a.cfg.RelayURL
+	u := a.relayURL()
 	sep := "?"
 	if parsed, err := url.Parse(u); err == nil && parsed.RawQuery != "" {
 		sep = "&"

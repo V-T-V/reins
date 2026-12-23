@@ -60,7 +60,6 @@ func TestAgentKeepsItsConfiguredRelayURL(t *testing.T) {
 // TestTunnelReadyCallbackSurvivesReconnects TunnelReady 的回调在每次(重)连接时被换掉,而任务协程可能正在发
 // TunnelReady:一写一读必须同步。单机没有竞态检测器,这条由 CI 的 -race 守着。
 func TestTunnelReadyCallbackSurvivesReconnects(t *testing.T) {
-	var calls sync.Map
 	stop := make(chan struct{})
 	var sender sync.WaitGroup
 	sender.Add(1)
@@ -76,9 +75,9 @@ func TestTunnelReadyCallbackSurvivesReconnects(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 2000; i++ {
-		tunnelReadyCb = func(ready proto.TunnelReady) { calls.Store(ready.TunnelID, true) }
+		swapTunnelReadyCb(func(proto.TunnelReady) {})
 	}
 	close(stop)
 	sender.Wait()
-	tunnelReadyCb = nil
+	swapTunnelReadyCb(nil)
 }
