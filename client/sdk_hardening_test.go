@@ -454,8 +454,11 @@ func mustOpenTemp(t *testing.T, data []byte) *os.File {
 func TestSDKRunCommandFailureIncludesStderr(t *testing.T) {
 	fr := newSDKRelay(t, sdkAgents("lin1@linux/amd64"))
 	fr.result = &proto.TaskResult{Success: false, ExitCode: 127, Stderr: "sh: 1: Get-Date: not found", Error: "exit exit status 127"}
-	_, err := fr.client().RunCommand("lin1", "Get-Date", 5)
+	out, err := fr.client().RunCommand("lin1", "Get-Date", 5)
 	if err == nil || !strings.Contains(err.Error(), "127") || !strings.Contains(err.Error(), "Get-Date: not found") {
 		t.Errorf("错误应带退出码与 stderr,实际 %v", err)
+	}
+	if out != "sh: 1: Get-Date: not found" {
+		t.Errorf("失败时交回去的应是远端 stderr 原样,实际 %q", out)
 	}
 }

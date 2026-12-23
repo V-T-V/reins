@@ -12,7 +12,7 @@
 | `make lint` / `make vuln` | golangci-lint / govulncheck |
 
 ## 架构导航
-- `internal/` 共享域包：`ca`（PKI）/`cmdpolicy`（命令策略 32 条）/`taskstore`（存储+状态机+CAS）/`wsx`（P0/P1 优先级写引擎）——改这些会影响 relay+agent 双侧。
+- `internal/` 共享域包：`ca`（PKI）/`cmdpolicy`（命令策略 34 条）/`taskstore`（存储+状态机+CAS）/`wsx`（P0/P1 优先级写引擎）——改这些会影响 relay+agent 双侧。
 - `proto/` 协议内核：Envelope + 二进制帧 + ExtractCommand 注册表。加新命令类任务在 `proto/payload_policy.go` init 注册提取器（单点，双端自动生效）。
 - `relay/` 服务端；`agent/` 被控端（写经 wsx 优先级引擎）；`executors/` 执行器（Registry 注册）。
 

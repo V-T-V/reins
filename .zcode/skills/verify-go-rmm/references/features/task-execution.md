@@ -20,6 +20,6 @@ bash .zcode/skills/verify-go-rmm/verify.sh probe task-run   # 自动含 audit-ch
 
 ## Gotchas
 
-- PowerShell 首跑有 CLIXML 进度噪音进 stderr——**断言只锚 stdout 的 marker**，别锚 stderr 干净。
+- PowerShell 的 stderr：Agent 从 2026-12 第五轮第七批起改走 stdin 调用，没报错时 stderr 是空的、报错是纯文本；没升级的 Agent 首跑仍有 CLIXML 进度噪音——**断言只锚 stdout 的 marker**，别锚 stderr 干净（跨版本稳妥）。
 - stdout 是 `\r\n` 结尾（Windows）——用 grep 子串匹配不做整行相等。
 - 轮询上限 45s：powershell 冷启动偶尔 >20s；超时先看 agent.log 再下结论。

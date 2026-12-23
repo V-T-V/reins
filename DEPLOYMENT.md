@@ -344,7 +344,7 @@ go tool pprof http://relay:7780/debug/pprof/heap  # 内存分析
 | Nginx 404 | `proxy_pass` 尾部必须有 `/` |
 | WSS 连接失败 | HTTPS 下 Agent 必须用 `wss://` 而非 `ws://` |
 | 任务卡 pending | Agent 是否在线 → `reins agent list` |
-| 中文乱码 | 已用 EncodedCommand(UTF16LE)解决 |
+| 中文乱码 | Agent 把输出编码强制成 UTF-8;脚本本身经 stdin 送入(2026-12 第五轮第七批起,不再走 `-EncodedCommand`)。仍乱时先确认 Agent 与 CLI 都是新版,再看 `docs/powershell-notes.md` 的「输出与编码」一节 |
 
 ---
 

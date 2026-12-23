@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1001-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1033-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -140,7 +140,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 
 | Windows 能力 | 说明 |
 |---|---|
-| **远程 PowerShell** | `-EncodedCommand`(UTF-16LE)执行,输出防乱码;本地 `.ps1` 自动 BOM+上传+远端执行一步到位(`task run -t script -s app.ps1`) |
+| **远程 PowerShell** | 执行,输出防乱码;脚本经 stdin 送入,报错是纯文本、行列号相对你的脚本,并附 Windows PowerShell 5.1 的提示(见 [`docs/powershell-notes.md`](docs/powershell-notes.md));本地 `.ps1` 自动 BOM+上传+远端执行一步到位(`task run -t script -s app.ps1`) |
 | **交互式 Shell** | 终端里开远程 PowerShell 会话,全程录屏(asciinema v2 可回放) |
 | **服务与进程管控** | 服务 list/start/stop(SCM);**Job Object 进程树击杀**——超时连孙进程一起终止,不留占端口的僵尸 |
 | **计划任务** | `Register-ScheduledTask` 全流程管理(含 `-LogonType Interactive` 落桌面会话的指引) |
@@ -222,7 +222,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | **审计防篡改** | hash chain + SIEM 导出(CEF/Syslog/JSON) |
 | **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch` |
 | **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`) |
-| **命令策略白名单** | 默认 32 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
+| **命令策略白名单** | 默认 34 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
 | **Linux Agent** | script `lang=sh` + monitor `/proc` 全维采集;CLI 15 组运维命令平台方言化(logs/sysinfo/service/proc/net/find/config/diagnose/sync/watch/snapshot/tag 等) |
 | **Secret 管理** | 凭据 TTL+一次性,不落 audit |
 | **Session 录屏** | asciinema v2,可回放 |
@@ -652,12 +652,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 352 |
-| 代码行 | 36,200+(非测试 .go,`wc -l`,2026-12-21 实测) |
+| Go 文件 | 361 |
+| 代码行 | 39,200+(非测试 .go,`wc -l`,2026-12-24 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1001(`^func Test` 全仓口径,2026-12-23) |
+| 测试用例 | 1033(`^func Test` 全仓口径,2026-12-24) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |

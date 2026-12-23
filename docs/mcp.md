@@ -102,7 +102,7 @@ docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION=v5.0.0 -t reins-mcp
 |---|---|
 | `reins_list_agents` | 列出在线 Agent(id/主机名/系统/能力)——其他工具的 agent_id 从这取 |
 | `reins_status` | Relay 健康状态 |
-| `reins_run_command` | 远程执行命令并返回 stdout。任务类型按 Agent 的平台自动选:Windows 走 PowerShell,Linux / macOS 走 sh——命令要按目标 Agent 的 shell 语法写(平台看 `reins_list_agents` 的 os 字段);失败时错误里带远端 stderr |
+| `reins_run_command` | 远程执行命令并返回 stdout、stderr 与退出码。任务类型按 Agent 的平台自动选:Windows 走 Windows PowerShell 5.1(不是 PowerShell 7),Linux / macOS 走 sh——命令要按目标 Agent 的 shell 语法写(平台看 `reins_list_agents` 的 os 字段);失败时错误里带远端 stderr;退出码是 0 而 stderr 有内容时,结果里带一句 `note` 提醒(PowerShell 的非终止错误不改变退出码)。写 Windows 命令的要点见 [PowerShell 速查](powershell-notes.md) |
 | `reins_task_run` | 下发 9 类执行器任意任务(powershell/script/file/screenshot/browse/guiclick/update/power/monitor) |
 | `reins_task_get` / `reins_task_list` | 任务查询(`limit` 取 1 ~ 1000,不写是 20) |
 | `reins_batch_run` | 按标签批量下发 |
@@ -128,7 +128,7 @@ MCP 是接入层,`.reins/rules.md` 的 ack 校验在**执行层**(Agent 侧):变
 
 // stdout
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"reins-mcp"},...}}
-{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\n  \"stdout\": \"WS-01\\n\"\n}"}],"isError":false}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\n  \"exit_code\": 0,\n  \"stdout\": \"WS-01\\n\"\n}"}],"isError":false}}
 ```
 
 日志走 stderr(stdout 是协议通道);工具内部错误按 MCP 语义回 `isError:true`。

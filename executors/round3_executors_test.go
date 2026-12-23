@@ -20,79 +20,64 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf16"
 
 	"github.com/V-T-V/reins/proto"
 )
 
 // === 1. 命令(command)：Dispatcher 层强制命令策略 ===
+//
+// 这一组验的是「策略在执行器之前拦住」,所以登记的执行器只记录、不执行。2026-12-23 之前这里登记的是真的
+// PowerShell 执行器:其中 `Stop-Service -Name WinDefend -Force` 那条策略里根本没有规则,每次测试都真的执行,
+// 是测试机上的 Defender 把它拦下的(在提权的终端里跑 go test 就是另一回事);NilSkipsCheck 那条更是真的跑
+// `Format-Volume -DriveLetter C`,靠「没提权 + 系统盘不让格式化」才没出事。
+
+// recordingExecutor 只记下自己被调用了几次。
+type recordingExecutor struct{ calls int }
+
+func (r *recordingExecutor) Type() string { return proto.TaskPowerShell }
+
+func (r *recordingExecutor) Exec(context.Context, []byte, ProgressFunc) proto.TaskResult {
+	r.calls++
+	return proto.TaskResult{Success: true, Stdout: "EXECUTED"}
+}
+
+// assertPolicyBlocks 过默认策略下发一条 PowerShell 命令:应被拦下、说明是策略、执行器一次都不该被调用。
+func assertPolicyBlocks(t *testing.T, command string) {
+	t.Helper()
+	d := New() // 默认启用 DefaultCommandPolicy
+	rec := &recordingExecutor{}
+	d.Register(rec)
+	payload, _ := jsonMarshal(proto.PowerShellTask{Command: command})
+	r := d.Dispatch(context.Background(), proto.TaskRequest{TaskID: "t-1", Type: proto.TaskPowerShell, Payload: payload}, nil)
+	if rec.calls != 0 {
+		t.Fatalf("%q 没被策略拦下,到了执行器(调用了 %d 次)", command, rec.calls)
+	}
+	if r.Success || !strings.Contains(r.Error, "Agent 侧策略拒绝") {
+		t.Fatalf("%q 应被 Agent 侧策略拦截并说明原因,得到 success=%v error=%q", command, r.Success, r.Error)
+	}
+}
 
 // TestDispatcherPolicyBlocksHighRiskCommand 验证 Agent 侧 Dispatcher 在执行前
 // 强制过 CommandPolicy.CheckPayload，拦截高危 PowerShell 命令（最后防线）。
 func TestDispatcherPolicyBlocksHighRiskCommand(t *testing.T) {
-	d := New() // 默认启用 DefaultCommandPolicy
-	d.Register(NewPowerShell())
-
-	// 高危命令：格式化卷
-	payload, _ := jsonMarshal(proto.PowerShellTask{Command: "Format-Volume -DriveLetter C"})
-	r := d.Dispatch(context.Background(), proto.TaskRequest{
-		TaskID:  "cmd-block-1",
-		Type:    proto.TaskPowerShell,
-		Payload: payload,
-	}, nil)
-	if r.Success {
-		t.Fatal("高危 Format-Volume 命令应被 Agent 侧策略拦截")
-	}
-	if !strings.Contains(r.Error, "策略拒绝") && !strings.Contains(r.Error, "Format-Volume") {
-		t.Fatalf("错误应说明被策略拦截, got: %s", r.Error)
-	}
+	assertPolicyBlocks(t, "Format-Volume -DriveLetter C")
 }
 
 // TestDispatcherPolicyBlocksVolumeShadowDelete 验证高危卷影副本删除被拦截
 // （数据销毁类，勒索软件常用 vssadmin delete shadows 链式破坏系统还原点）。
 func TestDispatcherPolicyBlocksVolumeShadowDelete(t *testing.T) {
-	d := New()
-	d.Register(NewPowerShell())
-	payload, _ := jsonMarshal(proto.PowerShellTask{Command: "vssadmin delete shadows /all /quiet"})
-	r := d.Dispatch(context.Background(), proto.TaskRequest{
-		TaskID:  "vss-block-1",
-		Type:    proto.TaskPowerShell,
-		Payload: payload,
-	}, nil)
-	if r.Success {
-		t.Fatal("高危 vssadmin delete shadows 应被拦截")
-	}
+	assertPolicyBlocks(t, "vssadmin delete shadows /all /quiet")
 }
 
 // TestDispatcherPolicyBlocksServiceStop 验证高危服务操作被拦截（service 类）。
 func TestDispatcherPolicyBlocksServiceStop(t *testing.T) {
-	d := New()
-	d.Register(NewPowerShell())
-	payload, _ := jsonMarshal(proto.PowerShellTask{Command: "Stop-Service -Name WinDefend -Force"})
-	r := d.Dispatch(context.Background(), proto.TaskRequest{
-		TaskID:  "svc-block-1",
-		Type:    proto.TaskPowerShell,
-		Payload: payload,
-	}, nil)
-	if r.Success {
-		t.Fatal("高危 Stop-Service WinDefend 应被拦截")
-	}
+	assertPolicyBlocks(t, "Stop-Service -Name WinDefend -Force")
 }
 
 // TestDispatcherPolicyBlocksRegistryDelete 验证高危注册表删除被拦截（registry 类）。
 func TestDispatcherPolicyBlocksRegistryDelete(t *testing.T) {
-	d := New()
-	d.Register(NewPowerShell())
-	payload, _ := jsonMarshal(proto.PowerShellTask{Command: "Remove-Item -Recurse -Force 'HKLM:\\SOFTWARE\\Foo'"})
-	r := d.Dispatch(context.Background(), proto.TaskRequest{
-		TaskID:  "reg-block-1",
-		Type:    proto.TaskPowerShell,
-		Payload: payload,
-	}, nil)
-	if r.Success {
-		t.Fatal("高危 Remove-Item HKLM 应被拦截")
-	}
+	assertPolicyBlocks(t, "Remove-Item -Recurse -Force 'HKLM:\\SOFTWARE\\Foo'")
 }
 
 // === 2. 命令编码(command)：PowerShell UTF16LE+Base64 ===
@@ -347,20 +332,22 @@ func TestDispatcherOverwriteRegister(t *testing.T) {
 }
 
 // TestDispatcherPolicyNilSkipsCheck 验证注入 nil 策略时跳过校验（放开模式）。
-// 用短 ctx 防止 Format-Volume 在 Windows 上真跑（它需要参数会快速退出，但 PS 启动慢）。
+// 执行器只记录、不执行——此前这里登记的是真的 PowerShell,`Format-Volume -DriveLetter C` 每次测试都真的跑
+// (「8 秒超时」拦不住它:PowerShell 不到 1 秒就起来了)。
 func TestDispatcherPolicyNilSkipsCheck(t *testing.T) {
 	d := New()
 	d.SetCommandPolicy(nil) // 禁用校验
-	d.Register(NewPowerShell())
+	rec := &recordingExecutor{}
+	d.Register(rec)
 	// 即使是高危命令，nil 策略也不拦截
 	payload, _ := jsonMarshal(proto.PowerShellTask{Command: "Format-Volume -DriveLetter C"})
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	r := d.Dispatch(ctx, proto.TaskRequest{
+	r := d.Dispatch(context.Background(), proto.TaskRequest{
 		TaskID: "t", Type: proto.TaskPowerShell, Payload: payload,
 	}, nil)
-	// 非 Windows 会因 powershell 仅 Windows 报错，但不应是"策略拒绝"
 	if strings.Contains(r.Error, "策略拒绝") {
 		t.Fatal("nil 策略不应触发策略拒绝")
+	}
+	if rec.calls != 1 || !r.Success {
+		t.Fatalf("nil 策略时命令应原样到执行器: calls=%d result=%+v", rec.calls, r)
 	}
 }

@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
+	"github.com/V-T-V/reins/internal/clixml"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -300,28 +302,57 @@ func remoteDetail(r *proto.TaskResult) string {
 // shell 语法写。修前一律 powershell,Linux / macOS 的 Agent 没有 PowerShell 执行器,一律被拒。
 // 失败时返回远端 stderr,错误里带上退出码与 stderr 的第一行(修前只有「exit 127: exit exit status 127」)。
 func (c *Client) RunCommand(agentID, command string, timeout int) (string, error) {
-	taskType, payload := c.shellJob(context.Background(), agentID, command)
-	result, err := c.Tasks().Run(agentID, taskType, payload, timeout)
+	result, err := c.RunCommandFull(agentID, command, timeout)
 	if err != nil {
 		return "", err
 	}
-	if result == nil {
-		return "", fmt.Errorf("无结果")
-	}
 	if !result.Success {
-		msg := strings.TrimSpace(result.Error)
-		if line := firstLine(result.Stderr, 200); line != "" {
-			if msg != "" {
-				msg += "; "
-			}
-			msg += line
-		}
-		if msg == "" {
-			msg = "远端没有输出"
-		}
-		return result.Stderr, fmt.Errorf("exit %d: %s", result.ExitCode, msg)
+		return result.Stderr, CommandFailureError(result)
 	}
 	return result.Stdout, nil
+}
+
+// CommandFailureError 把失败的任务结果变成错误:「exit <退出码>: <error>; <stderr 的第一句报错>」。
+// stderr 先解掉 CLIXML 再取第一行:没升级的 Agent 回的 stderr 第一行是「#< CLIXML」,报错在后面的
+// XML 里——照原样取,错误里只有这一行标记。交回去的结果本身不改(RunCommand 失败时返回的 stderr 还是原样)。
+func CommandFailureError(result *proto.TaskResult) error {
+	if result == nil {
+		return fmt.Errorf("无结果")
+	}
+	msg := strings.TrimSpace(result.Error)
+	if genericExitError.MatchString(msg) {
+		msg = "" // Agent 对非零退出码的通用说明(「exit exit status 1」):和开头的「exit 1:」说的是同一件事
+	}
+	if line := firstLine(clixml.Filter(result.Stderr), 200); line != "" {
+		if msg != "" {
+			msg += "; "
+		}
+		msg += line
+	}
+	if msg == "" {
+		msg = "远端没有输出"
+	}
+	return fmt.Errorf("exit %d: %s", result.ExitCode, msg)
+}
+
+// genericExitError 「exit exit status 1」这种只说了退出码的 error。
+var genericExitError = regexp.MustCompile(`^exit (exit status )?-?\d+$`)
+
+// RunCommandFull 和 RunCommand 是同一次调用,把整份任务结果交回去。
+//
+// RunCommand 成功时只回 stdout,stderr 整个丢掉——而 PowerShell 的非终止错误(写错的命令、找不到的
+// 路径)不改变退出码,这类任务在它那里只剩后面的输出。要看 stderr 与退出码的调用方(MCP)用这个。
+// err 只表示没拿到结果(投递失败、没等到);任务本身成不成看 result.Success。
+func (c *Client) RunCommandFull(agentID, command string, timeout int) (*proto.TaskResult, error) {
+	taskType, payload := c.shellJob(context.Background(), agentID, command)
+	result, err := c.Tasks().Run(agentID, taskType, payload, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, fmt.Errorf("无结果")
+	}
+	return result, nil
 }
 
 // === 工具发现(供 AI Agent 自动生成 tool 定义)===

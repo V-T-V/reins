@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/V-T-V/reins/client"
+	"github.com/V-T-V/reins/internal/clixml"
+	"github.com/V-T-V/reins/proto"
 )
 
 type mcpTool struct {
@@ -74,8 +76,23 @@ func propAny(desc string) map[string]any {
 	return map[string]any{"type": "object", "description": desc}
 }
 
-// runCommandDesc reins_run_command 的说明:命令要按目标 Agent 的 shell 语法写。
-const runCommandDesc = "在指定 Agent 上执行命令并返回 stdout。任务类型按 Agent 的平台自动选:Windows 走 PowerShell -EncodedCommand,Linux / macOS 走 sh——命令要按目标 Agent 的 shell 语法写(平台看 reins_list_agents 返回的 os 字段)。"
+// stderrClipRunes 交给模型的 stderr 上限(按字符):远端可能刷出很长的进度输出。
+const stderrClipRunes = 4000
+
+// runCommandStderrNote 退出码是 0、stderr 却有内容时附在结果里的一句:提醒模型别只看退出码。
+const runCommandStderrNote = "退出码是 0,但 stderr 有内容:非终止错误(写错的命令、找不到的路径等)不改变退出码,请逐条检查 stderr。"
+
+// plainResult 任务结果里的 stderr 解掉 CLIXML(没升级的 Agent、或 Agent 走了老调用方式时回的还是 CLIXML);结果为空原样返回。
+func plainResult(res *proto.TaskResult) *proto.TaskResult {
+	if res != nil {
+		res.Stderr = clixml.Filter(res.Stderr)
+	}
+	return res
+}
+
+// runCommandDesc reins_run_command 的说明:命令要按目标 Agent 的 shell 语法写。模型是照着这段说明写命令的,
+// 所以把 Windows PowerShell 5.1 最常踩的三处写在这里。
+const runCommandDesc = "在指定 Agent 上执行命令并返回 stdout、stderr 与退出码。任务类型按 Agent 的平台自动选:Windows 走 Windows PowerShell 5.1(不是 PowerShell 7),Linux / macOS 走 sh——命令要按目标 Agent 的 shell 语法写(平台看 reins_list_agents 返回的 os 字段)。写 Windows 命令要知道:5.1 不支持 &&、||、?? 和三元运算符 a ? b : c(那是 PowerShell 7 的语法),要拆成两句或用 if ($?) { };写错的命令、找不到的路径这类错误不改变退出码,退出码是 0 也要看返回的 stderr;原生命令的退出码在 $LASTEXITCODE 里,想让脚本以它退出,末尾写 exit $LASTEXITCODE。"
 
 var registry = []mcpTool{
 	{
@@ -117,15 +134,26 @@ var registry = []mcpTool{
 			if a.Timeout == 0 {
 				a.Timeout = 30
 			}
-			out, err := c.RunCommand(a.AgentID, a.Command, a.Timeout)
+			res, err := c.RunCommandFull(a.AgentID, a.Command, a.Timeout)
 			if err != nil {
-				// 失败时 out 是远端 stderr:给 AI 看的错误里带上,不然只有一句「exit 127: exit exit status 127」
-				if strings.TrimSpace(out) != "" {
-					err = fmt.Errorf("%w\n远端 stderr:\n%s", err, clipRunes(out, 4000))
+				return nil, err
+			}
+			stderr := strings.TrimSpace(clixml.Filter(res.Stderr))
+			if !res.Success {
+				// 失败时错误里带上远端 stderr:不然只有一句「exit 127: exit exit status 127; exit exit status 127」
+				err := client.CommandFailureError(res)
+				if stderr != "" {
+					err = fmt.Errorf("%w\n远端 stderr:\n%s", err, clipRunes(stderr, stderrClipRunes))
 				}
 				return nil, err
 			}
-			return map[string]any{"stdout": out}, nil
+			out := map[string]any{"stdout": res.Stdout, "exit_code": res.ExitCode}
+			if stderr != "" {
+				// 成功时 stderr 也要交回去:PowerShell 的非终止错误不改变退出码,只看 stdout 会漏掉
+				out["stderr"] = clipRunes(stderr, stderrClipRunes)
+				out["note"] = runCommandStderrNote
+			}
+			return out, nil
 		},
 	},
 	{
@@ -153,7 +181,8 @@ var registry = []mcpTool{
 			if a.Timeout == 0 {
 				a.Timeout = 60
 			}
-			return c.Tasks().Run(a.AgentID, a.TaskType, a.Payload, a.Timeout)
+			res, err := c.Tasks().Run(a.AgentID, a.TaskType, a.Payload, a.Timeout)
+			return plainResult(res), err
 		},
 	},
 	{
@@ -170,7 +199,7 @@ var registry = []mcpTool{
 				return nil, err
 			}
 			res, status, err := c.Tasks().Get(a.TaskID)
-			return map[string]any{"status": status, "result": res}, err
+			return map[string]any{"status": status, "result": plainResult(res)}, err
 		},
 	},
 	{

@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/V-T-V/reins/internal/clixml"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -313,7 +314,7 @@ func (p *streamPrinter) raw(s string) {
 		p.clixml.Reset()
 	}
 	for {
-		i := strings.Index(s, clixmlHeader)
+		i := strings.Index(s, clixml.Header)
 		if i < 0 {
 			break
 		}
