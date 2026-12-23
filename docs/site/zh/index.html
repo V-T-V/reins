@@ -204,7 +204,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
     <p class="lead">Teleport 换了许可证、MeshCentral 的 Agent 总被杀软盯上、TacticalRMM 是套 Python 全家桶——你需要一个真开源、单二进制、企业级安全原语齐全的远程运维平面。</p>
     <div class="grid">
       <div class="card"><div class="icon">🔒</div><h3>零入站端口</h3><p>Agent 反向 WebSocket 出站连接穿透 NAT。你的主机对互联网完全不可达——这是 NIST 800-207 说的"消除隐式网络信任"。</p></div>
-      <div class="card"><div class="icon">🐴</div><h3>单二进制</h3><p>Relay 是一个静态 Go 二进制(bbolt 持久化,零外部依赖;Redis 可选水平扩展)。不是 Docker Compose 十件套。</p></div>
+      <div class="card"><div class="icon">🐴</div><h3>单二进制</h3><p>Relay 是一个静态 Go 二进制(bbolt 持久化,零外部依赖)。不是 Docker Compose 十件套。</p></div>
       <div class="card"><div class="icon">🪪</div><h3>每设备一个身份</h3><p>mTLS + 内置 CA + CRL 吊销;多租户 RBAC(admin/operator/viewer)+ 组织配额隔离;命令黑/白名单 Relay 与 Agent 双侧执行。</p></div>
       <div class="card"><div class="icon">📜</div><h3>审计链防篡改</h3><p>hash chain 审计日志 + CEF/Syslog SIEM 导出 + 会话录屏(asciinema)。这正是 CISA AA23-025A 要求企业盘点的 approved-RMM 该有的样子。</p></div>
       <div class="card"><div class="icon">🤖</div><h3>AI 代理的缰绳</h3><p>被管项目在仓库根写 .reins/rules.md 运维规则——AI/自动化必须先 rules read 读规则并携带内容指纹 ack,规则一改旧 ack 立即失效。先读规则,再碰服务器。</p></div>

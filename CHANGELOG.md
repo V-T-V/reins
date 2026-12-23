@@ -2,6 +2,25 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-24 文档更正：多 Relay / Redis 联邦并没有实现（README、部署指南、站点首页、AGENTS）
+
+只改文档，代码不变。
+
+核对（2026-12-24，所有者问「规模化面建设得如何」时查的）：`go.mod` 里从来没有 Redis 客户端；`relay/redis_store.go` 与 `relay/event_federation.go` 是 v4.1.0（2026-07-28）加进来的两份草稿——文件头自己写着「需引入 Redis 客户端」「默认编译不含此文件」——三天后在 v4.2（2026-07-31，849d92e）删掉了。`TaskStore` 是接口，bbolt 是唯一的持久化实现（另有一份内存实现，给测试用）。Agent 的 `relay_urls` 只是「一个 Relay 连不上时改连下一个」，各 Relay 之间不共享任何状态。
+
+而对外文档一直写着相反的话：
+
+- README 中英文：「多 Relay 通过 Redis 共享 `TaskStore` + Pub/Sub 事件联邦」「Redis TaskStore/EventBus 联邦已实现并有测试」「Redis optional for horizontal scale」；架构图里的「TaskStore(bbolt/Redis)」；特性表里的「水平扩展」一行。
+- DEPLOYMENT.md 的规模建议：「200–1000 台：多 Relay + Redis + Nginx LB」「1000+：Helm + Redis + HPA」。
+- 站点首页中英文：「Redis 可选水平扩展」。
+- 仓库的 AGENTS.md：「水平扩展就绪」「三层抽象化已就绪」「Redis 后端可选」、模块表里的「70% / 生产验证待补」，目录树里还列着两个已经不存在的文件。
+
+现在全部改成实情：单 Relay 是目前唯一的部署形态；横向扩展没有实现；单 Relay 的实际上限没有压测数据；要隔离客户或业务就分开部署 Relay。
+
+### 变更（升级须知）
+
+无（只有文档）。
+
 ## [未发布] — 2026-12-23 PowerShell 反馈面：照着报错改命令，拿到的却是 CLIXML、错的行列号、没有行列号的语法错误（测试 1001 → 1033）
 
 第五轮第七批，接 #29。起因是所有者问「大模型对 Windows PowerShell 不熟，有何解法」——先把「模型实际拿到的是什么」量了一遍（Windows PowerShell 5.1.26100 与 PowerShell 7.6.11、中文系统：58 个探针脚本 + 29 个边角脚本在新老两种调用方式下逐条对拍），再动手。对象是 Agent 的 PowerShell 执行器（`executors/powershell*.go`）和三个入口：CLI `task run`、Go SDK 的 `RunCommand`、Go MCP 的 `reins_run_command`。做法与前几批相同：先有红用例再修。

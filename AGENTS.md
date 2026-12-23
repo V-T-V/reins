@@ -9,7 +9,7 @@ Go 实现的**企业级零信任远程访问平台**(v5.0.0)——通过反向 W
 ```
 CLI (38 命令)  ──HTTP/SSE──►  Relay 中继服务器  ◄──反向WS长连接──  Agent (Windows 服务)
 Web UI (内嵌)                  (40 API 端点)                        ├ powershell   PowerShell -EncodedCommand
-SDK (Go client)                ├ bbolt/Redis 持久化                  ├ script       脚本执行(BOM)
+SDK (Go client)                ├ bbolt 持久化                        ├ script       脚本执行(BOM)
                                ├ Prometheus /metrics + pprof          ├ file         文件传输(SHA256)
                                ├ mTLS + CA + CRL                      ├ screenshot   PrintWindow 截图
                                ├ RBAC 多租户(admin/op/viewer)         ├ browse       chromedp 浏览器自动化
@@ -34,10 +34,10 @@ SDK (Go client)                ├ bbolt/Redis 持久化                  ├ sc
 
 ### 做 / 不做
 
-**做**:远程任务执行、穿透 NAT、文件传输、端口转发、部署编排、自更新、系统监控、服务/进程/电源管理、审计防篡改、RBAC 多租户、Secret 管理、Session 录屏、水平扩展(Redis+Pub/Sub)、SDK。
+**做**:远程任务执行、穿透 NAT、文件传输、端口转发、部署编排、自更新、系统监控、服务/进程/电源管理、审计防篡改、RBAC 多租户、Secret 管理、Session 录屏、SDK。
 
 **不做(明确假设)**:
-- 单 Relay 为默认(水平扩展需 Redis 共享状态,已预留 TaskStore interface)
+- 单 Relay 为默认,也是目前唯一的形态(水平扩展需 Redis 共享状态:TaskStore interface 已预留,Redis 后端与事件联邦没有实现)
 - Agent 默认 Windows(Linux 预留,部分执行器跨平台)
 - 命令策略默认黑名单 best-effort(可绕过);可选 allow-only 白名单(Relay -policy-allow / Agent policy_allow,交集语义黑名单兜底)
 - 传输 Complete 终态帧 at-least-once(resultQueue 补发);progress/终端输出 best-effort(录屏兜底)
@@ -47,17 +47,17 @@ SDK (Go client)                ├ bbolt/Redis 持久化                  ├ sc
 - **G1**:Agent 注册为 Windows 服务,开机自启、崩溃自恢复(OnFailure=restart),经反向 WS 上线到 Relay。
 - **G2**:CLI/Web 下发任务 → Relay 路由 → Agent 执行 → 结果实时回流(SSE/轮询)。
 - **G3**:9 类任务执行器 + 51 CLI 命令 + 42 API 端点,覆盖诊断/执行/传输/部署/配置/监控/管理/守护/安全。
-- **G4**:水平扩展就绪(TaskStore interface + Redis 后端 + Pub/Sub 事件联邦 + Agent 多 Relay 故障切换)。
+- **G4**:水平扩展——只有 TaskStore interface 与 Agent 的备用 Relay 列表;Redis 后端与事件联邦的草稿在 v4.2(2026-07-31)删掉了,没有实现。
 - **G5**(v4.3.3):批量任务分发(一对多/聚合/重试/进度跟踪)+ 多租户组织/角色策略/配额 + 审计 SIEM 导出。
 - **G6**(v4.5.0→v4.6.0):批量任务编排 DAG——`internal/dagflow` 调度核心(依赖建模+并发上限+失败级联跳过+ContinueOnError 软依赖,纯逻辑零依赖、确定性可测);v4.6.0 接入 relay 编排端点(POST /api/dag 提交/GET 列表与逐节点状态快照,策略逐节点校验+审计+TTL 注册表)与 CLI(`reins dag apply/list/status`),节点执行体复用既有任务投递链路(store 持久化+WS dispatch+终态轮询)。
 - **成功标准**:231 Go 文件 / 42K 行 / 496 测试 + 22 基准 / 端到端全路径验证通过(rounds 1-10 + 2026-09-03 rules 门禁冒烟 + 2026-09-14 webhook/tls_watcher/智能调度负载收口)。
 
 ## 架构假设(4 项显式假设)
 
-1. **单 Relay 默认**:多 Relay 需 Redis 共享状态(Store/Registry/EventBus 三层抽象化已就绪)。
+1. **单 Relay 默认**:多 Relay 需 Redis 共享状态(Store 有接口;Registry / EventBus 还是进程内的)。
 2. **Agent 主动外连**:Relay 不主动连 Agent,Agent 反向 WS。端口转发隧道复用此连接。
 3. **PowerShell 为 Windows 核心执行器**:-EncodedCommand(UTF16LE),命令策略黑名单 + Agent 侧二次校验。
-4. **bbolt 单文件为默认持久化**:Redis 后端可选(TaskStore interface 切换)。
+4. **bbolt 单文件为默认持久化**:Redis 后端没有实现(TaskStore interface 是留口)。
 
 ## 项目结构(v5.0.0)
 
@@ -68,7 +68,6 @@ reins/
 │   ├── router.go       # REST 路由(42 端点)
 │   ├── store.go        # bbolt TaskStore + TaskStore interface + CAS/ReapToPending
 │   ├── memstore.go     # 内存版 TaskStore(mock/测试/轻量部署)
-│   ├── redis_store.go  # Redis 版 TaskStore(水平扩展)
 │   ├── batchdispatch.go # 批量任务分发(一对多/聚合/重试/进度跟踪)[round 8]
 │   ├── tenant.go       # 多租户组织/角色策略/配额/隔离过滤 [round 7]
 │   ├── reaper.go       # 超时任务回收
@@ -84,7 +83,6 @@ reins/
 │   ├── scheduler_smart.go # 智能调度(负载均衡)
 │   ├── scriptlib.go    # 脚本库(远端脚本存储)
 │   ├── tunnel.go       # 隧道透传(端口转发)
-│   ├── event_federation.go # Redis Pub/Sub 事件联邦
 │   ├── logging.go      # slog 结构化日志
 │   ├── metrics.go      # Prometheus /metrics + pprof
 │   ├── tls_watcher.go  # TLS 证书过期检测
@@ -199,7 +197,7 @@ reins/
 | **relay** 多租户 | 90% | 组织/角色策略/配额/隔离过滤 + bbolt 持久化(tenants bucket,重启恢复) + authorize 接入 OrgEnabled fail-closed [2026-08-18] | ✅ |
 | **relay** 安全层 | 90% | mTLS + 内置 CA + CRL + 命令策略黑名单(离线缓存路径同拦,P1-7[2026-09-14]) + Secret 管理 + 注册自报字段收敛(能力白名单 / 去控制字符 / 直连地址形态)+ 定时规则落库前校验(ID / 表达式 / 重复 409)[2026-12-18] | ✅ |
 | **relay** 审计 | 95% | hash chain 防篡改 + 异步落盘 + SIEM 导出 [round 6] | ✅ |
-| **relay** 水平扩展 | 70% | TaskStore interface + Redis + Pub/Sub 联邦;多 Relay 故障切换 | 🟡 生产验证待补 |
+| **relay** 水平扩展 | 10% | 只有 TaskStore interface 与 Agent 的备用 Relay 列表;Redis 后端 / 事件联邦没有实现(草稿在 v4.2 删除) | ⚪ 没有实现 |
 | **agent** 执行器 | 90% | 9 类任务(PS/script/file/screenshot/browse/guiclick/update/power/monitor);路径策略先解析「已存在的最近一级上级目录」再查黑 / 白名单(上级目录是符号链接 / junction 时新文件不再落到允许根之外)[2026-12-18];powershell / script 的 stdout 按块实时外送(旁路:结果字节不变、`Write` 里不外送、待送封顶 64KB 丢最旧、收尾有 2 秒预算),超时 / 取消按 ctx 如实报告(此前 Windows 上一律是「exit exit status 1」)[2026-12-21] | ✅ |
 | **agent** 连接管理 | 95% | 反向 WS + 断线重连 + 心跳 + 主从双 Agent + 死连接 watchdog(S1)+ 孤儿分片 sweep(S3)+ **自动更新轮询**(auto_update/download_url,复用健康回滚安全网)[2026-09-17] | ✅ |
 | **agent** 文件传输 | 95% | 并发分片 + 断点续传 + path 互斥(R1)+ 已满快路径(R2)+ 流式低内存(R3)+ 能力协商(S4)+ per-chunk SHA256 收完即校验(损坏当场删 .part 拒绝)[2026-09-13] + **内网直连监听**(xfer_listen/自签 TLS/票据一次性+data_token/悬空会话 2min 清扫)[2026-09-16] + 畸形摘要不 panic(失败后路径与会话释放)、比声明大的 .part 丢弃重传、Relay 入口校验 `?sha256=`[2026-12-18] | ✅ |
@@ -212,7 +210,7 @@ reins/
 | **internal/dagflow** | 95% | DAG 编排核心(Validate 图校验+Run 并发上限调度+失败级联+软依赖,串行模式启动序列完全确定) | ✅ v4.6.0 已接 relay 编排端点+CLI dag 子命令 |
 
 **安全假设(显式)**:
-- 单 Relay 为默认(水平扩展需 Redis 共享状态,接口已就绪)。
+- 单 Relay 为默认(水平扩展需 Redis 共享状态:接口已留,实现没有)。
 - Agent 默认 Windows(Linux 预留,部分执行器跨平台)。
 - 命令策略默认黑名单 best-effort(可绕过);可选 allow-only 白名单(Relay -policy-allow / Agent policy_allow,交集语义黑名单兜底)。
 - 传输 Complete 终态帧 at-least-once(resultQueue 补发);progress/终端输出 best-effort(录屏兜底)。
@@ -381,6 +379,8 @@ reins/
 - **门禁的每一步都要有「本机跑不了时拿什么顶」的答案**:WSL 卡死之后 lint / vet / 交叉编译改在 Windows 上对着 LF 副本跑(golangci-lint 从源码构建 CI 同版本),Linux 测试与竞态以 CI 为准,文档里写明哪些数是推算的。
 - **写进 Go 源码注释里的「看不见的字符」会让整个包编译不过**:注释里原样贴了 BOM(为了说明报错长什么样),`illegal byte order mark`——描述不可见字符时写 `U+FEFF`。
 - **命令行 / heredoc 里写带转义的 JS 会被吃掉一层**:修正变异体锚点的脚本用 heredoc 写,`\\t` 到了 JS 里成了真制表符,锚点全对不上——带转义的内容一律用写文件工具落盘。
+
+**文档更正(2026-12-24,只改文档)**:所有者问「规模化面建设得如何」,对着代码核了一遍——README 中英文、DEPLOYMENT.md、站点首页和这份 AGENTS.md 都写着「多 Relay 通过 Redis 共享 TaskStore + Pub/Sub 事件联邦,已实现并有测试」,而 go.mod 里从来没有 Redis 客户端,两份草稿(redis_store.go / event_federation.go)在 v4.2 就删掉了。全部改成实情(单 Relay 是目前唯一的形态;Agent 的 relay_urls 只是连不上就换一个,各 Relay 状态不共享;单 Relay 的上限没有压测数据)。教训:**「已实现」要拿 go.mod 的依赖、文件在不在、测试在不在三样对着看**;同一份文档里相隔几十行就有一句「实测仍待环境」,前后矛盾本身就是信号。账目在 CHANGELOG `[未发布] — 2026-12-24 文档更正` 节。
 - ★**同一种写法要按「哪条会被关的通道被谁消费」扫一遍,不要只修撞上的那一处**:撞上的是「等 ready 的通道被关 → 空指针」,同一个处理函数往下 30 行还有「等校验结果的通道被关 → 空指针」,上传 / 下载 / 开隧道三处等 ready 里只有两处判了空、开隧道那处回的是 504「agent 返回空 ready」。按通道的关闭点(`takeXferLocked` 关了哪些)把消费点逐个过一遍才补全。
 - ★**核对锚点用的副本要确认是新的**:变异体清单的锚点是对着「LF 副本」核的,而刷新副本的命令把文件名写成了 `xxx.go.go`——读的一直是开工时的旧副本,「核对过」的行号是旧代码的,三处变异体锚点对不上(方向还反了:旧副本里下载那段超时行没有注释,现行代码里有)。副本脚本打印「副本校验和 = 源校验和」,对不上就停;跑整份清单之前先过一遍只核对锚点的空跑(`MUT_DRY=1`)。
 - **变异体自己死锁不算杀死**:把「轮询不存在的隧道时现登记通道」写成在持着 `xferMu` 时调会去拿同一把锁的登记函数——用例挂到 200 秒被超时判死,看着是 KILLED,实际考的不是想考的东西。变异体要忠实还原修前的行为(锁内直接登记),被断言杀死才算数。顺带把测试服务器的收尾加固(`httptest.Server.Close` 卡住就记一行,不再让整包测试跟着挂到 go test 的超时)。
@@ -392,7 +392,7 @@ reins/
 
 按优先级排序的演进方向:
 
-> **2026-11-18 欠条复核(债务收口战役)**:未划掉的三项——①水平扩展 Redis 联邦实测(待环境:本机无 Docker/Redis)、②Linux 执行器补齐(systemd/包管理/journalctl,大特性)、③控制台租户/组织管理 UI+审计回放(大特性)——均需 owner 决策或环境,维持原状。仓内文档承诺扫描:审计 tail 注释承诺已由 `/api/audit/query` 接棒收口(2026-11-13,CHANGELOG 有账)、三份 web 拷贝(web//console/web//relay/web/)实测逐位同步、OpenAPI 含全部审计端点、非测试 Go 代码 TODO/FIXME 零标记。
+> **2026-11-18 欠条复核(债务收口战役)**:未划掉的三项——①水平扩展 Redis 联邦(2026-12-24 更正:不是「待实测」——草稿已在 v4.2 删除、没有实现,对外文档同日改成实情)、②Linux 执行器补齐(systemd/包管理/journalctl,大特性)、③控制台租户/组织管理 UI+审计回放(大特性)——均需 owner 决策或环境,维持原状。仓内文档承诺扫描:审计 tail 注释承诺已由 `/api/audit/query` 接棒收口(2026-11-13,CHANGELOG 有账)、三份 web 拷贝(web//console/web//relay/web/)实测逐位同步、OpenAPI 含全部审计端点、非测试 Go 代码 TODO/FIXME 零标记。
 
 ### P0 — 生产硬化
 
@@ -465,7 +465,7 @@ reins/
 - ✅ **部署会话痛点四连修**:①cmdpolicy hints 补齐——`schtasks /create` 指引 Register-ScheduledTask(-LogonType Interactive 落桌面会话)、`Stop-Computer`/`Restart-Computer -Force` 指引 `reins power shutdown/restart`(平台原生通道+标签白名单+审计),全部是会话里被拦后手工摸索出的正解;②`-s` 路径防呆——参数是路径形态(盘符/根/点斜杠前缀+单行)但 os.Stat 失败时硬错误,不再把整条路径字符串当脚本文本发远端吃 ParserError(Temp 被清理场景);③deploy PlayStep `timeout` 字段(exec 默认 60s/script 120s 可覆盖——npm install 常超 60s 被中途杀树);④`deploy init <name> [--template basic|zip-node]` 模板生成——zip-node 固化会话验证 5 轮的部署模式(robocopy 退出码 0-7 归一化/npmmirror/排除表/Restart-ScheduledTask/健康检查 retry),`reorderInitArgs` 处理 Go flag 在位置参数后停止解析的坑(`deploy init myapp --force` 的 --force 会被静默吞)。
 - 测试 +18(rulesgate 7/CLI rules 9/hints 1/roots 1,含规则变更失效闭环与 httptest E2E),全量 `go test ./...` 12 包全绿,linux/darwin 跨平台编译门禁通过。
 
-1. **水平扩展验证**:Agent 故障切换 E2E ✅(2026-08-19)——TestAgentFailoverBetweenRelays(双 fakeRelay:主注册→宕机→1s 退避切备用→稳定无抖动)+ TestBuildRelayCandidates(W1 候选去重/主优先);顺带修 Heartbeat 零值 NewTicker panic 兜底。Redis 三层联邦(Store/EventBus)实测仍待环境(本机无 Docker/Redis)。
+1. **水平扩展验证**:Agent 故障切换 E2E ✅(2026-08-19)——TestAgentFailoverBetweenRelays(双 fakeRelay:主注册→宕机→1s 退避切备用→稳定无抖动)+ TestBuildRelayCandidates(W1 候选去重/主优先);顺带修 Heartbeat 零值 NewTicker panic 兜底。Redis 联邦(Store/EventBus)的草稿已在 v4.2 删除,没有实现(2026-12-24 核对:go.mod 里从来没有 Redis 客户端)。
 
 **已完成(rounds 9-10,工作区深度推进)**:
 - ✅ **脚本库路径穿越修复**:`GET/DELETE/POST /api/scripts/{name}` 原 `filepath.Join` 清理 `..` 后逃逸脚本目录,可读删目录外任意文件。现已 handler + 库方法(Save/Read/Delete)双层 `validateScriptName` 校验(字符黑名单 + 解析后路径必须位于脚本目录内)。

@@ -56,8 +56,7 @@
 |----------|------------|----------|
 | 1-50 | 2C4G | 单 Relay + bbolt |
 | 50-200 | 4C8G | 单 Relay + bbolt + Nginx |
-| 200-1000 | 4C8G × 2 | 多 Relay + Redis + Nginx LB |
-| 1000+ | K8s 集群 | Helm + Redis + HPA |
+| 200 以上 | — | 没有压测数据。多 Relay 横向扩展(Redis 共享存储 / 事件联邦)没有实现——每个 Relay 的状态各管各的,不能当一个集群用;Agent 的 `relay_urls` 只做「连不上就换一个」。这个规模请先单 Relay 自测,或按业务 / 客户拆成互不共享的多个 Relay |
 
 ---
 
