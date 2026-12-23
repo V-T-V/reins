@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -33,6 +34,23 @@ import (
 // dataConnDialTimeout 单条数据连接握手(连接+join+ack)总时限。
 const dataConnDialTimeout = 5 * time.Second
 
+// dataConnStableFor 数据连接连上并保持这么久之后的断开,重连退避从头来(与主连接 W5 同款口径)。
+var dataConnStableFor = 60 * time.Second
+
+// dataConnWait 退避等待;返回 false 表示 ctx 已取消。做成变量是给用例记下每次等多久。
+var dataConnWait = func(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// errDataConnNotReady 断开时连接还没就绪(拨号失败 / Relay 没回 ack)。
+// 这种断开不算「连上过」,重连退避照旧翻倍。
+var errDataConnNotReady = errors.New("数据连接没有就绪")
+
 // dataConnLoop 维护第 index 条数据连接的完整生命周期(连→握手→入池→读→重连)。
 // 绑定 connCtx:主连接断开时整体退出,由下一次 connectAndServe 重建。
 func (a *Agent) dataConnLoop(ctx context.Context, mainWC *wsConn, index int) {
@@ -41,15 +59,20 @@ func (a *Agent) dataConnLoop(ctx context.Context, mainWC *wsConn, index int) {
 		if ctx.Err() != nil {
 			return
 		}
+		dialedAt := time.Now()
 		err := a.runDataConn(ctx, mainWC, index)
 		if ctx.Err() != nil {
 			return
 		}
+		// 连上并稳定保持过的连接断开,退避从头来(与主连接 W5 同理:此前这条循环只翻倍、不复位,
+		// 长时间运行后每断一次都等满 30s,这期间传输全挤回主连接)。没连上过的断开照旧翻倍。
+		// 保持时长从拨号起算(握手最多 5 秒,差这点不影响判断)。
+		if !errors.Is(err, errDataConnNotReady) && time.Since(dialedAt) >= dataConnStableFor {
+			backoff = time.Second
+		}
 		log.Printf("[agent-data] 数据连接 %d 断开: %v(%v 后重连)", index, err, backoff)
-		select {
-		case <-ctx.Done():
+		if !dataConnWait(ctx, backoff) {
 			return
-		case <-time.After(backoff):
 		}
 		backoff *= 2
 		if backoff > 30*time.Second {
@@ -58,7 +81,7 @@ func (a *Agent) dataConnLoop(ctx context.Context, mainWC *wsConn, index int) {
 	}
 }
 
-// runDataConn 建立一条数据连接并服务到断开。返回断开原因。
+// runDataConn 建立一条数据连接并服务到断开。返回断开原因;连接没就绪就断开的原因里带 errDataConnNotReady。
 func (a *Agent) runDataConn(ctx context.Context, mainWC *wsConn, index int) error {
 	// 1. 拨号(与主连接同凭证:token 或 mTLS 客户端证书)
 	header := http.Header{}
@@ -75,14 +98,19 @@ func (a *Agent) runDataConn(ctx context.Context, mainWC *wsConn, index int) erro
 	c, _, err := websocket.Dial(dialCtx, a.dataConnURL(index), dialOpts) //nolint:bodyclose // 成功时 resp.Body 为 nil
 	dialCancel()
 	if err != nil {
-		return fmt.Errorf("拨号失败: %w", err)
+		return fmt.Errorf("%w: 拨号失败: %v", errDataConnNotReady, err)
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(32 << 20)
 	wc := newWSConn(c)
 	// writer 先于首次写启动(writeEnvelope 经 wsx 队列等 writer 消费,
-	// 主连接同款时序——先 startWriter 后写)
-	wc.startWriter(ctx)
+	// 主连接同款时序——先 startWriter 后写)。
+	// 写协程绑这条数据连接自己的 ctx:连接断开(下面的 defer)就退出。
+	// 绑主连接的 ctx 时数据连接断了它不退出,卡在等写入队列上直到主连接断开——
+	// 每断一次漏一个协程,连同它攥着的旧连接。
+	dctx, dcancel := context.WithCancel(ctx)
+	defer dcancel()
+	wc.startWriter(dctx)
 	defer func() { wc.closeNow() }()
 
 	// 2. 握手:发 data_join → 等 ack(旧 Relay 不识别该类型不回帧,读阻塞到超时)
@@ -90,15 +118,15 @@ func (a *Agent) runDataConn(ctx context.Context, mainWC *wsConn, index int) erro
 	defer hsCancel()
 	if err := wc.writeEnvelope(handshakeCtx, proto.TypeDataConnJoin, "relay",
 		proto.DataConnJoin{AgentID: a.cfg.AgentID, Index: index}); err != nil {
-		return fmt.Errorf("发 join 失败: %w", err)
+		return fmt.Errorf("%w: 发 join 失败: %v", errDataConnNotReady, err)
 	}
 	_, data, err := wc.read(handshakeCtx)
 	if err != nil {
-		return fmt.Errorf("等 ack 超时(Relay 可能不支持数据面): %w", err)
+		return fmt.Errorf("%w: 等 ack 超时(Relay 可能不支持数据面): %v", errDataConnNotReady, err)
 	}
 	var env proto.Envelope
 	if err := json.Unmarshal(data, &env); err != nil || env.Type != proto.TypeDataConnAck {
-		return fmt.Errorf("首条消息须为 data_join_ack,实际 %q", env.Type)
+		return fmt.Errorf("%w: 首条消息须为 data_join_ack,实际 %q", errDataConnNotReady, env.Type)
 	}
 
 	// 3. 入池 + 服务

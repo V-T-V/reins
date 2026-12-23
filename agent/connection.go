@@ -471,29 +471,52 @@ func (a *Agent) recvLoop(ctx context.Context, wc *wsConn) error {
 		case proto.TypeFileTransferInit:
 			safeCall("xfer_init", func() { a.handleTransferInit(ctx, wc, env) })
 		case proto.TypeFileTransferCancel:
-			var cancel proto.FileTransferCancel
-			if err := env.Decode(&cancel); err == nil {
-				transfers.Cancel(cancel.TransferID)
-			}
+			// 这三支都在 recvLoop 的协程里直接跑,和其余各支一样隔住 panic:
+			// 一条信令处理时 panic 不该沿 recvLoop 带崩 Agent。
+			safeCall("xfer_cancel", func() {
+				var cancel proto.FileTransferCancel
+				if err := env.Decode(&cancel); err == nil {
+					transfers.Cancel(cancel.TransferID)
+				}
+			})
 		case proto.TypeXferTicket:
 			// Phase1:Relay 推来的直连票据授权(存内存,一次性消费,60s TTL 懒清理)
-			var grant proto.XferTicketGrant
-			if err := env.Decode(&grant); err == nil {
+			safeCall("xfer_ticket", func() {
+				var grant proto.XferTicketGrant
+				if err := env.Decode(&grant); err != nil {
+					return
+				}
+				// 不带载荷的信封 Decode 直接返回,各字段都是零值:字段不全的票据不入库。
+				if grant.TicketID == "" || grant.SecretHash == "" || grant.Path == "" ||
+					(grant.Direction != "upload" && grant.Direction != "download") || grant.ExpiryUnix <= 0 {
+					log.Printf("[xfer-direct] 票据不完整,忽略(ticket=%q direction=%q)", grant.TicketID, grant.Direction)
+					return
+				}
 				xferTickets.Add(grant)
 				log.Printf("[xfer-direct] 收到票据 %s (%s %s,过期 %d)",
-					grant.TicketID[:8], grant.Direction, grant.Path, grant.ExpiryUnix)
-			}
+					ticketIDForLog(grant.TicketID), grant.Direction, grant.Path, grant.ExpiryUnix)
+			})
 		case proto.TypeTunnelOpen:
 			safeCall("tunnel_open", func() { a.handleTunnelOpen(ctx, wc, env) })
 		case proto.TypeTunnelClose:
-			var tc proto.TunnelClose
-			if err := env.Decode(&tc); err == nil {
-				tunnelMgr.Close(tc.TunnelID, "remote closed: "+tc.Reason)
-			}
+			safeCall("tunnel_close", func() {
+				var tc proto.TunnelClose
+				if err := env.Decode(&tc); err == nil {
+					tunnelMgr.Close(tc.TunnelID, "remote closed: "+tc.Reason)
+				}
+			})
 		default:
 			log.Printf("[agent] 忽略消息类型 %s", env.Type)
 		}
 	}
+}
+
+// ticketIDForLog 票据 ID 在日志里的短形态。ID 来自 Relay、长度不定,不能定长切片(空 ID 一切片就 panic)。
+func ticketIDForLog(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 // runTask 执行单个任务的核心逻辑(C5 增强版:ACK + 幂等 + 队列发送)。
@@ -531,8 +554,8 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
-	activeTasks.store(task.TaskID, cancel)
-	defer activeTasks.delete(task.TaskID)
+	handle := activeTasks.store(task.TaskID, cancel)
+	defer activeTasks.deleteIf(task.TaskID, handle)
 
 	// 4. 进度上报回调
 	progress := func(step, message string, percent int) {
@@ -548,16 +571,30 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	// update 任务特殊处理:不走标准 Executor(强依赖 agent 包的 os.Executable/version)
 	//
 	// 统一经 Dispatcher 分发(update 已作为标准 Executor 注册;master 不注册→fail-closed 拒绝)
-	result := a.disp.Dispatch(ctx, task, progress)
+	//
+	// 执行器里的 panic 转成这条任务的失败结果照常回给 Relay(Dispatcher 自己不 recover):
+	// 此前 panic 一路带崩 Agent——这台机器上全部会话 / 传输 / 隧道一起断,任务没有结果。
+	result, panicked := func() (result proto.TaskResult, panicked bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[agent] 任务 %s 执行 panic(已恢复): %v\n%s", task.TaskID, r, debug.Stack())
+				result = proto.TaskResult{Success: false, Error: fmt.Sprintf("任务执行 panic: %v", r)}
+				panicked = true
+			}
+		}()
+		return a.disp.Dispatch(ctx, task, progress), false
+	}()
 	// 如果是被取消的,标注
-	if ctx.Err() == context.Canceled {
+	if ctx.Err() == context.Canceled && !panicked {
 		result.Error = "任务被取消"
 	}
 	result.Duration = int(time.Since(start) / time.Millisecond)
 	result.TaskID = task.TaskID
 
-	// 6. 存入幂等缓存
-	idempotencyCache.put(idemKey, result)
+	// 6. 存入幂等缓存。panic 出来的失败不存:它多半是偶发的,重投的任务该有机会成功。
+	if !panicked {
+		idempotencyCache.put(idemKey, result)
+	}
 
 	// 7. 发送结果（经队列，失败重投）
 	a.sendResult(parent, wc, result)
@@ -610,7 +647,7 @@ func (a *Agent) handleShellOpen(ctx context.Context, wc *wsConn, env proto.Envel
 		_ = wc.writeEnvelope(wctx, proto.TypeShellOutput, "relay", out)
 	}
 	if err := sessions.OpenSession(open.SessionID, open.Cols, open.Rows, open.Shell, outputCb); err != nil {
-		log.Printf("[shell] 开启会话 %s 失败: %v", open.SessionID, err)
+		log.Printf("[shell] 开启会话 %q 失败: %v", open.SessionID, err)
 		_ = wc.writeEnvelope(ctx, proto.TypeShellOutput, "relay", proto.ShellOutput{
 			SessionID: open.SessionID, Exit: true, ExitCode: -1,
 		})
