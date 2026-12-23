@@ -216,7 +216,7 @@ func (sr *scriptedRelay) wait(t *testing.T, typ, taskID string, d time.Duration)
 }
 
 // startAgent 起 Agent 连到 scriptedRelay,等它注册。
-func startAgent(t *testing.T, sr *scriptedRelay, agentID string, maxTasks int, disp *executors.Dispatcher) {
+func startAgent(t *testing.T, sr *scriptedRelay, agentID string, maxTasks int, disp *executors.Dispatcher) *Agent {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -229,6 +229,21 @@ func startAgent(t *testing.T, sr *scriptedRelay, agentID string, maxTasks int, d
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Agent 没有注册")
+	}
+	return a
+}
+
+// waitPoolIdle 等工作池的位置全部还回来。任务的结果是在池的位置还回去之前发出的(先发结果、协程退出时才还位置):
+// 收到结果立刻再投,位置可能还没还——GitHub 的 runner(2 核、带 -race)上撞到过,第二次投递被 NACK。
+// 这同时是「panic 的任务把位置还回去了」的显式断言:位置漏了,这里会等到超时。
+func waitPoolIdle(t *testing.T, a *Agent) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(a.pool.slots) != cap(a.pool.slots) {
+		if time.Now().After(deadline) {
+			t.Fatalf("等工作池的位置还回来超时(空位 %d / %d)", len(a.pool.slots), cap(a.pool.slots))
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -259,7 +274,7 @@ func TestTaskPanicDoesNotKillTheAgentAndReportsFailure(t *testing.T) {
 		disp := executors.New()
 		disp.Register(&flakyExecutor{})
 		disp.Register(okExecutor{})
-		startAgent(t, sr, "panic-agent", 1, disp) // 池只有一个位置:panic 的任务要是不还位置,下一个任务就永远排不上
+		a := startAgent(t, sr, "panic-agent", 1, disp) // 池只有一个位置:panic 的任务要是不还位置,下一个任务就永远排不上
 		boom := func() {
 			sr.sendEnvelope(t, mustEnvelope(t, proto.TypeTaskRequest, proto.TaskRequest{TaskID: "t-boom", Type: "boom", AgentID: "panic-agent"}))
 		}
@@ -269,11 +284,13 @@ func TestTaskPanicDoesNotKillTheAgentAndReportsFailure(t *testing.T) {
 		if got.Success || !strings.Contains(got.Error, "panic") {
 			t.Fatalf("执行器 panic 的任务应回失败结果并说明原因,实际 %+v", got)
 		}
+		waitPoolIdle(t, a) // panic 的任务结束后,池里唯一的位置要还回去
 		// 同一个任务 ID 重投(调用方没拿到结果时的重试):不该拿缓存的失败顶回去
 		boom()
 		if got := decodeResult(t, sr.wait(t, proto.TypeTaskResult, "t-boom", 8*time.Second)); !got.Success {
 			t.Fatalf("panic 的失败结果不该进幂等缓存——重投同一个任务应再执行一次,实际 %+v", got)
 		}
+		waitPoolIdle(t, a)
 		sr.sendEnvelope(t, mustEnvelope(t, proto.TypeTaskRequest, proto.TaskRequest{TaskID: "t-ok", Type: "ok_test", AgentID: "panic-agent"}))
 		if got := decodeResult(t, sr.wait(t, proto.TypeTaskResult, "t-ok", 8*time.Second)); !got.Success {
 			t.Fatalf("panic 的任务之后 Agent 应照常执行下一个任务,实际 %+v", got)

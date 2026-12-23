@@ -241,7 +241,7 @@ reins/
 
 **深度测试(rounds 1-10)**:round 1 修复 `TestMultiAgentRoutingE2E` 永久失败;rounds 2-7 逐层加深(relay 路由 → 执行器 → console → mTLS → 审计 → 多租户);round 8 覆盖批量分发不变量(并发投递/聚合/退避重试/幂等/ctx 取消/进度状态机);rounds 9-10 工作区深度推进——补 SecretStore/ScriptLibrary/buffer_pool/rQueue/Envelope 等弱测模块,修复空闲 Agent 掉线循环(S7 heartbeat_ack)、脚本库路径穿越漏洞、Prom 指标前缀 typo、审计写盘静默丢记录。
 
-**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 66.2%——cmd/reins 57.8%、client 73.1%、agent 51.1%、relay 79.7%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
+**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 66.3%——cmd/reins 57.8%、client 73.1%、agent 51.1%、relay 79.8%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
 
 **测试运行**:`go test ./... -count=1`(单 relay 包约 10s)。基准:`go test ./relay/ -bench=.`(22 项)。
 
@@ -551,6 +551,8 @@ reins/
 - **后台执行器把正则里的「|」当成管道(第二次踩)**(2026-12-23):给变异跑器传筛选正则 `^R(0[1-9]|[12][0-9]|3[0-4])\b`,后台任务里被 cmd 拆成几条命令、立刻退出;工作树没留下变异(跑器逐个恢复,校验和核过)。筛选用例的正则改成在脚本里按编号区间拼(`tools/mut-run.js`),命令行里不放「|」。
 - **变异体自己「编译不过」的三种写法**(2026-12-23):`if` 的一侧连同左花括号一起删掉(后面多出一个右花括号)、`%w` 换掉之后多出来的参数(`go test` 自带 vet 的 printf 检查)、替换后变量没用上。报 BROKEN 时开 `MUT_DEBUG=1` 看输出末尾的错误行。
 - **测试输出里带 NUL 的字符,Read 工具读不了**(2026-12-23):不安全的会话 ID 里有 `\x00`,修前它被原样打进日志——测试输出先用 `tr -d '\000'` 洗一遍再读。
+- ★**任务的结果先于工作池的位置还回去**(2026-12-23):`runTask` 先发结果、协程退出时池才还位置——收到结果立刻重投,位置可能还没还,第二次投递被 NACK。本机(Windows / WSL,含 2 核 `-race` 30 遍)重复不出来,PR 的 CI(2 核 runner、`-race` 加覆盖率)一次就中。用例改成等位置还回来再投;本机重复不出来的时序窗口,把它人为拉长(那一行日志慢 30 毫秒)确定性地复现机制,再改。
+- ★**跑门禁的这台机器上,WSL 的系统时钟比宿主快约 10%,靠每 30 秒一次的回拨(每次约 2.5 秒)纠正**(2026-12-23):门禁的竞态那一步在 WSL 里跑,一条与当批无关的用例(`TestAuditQueryFilterAndPaging`,拿「最近 2.5 秒」做精确断言)红过一次——实得条数比期望多,只有处理器取的墙钟比用例开头取的还早才解释得通;拿单调时钟做参照的探针(`tools/clockprobe.py`,宿主侧再对了一遍 `date`)9 分钟记到 17 次回拨。journald 的「Time jumped backwards」只在大跳时才记,没记到不等于没跳。三条:相对时间的精确断言改成绝对时间戳;WSL 重启之前在 WSL 里量时间不可信(休眠 / 超时都偏快);在 WSL 里跑的门禁红了先看是不是时钟跳了。
 
 ## 进入子项目前先读
 
