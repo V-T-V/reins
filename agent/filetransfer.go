@@ -185,6 +185,10 @@ type transferSession struct {
 }
 
 // HandleInit 处理 file_xfer_init：准备文件，返回 ready（含续传偏移）。
+//
+// 同一个 transferID 的会话还在时拒绝（2026-12-24）。以前是无条件覆盖：旧会话的文件句柄没人关、
+// 它占着的路径要到重连才清（旧会话收尾时放的是新会话登记的路径）。Relay 那头重复的 ID 本来就回 409，
+// 这里的重复只可能是重放或缺陷。
 func (te *TransferEngine) HandleInit(init proto.FileTransferInit) proto.FileTransferReady {
 	ready := proto.FileTransferReady{TransferID: init.TransferID}
 
@@ -193,6 +197,31 @@ func (te *TransferEngine) HandleInit(init proto.FileTransferInit) proto.FileTran
 	// 现在统一 join 到 workspace(Agent 启动时配置),与路径策略 Check 的行为一致。
 	init.Path = resolveToWorkspace(init.Path)
 
+	// 先把这个 ID 占上(查与占在同一段锁里:并发的两个 init 建不出两个会话);没建成会话的话收尾时撤掉。
+	placeholder := &transferSession{id: init.TransferID, direction: "init", startTime: time.Now(), lastProg: time.Now()}
+	te.mu.Lock()
+	if _, live := te.sessions[init.TransferID]; live {
+		te.mu.Unlock()
+		ready.Reason = "传输 ID 已在进行中"
+		log.Printf("[xfer] 拒绝重复的 transferID %s", init.TransferID)
+		return ready
+	}
+	te.sessions[init.TransferID] = placeholder
+	te.mu.Unlock()
+
+	ready = te.handleInitClaimed(init, ready)
+
+	te.mu.Lock()
+	if te.sessions[init.TransferID] == placeholder {
+		delete(te.sessions, init.TransferID) // 被拒 / 已满快路径:没建会话
+	}
+	te.mu.Unlock()
+	return ready
+}
+
+// handleInitClaimed 占住 transferID 之后的准备动作:路径策略、续传、打开文件、登记会话。
+// 建成的会话覆盖 HandleInit 放进去的占位;没建成的由 HandleInit 收尾时撤掉占位。
+func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready proto.FileTransferReady) proto.FileTransferReady {
 	// B3 修复：路径穿越校验（upload 和 download 都校验）
 	if te.policy != nil && te.policy.check != nil {
 		if err := te.policy.check(init.Path); err != nil {
