@@ -329,12 +329,12 @@ func TestUpdateApplyFallsBackToInlineWithoutAKnownOrigin(t *testing.T) {
 	got := &updatePayloadSink{m: map[string]any{}}
 	startUpdateCapAgent(t, srv, "dl-agent", []string{"update", "update_dl"}, got)
 	waitFor(t, func() bool { return len(relay.agents.Snapshot()) > 0 })
-	if conn := relay.agents.Conn("dl-agent"); conn != nil {
-		conn.origin = ""
-	}
-	// 改完过一把注册表的写锁:后面读它的 HTTP 处理协程走的是同一把锁的读锁,竞态检测器认这条先后关系
-	// (「我先写、再发请求、它后读」这种只靠网络保证的先后,检测器不认,会报数据竞争)。
+	// 在注册表的锁里改这个字段:后面读它的 HTTP 处理协程走的是同一把锁,竞态检测器认这条先后关系
+	// (「我在锁外写、再发请求、它在锁外读」这种只靠网络保证的先后,检测器不认,会报数据竞争)。
 	relay.agents.mu.Lock()
+	if e, ok := relay.agents.agents["dl-agent"]; ok {
+		e.conn.origin = ""
+	}
 	relay.agents.mu.Unlock()
 
 	resp, err := http.Post(srv.URL+"/api/updates/apply", "application/json",
