@@ -125,10 +125,16 @@ func updatePendingMarkerPath() string {
 // 支持两种二进制来源:
 //   - BinaryB64: 内联 base64(解码写临时文件)
 //   - BinaryPath: 已存在的文件路径
+//
+// execUpdateLocked 是占了 updateMu 之后的那一段;自动更新(autoupdate.go)下载与应用要整段占锁,
+// 调的是它。
 func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 	updateMu.Lock()
 	defer updateMu.Unlock()
+	return e.execUpdateLocked(payload)
+}
 
+func (e *UpdateExecutor) execUpdateLocked(payload []byte) proto.TaskResult {
 	var task proto.UpdateTask
 	if err := jsonUnmarshalUpdate(payload, &task); err != nil {
 		return proto.TaskResult{Success: false, Error: "解析 update 任务失败: " + err.Error()}
@@ -140,12 +146,17 @@ func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 	cleanupTemp := false
 	if task.DownloadURL != "" {
 		// download 模式:Agent 自己从 Relay 版本仓库拉取(复用自动更新的下载器,
-		// 鉴权凭证用进程级 Agent 实例的 token/mTLS)
+		// 鉴权凭证用进程级 Agent 实例的 token/mTLS)。
+		// 地址按 Agent 自己配置的 Relay 来:凭证只发给它,任务里的地址被改到别处也不跟过去。
 		a := currentAgent
 		if a == nil {
 			a = &Agent{}
 		}
-		if err := a.downloadTo(context.Background(), task.DownloadURL, task.SHA256); err != nil {
+		dlURL, err := a.relayOwnDownloadURL(task.DownloadURL, task.Version)
+		if err != nil {
+			return proto.TaskResult{Success: false, Error: "下载新二进制失败: " + err.Error()}
+		}
+		if err := a.downloadTo(context.Background(), dlURL, task.SHA256); err != nil {
 			return proto.TaskResult{Success: false, Error: "下载新二进制失败: " + err.Error()}
 		}
 		binaryPath = autoUpdateBinPath()
@@ -197,7 +208,7 @@ func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 	}
 
 	// 4. 当前 exe 路径
-	currentExe, err := os.Executable()
+	currentExe, err := currentExePath()
 	if err != nil {
 		return proto.TaskResult{Success: false, Error: "获取当前 exe 路径失败: " + err.Error()}
 	}
@@ -206,14 +217,13 @@ func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 
 	// 5. 写 .update-pending 标记(健康自检识别用)
 	//    内容是新版本号,自检成功后删除
-	if err := os.WriteFile(updatePendingMarkerPath(), []byte(task.Version), 0644); err != nil {
+	if err := os.WriteFile(updateMarkerPath(), []byte(task.Version), 0644); err != nil {
 		return proto.TaskResult{Success: false, Error: "写 update-pending 标记失败: " + err.Error()}
 	}
 
 	// U2:copy 当前 exe → .bak(exe 保留原位,任何时刻 exe 路径有效,断电不砖)
-	os.Remove(bakPath)
 	if err := copyFile(currentExe, bakPath); err != nil {
-		os.Remove(updatePendingMarkerPath())
+		os.Remove(updateMarkerPath())
 		return proto.TaskResult{Success: false, Error: "备份当前 exe→.bak 失败: " + err.Error()}
 	}
 	// Windows:运行中的 exe 可被移走(rename),但不可被顶名替换——目标路径
@@ -222,14 +232,19 @@ func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 	// 残留的 .old-running 由下次启动清理(旧进程死后才可删)。
 	oldRunning := currentExe + ".old-running"
 	os.Remove(oldRunning)
-	if err := os.Rename(currentExe, oldRunning); err != nil {
-		os.Remove(updatePendingMarkerPath())
+	if err := renameFile(currentExe, oldRunning); err != nil {
+		os.Remove(updateMarkerPath())
 		return proto.TaskResult{Success: false, Error: "移走运行中 exe 失败(新旧版本均未受影响): " + err.Error()}
 	}
-	if _, placeErr := placeBinary(os.Rename, binaryPath, currentExe); placeErr != nil {
-		os.Rename(oldRunning, currentExe) // 回滚:旧 exe 归位
-		os.Remove(updatePendingMarkerPath())
-		return proto.TaskResult{Success: false, Error: "新二进制落位失败(已回滚旧版本原位): " + placeErr.Error()}
+	if _, placeErr := placeBinary(renameFile, binaryPath, currentExe); placeErr != nil {
+		// 回滚:旧 exe 归位。上一步已经把它挪成 .old-running 了——改不回去就按字节拷回去;
+		// 两样都不行时任务结果里照实说(以前这里只试一次改名、不看结果,照样回「已回滚旧版本原位」)。
+		os.Remove(updateMarkerPath())
+		errMsg := "新二进制落位失败: " + placeErr.Error()
+		if backErr := putBackInPlace("update", oldRunning, currentExe); backErr != nil {
+			return proto.TaskResult{Success: false, Error: errMsg + "(⚠️ 旧版本没能放回正位,需要人工处理: " + backErr.Error() + ")"}
+		}
+		return proto.TaskResult{Success: false, Error: errMsg + "(旧版本已回原位)"}
 	}
 
 	// 8. 标记重启(主循环检测后退出,SCM 自动拉新版本)
@@ -242,6 +257,9 @@ func (e *UpdateExecutor) execUpdate(payload []byte) proto.TaskResult {
 	}
 }
 
+// copyBinary 按字节拷贝的口子(变量,测试换成会失败的)。
+var copyBinary = copyBinaryStream
+
 // placeBinary 把新二进制落到 dst(当前 exe 的正位)。
 // 优先 rename(原子);被安全软件拒绝时回退字节级 copy——Windows Defender 等
 // 会确定性拦截"未签名新文件 rename 顶替服务 exe"(2026-09-17 4060 生产 4 次复现,
@@ -251,7 +269,7 @@ func placeBinary(renameFn func(from, to string) error, src, dst string) (bool, e
 	if err := renameFn(src, dst); err == nil {
 		return false, nil
 	}
-	if err := copyBinaryStream(src, dst); err != nil {
+	if err := copyBinary(src, dst); err != nil {
 		return true, fmt.Errorf("rename 与 copy 均失败: %w", err)
 	}
 	log.Printf("[update] rename 被拒(疑似安全软件拦截服务 exe 顶替),已回退 copy 落位")
@@ -277,12 +295,13 @@ func copyBinaryStream(src, dst string) error {
 }
 
 // copyFile 复制文件(U2:更新备份用,保持源文件在原位)。
+// 备份走原子写:写一半失败 / 断电时不会留下一个截断的 .bak——回滚的时候它是会被换到正位上去的。
 func copyFile(src, dst string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0755)
+	return atomicWriteFile(dst, data, 0755)
 }
 
 // jsonUnmarshalUpdate 辅助:JSON 反序列化。
