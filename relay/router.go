@@ -1688,6 +1688,12 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// 2026-12-23:先占住 transfer_id——已在进行中(同一个 ID 的上传 / 下载 / 隧道还没结束)回 409。
+	// 此前按 ID 无条件登记:后到的请求顶掉先到的通道,任一方退出时还把对方的通道一并删掉。
+	if !conn.xferBegin(transferID) {
+		writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("transfer_id %s 已在进行中", transferID)))
+		return
+	}
 	// 1. 注册 ready + complete channel（A4/A5 修复）
 	readyCh := conn.registerReadyChannel(transferID)
 	completeCh := conn.registerCompleteChannel(transferID)
@@ -1720,7 +1726,13 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	// A4 修复:等 Agent ready(检查路径校验是否通过 + 获取续传偏移)
 	// P1-P10 修复:加 case <-ctx.Done() 让客户端断开及时取消
 	select {
-	case ready := <-readyCh:
+	case ready, ok := <-readyCh:
+		if !ok || ready == nil {
+			// Agent 在回 ready 之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
+			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF)
+			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待 ready")))
+			return
+		}
 		if !ready.Accepted {
 			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
 			return
@@ -1798,7 +1810,15 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	// A5 修复:等 Agent 完成校验后再返回(而非发完就 200)
 	// P1-P10:加 ctx.Done() 让客户端断开及时取消
 	select {
-	case complete := <-completeCh:
+	case complete, ok := <-completeCh:
+		if !ok || complete == nil {
+			// Agent 在回校验结果之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
+			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF——数据已经全部发出,写没写成功无从得知)
+			log.Printf("[xfer] 上传后 Agent 断线 %s agent=%s: 已发 %d bytes,没有收到校验结果", transferID, agentID, totalSent)
+			metrics.IncXfer("upload_fail", 1)
+			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待校验结果: 已发 %d bytes,是否写入成功未知", totalSent)))
+			return
+		}
 		elapsed := time.Since(xferStart) // Q4:传输耗时
 		if complete.Success {
 			rate := float64(complete.Bytes) / 1024 / 1024 / elapsed.Seconds()
@@ -1863,9 +1883,15 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 		return
 	}
 
+	// 2026-12-23:先占住 transfer_id——已在进行中回 409(理由同上传)
+	if !conn.xferBegin(transferID) {
+		writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("transfer_id %s 已在进行中", transferID)))
+		return
+	}
 	// B1/D9 修复：先注册 channel 再发 init，防止 Agent 处理过快时
 	// 二进制帧在 channel 就绪前到达被 routeXferData 丢弃。
 	ch := conn.registerXferChannel(transferID)
+	sess, _ := conn.xferSession(transferID) // 下面的循环要看它的 done(Agent 断线 / 传输被取消)
 	readyCh := conn.registerReadyChannel(transferID)
 	defer conn.unregisterXferChannels(transferID)
 
@@ -1903,7 +1929,13 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 
 	// D9 修复：等待 Agent ready（检查文件是否存在、路径策略是否通过）
 	select {
-	case ready := <-readyCh:
+	case ready, ok := <-readyCh:
+		if !ok || ready == nil {
+			// Agent 在回 ready 之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
+			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF)
+			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待 ready")))
+			return
+		}
 		if !ready.Accepted {
 			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
 			return
@@ -1920,24 +1952,33 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 
 	totalWritten := int64(0)
 	for {
+		var data []byte
+		var ok bool
 		select {
 		case <-ctx.Done():
 			goto done
-		case data, ok := <-ch:
-			if !ok {
-				goto done // channel 关闭
-			}
-			if data == nil {
-				// isLast 空帧 → EOF（D9 修复：不能忽略 nil，否则永久阻塞）
+		case data, ok = <-ch:
+		case <-sess.done:
+			// Agent 断线 / 这次传输被取消:缓冲里还有的就发完(2026-12-23 起;此前不看 done,一律挂到 30 分钟超时)
+			select {
+			case data, ok = <-ch:
+			default:
 				goto done
 			}
-			if len(data) > 0 {
-				w.Write(data)
-				if flusher != nil {
-					flusher.Flush()
-				}
-				totalWritten += int64(len(data))
+		}
+		if !ok {
+			goto done // channel 关闭
+		}
+		if data == nil {
+			// isLast 空帧 → EOF（D9 修复：不能忽略 nil，否则永久阻塞）
+			goto done
+		}
+		if len(data) > 0 {
+			w.Write(data)
+			if flusher != nil {
+				flusher.Flush()
 			}
+			totalWritten += int64(len(data))
 		}
 	}
 done:

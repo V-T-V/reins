@@ -45,6 +45,16 @@ func (tm *TunnelManager) HandleOpen(open proto.TunnelOpen, writeBin func([]byte)
 	log.Printf("[tunnel] 开启隧道 %s → %s", open.TunnelID, open.Target)
 
 	ready := proto.TunnelReady{TunnelID: open.TunnelID}
+	// 同一个 tunnel_id 已在用:直接拒绝,连连接都不拨(拨完再关白连一次;并发的两次 open 由下面 add 那一步兜底)。
+	// 2026-12-23 起:此前照常接受并顶掉原来那条——原来的连接从此没人管,两个连接共用一个 ID 收数据,
+	// 原来那条的读 goroutine 结束时还会把新的这条删掉。
+	if tm.has(open.TunnelID) {
+		ready.Accepted = false
+		ready.Reason = "tunnel_id 已在使用"
+		log.Printf("[tunnel] tunnel_id %s 已在使用,拒绝再开 → %s", open.TunnelID, open.Target)
+		tm.sendReady(ready, false)
+		return
+	}
 	// dial 远端(带超时)
 	network := open.Network
 	if network == "" {
@@ -60,21 +70,24 @@ func (tm *TunnelManager) HandleOpen(open proto.TunnelOpen, writeBin func([]byte)
 		tm.sendReady(ready, false)
 		return
 	}
+	// 先登记会话、再回 ready(2026-12-23 起顺序反过来):控制台拿到 ready 就可能发来数据,
+	// 会话还没登记的话这些帧按「隧道不存在」丢弃——对「客户端先说话」的协议,第一个请求就这么没了。
+	sess := &tunnelSession{
+		id:   open.TunnelID,
+		conn: conn,
+	}
+	if !tm.add(sess) {
+		// 拨号期间另一个同 ID 的 open 抢先登记了:同上,拒绝
+		ready.Accepted = false
+		ready.Reason = "tunnel_id 已在使用"
+		_ = conn.Close()
+		log.Printf("[tunnel] tunnel_id %s 已在使用,拒绝再开 → %s", open.TunnelID, open.Target)
+		tm.sendReady(ready, false)
+		return
+	}
 	ready.Accepted = true
 	ready.Latency = time.Since(start).Milliseconds()
 	tm.sendReady(ready, true)
-
-	// 注册会话
-	ctx, cancel := context.WithCancel(context.Background())
-	sess := &tunnelSession{
-		id:     open.TunnelID,
-		conn:   conn,
-		cancel: cancel,
-	}
-	_ = ctx // 保留 ctx 供未来超时控制(当前 dial 用 DialTimeout)
-	tm.mu.Lock()
-	tm.tunnels[open.TunnelID] = sess
-	tm.mu.Unlock()
 	log.Printf("[tunnel] 隧道 %s 就绪 → %s (latency=%dms)",
 		open.TunnelID, open.Target, ready.Latency)
 
@@ -100,6 +113,30 @@ func (tm *TunnelManager) HandleOpen(open proto.TunnelOpen, writeBin func([]byte)
 			}
 		}
 	}()
+}
+
+// add 登记会话;tunnel_id 已在用返回 false(不顶掉原来那条)。
+func (tm *TunnelManager) add(sess *tunnelSession) bool {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.tunnels == nil {
+		tm.tunnels = make(map[string]*tunnelSession)
+	}
+	if _, exists := tm.tunnels[sess.id]; exists {
+		return false
+	}
+	_, cancel := context.WithCancel(context.Background())
+	sess.cancel = cancel
+	tm.tunnels[sess.id] = sess
+	return true
+}
+
+// has 这个 tunnel_id 上有会话(HandleOpen 拨号前的快速检查;并发的两次 open 由 add 兜底)。
+func (tm *TunnelManager) has(tunnelID string) bool {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	_, exists := tm.tunnels[tunnelID]
+	return exists
 }
 
 // HandleData 处理收到的隧道数据帧(WS → 远端 conn)。

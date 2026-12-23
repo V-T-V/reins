@@ -152,12 +152,23 @@ func handleTunnelConn(cfg config, agentID, tunnelID, target string, localConn ne
 		fmt.Fprintf(os.Stderr, "✗ [%s] open 失败: %v\n", tunnelID, err)
 		return
 	}
+	openRaw, _ := io.ReadAll(openResp.Body)
+	openResp.Body.Close()
+	if openResp.StatusCode != http.StatusOK {
+		// Relay 拒绝了(tunnel_id 已在使用 / 没权限 / Agent 不在线):原因在响应体的 error 字段里。
+		// 此前只看下面的 accepted 字段——Relay 的错误体里没有它,打印出来的是「Agent 拒绝: 」加一个空原因。
+		var failure struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(openRaw, &failure)
+		fmt.Fprintf(os.Stderr, "✗ [%s] Relay 拒绝(HTTP %d): %s\n", tunnelID, openResp.StatusCode, failure.Error)
+		return
+	}
 	var openResult struct {
 		Accepted bool   `json:"accepted"`
 		Reason   string `json:"reason"`
 	}
-	json.NewDecoder(openResp.Body).Decode(&openResult)
-	openResp.Body.Close()
+	_ = json.Unmarshal(openRaw, &openResult)
 
 	if !openResult.Accepted {
 		fmt.Fprintf(os.Stderr, "✗ [%s] Agent 拒绝: %s\n", tunnelID, openResult.Reason)
