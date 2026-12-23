@@ -23,6 +23,9 @@ type program struct {
 	cancel context.CancelFunc
 }
 
+// serviceNew 按服务描述造一个 svc.Service(默认是 kardianos 的 New;用例里换成只记录名字的假货)。
+var serviceNew = svc.New
+
 func (p *program) Start(s svc.Service) error {
 	// 在独立 goroutine 中跑，避免阻塞 SCM 的启动调用
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -92,7 +95,7 @@ func serviceConfig(cfg Config) *svc.Config {
 // runServiceMode 服务模式：由 SCM 调起，无子命令，从配置文件加载。
 func runServiceMode(cfg Config, disp *executors.Dispatcher) error {
 	prog := &program{cfg: cfg, disp: disp}
-	s, err := svc.New(prog, serviceConfig(cfg))
+	s, err := serviceNew(prog, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -110,7 +113,7 @@ func runServiceMode(cfg Config, disp *executors.Dispatcher) error {
 
 // installService 注册并可选立即启动。
 func installService(cfg Config) error {
-	s, err := svc.New(&program{cfg: cfg}, serviceConfig(cfg))
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -127,7 +130,7 @@ func installService(cfg Config) error {
 }
 
 func uninstallService() error {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+	s, err := serviceNew(&program{}, serviceConfig(Config{}))
 	if err != nil {
 		return err
 	}
@@ -136,7 +139,7 @@ func uninstallService() error {
 }
 
 func startService() error {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+	s, err := serviceNew(&program{}, serviceConfig(Config{}))
 	if err != nil {
 		return err
 	}
@@ -144,7 +147,7 @@ func startService() error {
 }
 
 func stopService() error {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+	s, err := serviceNew(&program{}, serviceConfig(Config{}))
 	if err != nil {
 		return err
 	}
@@ -152,7 +155,7 @@ func stopService() error {
 }
 
 func serviceStatus() {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+	s, err := serviceNew(&program{}, serviceConfig(Config{}))
 	if err != nil {
 		log.Printf("[agent] %v", err)
 		return

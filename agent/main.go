@@ -37,37 +37,40 @@ Flags（install/run 适用）:
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	os.Exit(run(os.Args[1:]))
+}
 
-	args := os.Args[1:]
+// run 是 main 的主体(抽出来是为了让用例能直接调各个子命令);返回进程退出码。
+func run(args []string) int {
 	if len(args) == 0 {
 		// 无参数 = 被 SCM 调起，走服务模式
 		runServiceFromConfig()
-		return
+		return 0
 	}
 
 	// 处理无需配置文件的命令
 	switch args[0] {
 	case "version", "-v", "--version":
 		fmt.Printf("reins-agent %s\n", version)
-		return
+		return 0
 	case "uninstall":
 		if err := uninstallService(); err != nil {
 			log.Fatalf("卸载失败: %v", err)
 		}
 		log.Printf("已卸载")
-		return
+		return 0
 	case "stop":
 		if err := stopService(); err != nil {
 			log.Fatalf("停止失败: %v", err)
 		}
 		log.Printf("已停止")
-		return
+		return 0
 	case "status":
 		serviceStatus()
-		return
+		return 0
 	case "-h", "--help", "help":
 		fmt.Printf(usage, version)
-		return
+		return 0
 	}
 
 	// 需要配置的命令：install / run / start
@@ -104,6 +107,7 @@ func main() {
 	default:
 		log.Fatalf("未知命令 %q。用法见 --help", cmd)
 	}
+	return 0
 }
 
 // runServiceFromConfig 服务模式入口（无参数，从配置文件加载）。

@@ -135,9 +135,12 @@ func DefaultConfig() Config {
 	return c
 }
 
+// configFileDir 配置文件所在目录(默认是可执行文件所在目录;测试里换成临时目录)。
+var configFileDir = exeDir
+
 // configPath 返回配置文件路径：与可执行文件同目录的 config.json。
 func configPath() string {
-	return filepath.Join(exeDir(), "config.json")
+	return filepath.Join(configFileDir(), "config.json")
 }
 
 // agentDataDir 返回 Agent 数据目录（与可执行文件同目录的 data/）。
@@ -225,10 +228,8 @@ func loadConfig(args []string) (cmd string, cfg Config, err error) {
 	cfg = DefaultConfig()
 
 	// 先从配置文件加载（服务模式依赖此文件）
-	if b, e := os.ReadFile(configPath()); e == nil {
-		if e := json.Unmarshal(b, &cfg); e != nil {
-			return "", cfg, fmt.Errorf("配置文件 %s 解析失败: %w", configPath(), e)
-		}
+	if cfg, err = readConfigFile(configPath(), cfg); err != nil {
+		return "", cfg, err
 	}
 
 	// 默认 AgentID 持久化
@@ -262,14 +263,31 @@ func loadConfig(args []string) (cmd string, cfg Config, err error) {
 	return cmd, cfg, nil
 }
 
+// readConfigFile 读配置文件并覆盖到 cfg 上;文件不存在(或读不了)就原样返回 cfg。
+func readConfigFile(path string, cfg Config) (Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, nil
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return cfg, fmt.Errorf("配置文件 %s 解析失败: %w", path, err)
+	}
+	return cfg, nil
+}
+
 // saveConfig 持久化配置到文件（用于服务模式重启后恢复）。
 // Q3 修复：配置含 token/glm.api_key 等敏感信息，权限改 0600。
 func saveConfig(cfg Config) error {
+	return saveConfigFile(configPath(), cfg)
+}
+
+// saveConfigFile 把配置写到指定路径(0600)。
+func saveConfigFile(path string, cfg Config) error {
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath(), b, 0600)
+	return os.WriteFile(path, b, 0600)
 }
 
 // normalizeRelayURL 把用户输入的简写地址补全为完整 WS URL。
