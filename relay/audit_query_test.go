@@ -71,10 +71,21 @@ func TestAuditQueryFilterAndPaging(t *testing.T) {
 	if out.Total != 6 || out.Count != 6 {
 		t.Errorf("total=%d count=%d, 期望 6/6", out.Total, out.Count)
 	}
-	if len(out.Entries) > 0 && out.Entries[0].AgentID != "agent-0" && out.Entries[0].TS != now {
-		// 新的在前:第一条应是 ts 最大的那条(事件无要求,但 ts 必为最大)
-		if out.Entries[0].TS != now {
-			t.Errorf("首条 ts=%d, 期望最新 ts=%d", out.Entries[0].TS, now)
+	// 新的在前:第一条应是 ts 最大的那条,最后一条是最早的那条,中间不许倒挂。
+	// (以前这条断言包在「第一条不是 agent-0 且 ts 不是 now」的条件里——永远不成立;排序反了只有后面
+	// 分页那一段的断言拦着。)
+	if len(out.Entries) != 6 {
+		t.Fatalf("entries=%d, 期望 6", len(out.Entries))
+	}
+	if out.Entries[0].TS != now {
+		t.Errorf("首条 ts=%d, 期望最新 ts=%d", out.Entries[0].TS, now)
+	}
+	if last := out.Entries[5]; last.TS != now-5000 || last.Event != "agent_online" {
+		t.Errorf("末条应是最早的那条(agent_online,ts=%d),实际 event=%s ts=%d", now-5000, last.Event, last.TS)
+	}
+	for i := 1; i < len(out.Entries); i++ {
+		if out.Entries[i].TS > out.Entries[i-1].TS {
+			t.Errorf("第 %d 条 ts=%d 比前一条(ts=%d)新:不是「新的在前」", i, out.Entries[i].TS, out.Entries[i-1].TS)
 		}
 	}
 

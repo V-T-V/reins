@@ -44,6 +44,10 @@ type wsConn struct {
 	// 专用 Token,烘焙在未鉴权的 install.ps1 里,视同公开)/ "anon"(仅凭 mTLS 证书)。
 	// 数据面连接(?data=N)必须与主连接同类别、同租户才允许挂入其传输池。
 	credClass string
+	// origin 这条连接连进来时用的地址(scheme://host,按它自己的请求算;拿不到 / 写法不像主机名为空)。
+	// 没配 ExternalURL 时 update 任务的下载地址按它拼:Agent 会带着自己的凭证去那个地址取包,
+	// 所以只能给 Agent 它自己连过的地方,不能取操作员请求里的 Host / 反代头(2026-12-24)。
+	origin string
 
 	// B1/P0-C1 修复:二进制帧路由——serveAgent 的 Read 循环拦截二进制帧,
 	// 按 transferID 路由到对应 channel,HTTP handler 从 channel 消费。
@@ -686,7 +690,7 @@ func (r *Relay) handleAgentWS(w http.ResponseWriter, req *http.Request) {
 	// 限制消息大小（默认 32MiB，支持大截图/文件）
 	c.SetReadLimit(32 << 20)
 
-	wc := &wsConn{Writer: wsx.New(c), id: uuid.NewString(), role: "agent", tenant: connTenant, adminCred: adminCred, credClass: credClass}
+	wc := &wsConn{Writer: wsx.New(c), id: uuid.NewString(), role: "agent", tenant: connTenant, adminCred: adminCred, credClass: credClass, origin: requestOrigin(req)}
 	// M2：提取 mTLS 客户端证书身份（CN + DNSNames），供 serveAgent 校验
 	if req.TLS != nil && len(req.TLS.PeerCertificates) > 0 {
 		wc.certCN = req.TLS.PeerCertificates[0].Subject.CommonName

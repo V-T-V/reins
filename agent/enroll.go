@@ -292,10 +292,27 @@ func (a *AgentCerts) renew(ctx context.Context, agentID string) error {
 	return nil
 }
 
-// atomicWriteFile 原子写文件(temp+rename,防中途崩溃留截断文件)。
+// atomicWriteFile 原子写文件(先写临时文件、再改名):读到的要么是完整的新内容,要么还是原来的。
+// 改名前先把数据刷到磁盘——只改名不刷,断电后文件可能大小是对的、内容是空的(改名记在文件系统的
+// 日志里,数据不会跟着落盘);配置文件、证书、自更新的 .bak 都走这里。
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)
