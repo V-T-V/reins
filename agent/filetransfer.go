@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,12 @@ type TransferEngine struct {
 	policy    *fileTransferPolicy // B3 修复：路径校验
 	workspace string              // FT:相对路径解析基准(避免落到 SYSTEM CWD)
 	pathInUse map[string]struct{} // R1 修复:upload path 互斥,防并发同 path 双写 .part
+	// 孤儿分片清扫的两条依据(2026-12-25,见 sweepOrphanParts):
+	//   familySeen——每个分片家族(名字去掉 .ftpartNNNN[.part] 之后的基名)最近一次有分片开始接收的时刻。
+	//     清扫据此放过「同一次上传里早已传完、只是放了超过阈值」的分片。
+	//   ownedTemp——本进程里 Agent 自己打开过用于写的 .part 临时文件(整文件上传的半成品);清扫只删这些。
+	familySeen map[string]time.Time
+	ownedTemp  map[string]time.Time
 	// P2-12:发送限速(下载方向 Agent→Relay)。nil/速率 0 = 不限。
 	// 并发下载吃满上行会挤死心跳 WS(无包超时被判死重连)。
 	sendLimiter *byteRateLimiter
@@ -129,6 +136,12 @@ func (te *TransferEngine) releasePath(path string) {
 // 成功后 .part 已清理(renamed),调用方需释放 pathInUse 并发 complete。
 // 失败时 .part 被删除(校验/rename 失败),返回 ("", false) 让调用方从头开始。
 func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partPath string, size int64) (string, bool) {
+	// 这条路径上 .part 无论成败都不在了(改名或删除):从「自己写过的半成品」里划掉
+	defer func() {
+		te.mu.Lock()
+		delete(te.ownedTemp, partPath)
+		te.mu.Unlock()
+	}()
 	h := sha256.New()
 	if err := feedExistingToHash(partPath, size, h); err != nil {
 		log.Printf("[xfer] 已满快路径 hash 失败 %s: %v", init.TransferID, err)
@@ -271,6 +284,10 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 			return refused(&ready, proto.RefuseBusy, "该路径正在被另一个传输占用,请稍后重试")
 		}
 		te.pathInUse[init.Path] = struct{}{}
+		// 这一片所属的家族此刻有动静:孤儿清扫据此放过同一次上传里早已传完的分片(见 sweepOrphanParts)
+		if family, ok := partFamily(filepath.Base(init.Path)); ok {
+			te.noteLocked(&te.familySeen, family)
+		}
 		te.mu.Unlock()
 
 		// 上传:检查 .part 文件是否存在(续传)
@@ -314,6 +331,10 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 			te.releasePath(init.Path)
 			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error())
 		}
+		// 记下这是本进程自己写的半成品:孤儿清扫只删记过的 .part(用户自己的 *.part 文件不碰)
+		te.mu.Lock()
+		te.noteLocked(&te.ownedTemp, partPath)
+		te.mu.Unlock()
 		// P0-D2 修复:续传时重算已有 .part 前 resumeOffset 字节的 hash
 		// 旧实现新建 hash 是空的,只算续传后追加部分 → SHA256 必然校验失败。
 		// 现在把已有 .part 内容喂给 hash,使最终 Sum 覆盖完整文件。
@@ -520,7 +541,8 @@ func (te *TransferEngine) completeUpload(id string, success bool, bytes int64, h
 	sess, hadSession := te.sessions[id]
 	delete(te.sessions, id)
 	if hadSession && sess.path != "" {
-		delete(te.pathInUse, sess.path) // R1:释放 path 占用
+		delete(te.pathInUse, sess.path)         // R1:释放 path 占用
+		delete(te.ownedTemp, sess.path+".part") // 半成品已改名或已删除:不再是自己写过的在途文件
 	}
 	te.mu.Unlock()
 	if !success && hadSession {
@@ -808,7 +830,59 @@ func (te *TransferEngine) SweepOrphanPartsLoop(ctx context.Context) {
 	}
 }
 
+// noteLocked 记一笔「这个键此刻有动静」(调用方持 te.mu;map 没建过就现建)。
+func (te *TransferEngine) noteLocked(m *map[string]time.Time, key string) {
+	if *m == nil {
+		*m = make(map[string]time.Time)
+	}
+	(*m)[key] = time.Now()
+}
+
+// partFamily 认出分片文件的名字——<基名>.ftpart<序号> 或它的临时名 <基名>.ftpart<序号>.part,返回基名;
+// 别的都不算(用户自己的文件里碰巧带 .ftpart 的)。序号取名字里最后一个 .ftpart 之后的那一段。
+func partFamily(name string) (string, bool) {
+	i := strings.LastIndex(name, ".ftpart")
+	if i < 0 {
+		return "", false
+	}
+	digits := strings.TrimSuffix(name[i+len(".ftpart"):], ".part")
+	if digits == "" {
+		return "", false
+	}
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return "", false
+		}
+	}
+	return name[:i], true
+}
+
+// ownsTemp fullPath 是不是本进程自己写过的 .part。Windows 的路径不分大小写,两边的写法可能不同。
+func ownsTemp(owned map[string]struct{}, fullPath string) bool {
+	if _, ok := owned[fullPath]; ok {
+		return true
+	}
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	for p := range owned {
+		if strings.EqualFold(p, fullPath) {
+			return true
+		}
+	}
+	return false
+}
+
 // sweepOrphanParts 执行一次扫描清理(可独立测试)。
+//
+// 删的是「放了超过 threshold 没人动」的孤儿:真没人要的分片,和 Agent 自己写了头、客户端走了的 .part 半成品。
+// 三样不碰(2026-12-25。修前只要名字含 .ftpart 或以 .part 结尾、放了 2 小时就删):
+//   - 同一次上传里早已传完的分片:家族里最近有分片开始接收(在传、刚传完、合并 / 列分片 / 重试退避那一段),
+//     早期的分片已经不是活跃传输的路径,却是合并要用的——总时长超过 2 小时的上传修前到这里就被拆了,
+//     合并报「分片不全」,重试也传不完;
+//   - 名字不像分片的(没有 .ftpart<序号> 这一段):用户自己的文件;
+//   - 以 .part 结尾、却不是本进程自己写过的:workspace 是相对路径上传的默认落点,用户的 *.part 文件不碰。
+//     代价是 Agent 重启之前留下的半成品不再被清(下一回同一路径的上传会接着用或截掉它)。
 func (te *TransferEngine) sweepOrphanParts(threshold time.Duration) {
 	ws := te.workspace
 	if ws == "" {
@@ -818,20 +892,39 @@ func (te *TransferEngine) sweepOrphanParts(threshold time.Duration) {
 	if err != nil {
 		return
 	}
-	// 收集活跃 path(排除这些 path 对应的分片)
+	cutoff := time.Now().Add(-threshold)
+	// 活跃 path、各家族最近一次有动静的时刻、自己写过的 .part,在同一把锁下取快照
 	te.mu.Lock()
 	activePaths := make(map[string]struct{}, len(te.pathInUse))
 	for p := range te.pathInUse {
 		activePaths[p] = struct{}{}
 	}
+	for family, seen := range te.familySeen {
+		if !seen.After(cutoff) {
+			// 这个家族早就不动静了:记录清掉,它的旧分片从此是可清的孤儿
+			delete(te.familySeen, family)
+		}
+	}
+	for p, at := range te.ownedTemp {
+		if time.Since(at) > 24*time.Hour {
+			delete(te.ownedTemp, p) // 记录只留一天,免得长跑的进程越攒越多
+		}
+	}
+	familySeen := make(map[string]time.Time, len(te.familySeen))
+	for family, seen := range te.familySeen {
+		familySeen[family] = seen
+	}
+	owned := make(map[string]struct{}, len(te.ownedTemp))
+	for p := range te.ownedTemp {
+		owned[p] = struct{}{}
+	}
 	te.mu.Unlock()
 
-	cutoff := time.Now().Add(-threshold)
-	removed := 0
+	removed, removedTemps := 0, []string{}
 	for _, e := range entries {
 		name := e.Name()
-		// 只关心分片文件(.ftpartNN / .ftpartNN.part / .part)
-		if !strings.Contains(name, ".ftpart") && !strings.HasSuffix(name, ".part") {
+		family, isPart := partFamily(name)
+		if !isPart && !strings.HasSuffix(name, ".part") {
 			continue
 		}
 		info, err := e.Info()
@@ -841,8 +934,15 @@ func (te *TransferEngine) sweepOrphanParts(threshold time.Duration) {
 		if info.ModTime().After(cutoff) {
 			continue // 未过期
 		}
-		// 排除活跃传输的 path(分片名是 path 的前缀)
 		fullPath := filepath.Join(ws, name)
+		if isPart {
+			if seen, ok := familySeen[family]; ok && seen.After(cutoff) {
+				continue // 同一次上传还在进行、或刚结束不到 threshold 这么久
+			}
+		} else if !ownsTemp(owned, fullPath) {
+			continue // 不是本进程自己写的 .part:用户的文件
+		}
+		// 排除活跃传输的 path(分片名是 path 的前缀)
 		busy := false
 		for ap := range activePaths {
 			if strings.HasPrefix(name, filepath.Base(ap)) {
@@ -855,7 +955,17 @@ func (te *TransferEngine) sweepOrphanParts(threshold time.Duration) {
 		}
 		if err := os.Remove(fullPath); err == nil {
 			removed++
+			if !isPart {
+				removedTemps = append(removedTemps, fullPath)
+			}
 		}
+	}
+	if len(removedTemps) > 0 {
+		te.mu.Lock()
+		for _, p := range removedTemps {
+			delete(te.ownedTemp, p)
+		}
+		te.mu.Unlock()
 	}
 	if removed > 0 {
 		log.Printf("[xfer] 孤儿分片清理: 删除 %d 个(阈值 %s)", removed, threshold)
