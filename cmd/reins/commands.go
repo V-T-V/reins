@@ -117,7 +117,7 @@ type cronRuleCLI struct {
 	Payload   json.RawMessage `json:"payload"`
 	Timeout   int             `json:"timeout"`
 	Enabled   *bool           `json:"enabled,omitempty"`
-	CreatedAt int64           `json:"created_at,omitempty"` // P1-C6:-1 哨兵表示禁用
+	CreatedAt int64           `json:"created_at,omitempty"`
 }
 
 func cmdCron(cfg config, args []string) error {
@@ -171,7 +171,7 @@ func cronAdd(cfg config, args []string) error {
 	fs.SetOutput(os.Stderr)
 	agentID := fs.String("a", "", "目标 Agent ID(必填)")
 	taskType := fs.String("t", "powershell", "任务类型")
-	cronExpr := fs.String("expr", "", "cron 表达式(必填,如 '0 */5 * * * *' 每5分钟 / '@every 30s')")
+	cronExpr := fs.String("expr", "", "cron 表达式(必填,5 字段「分 时 日 月 周」,如 '*/5 * * * *' 每5分钟;或 '@every 30s')")
 	command := fs.String("c", "", "PowerShell 命令(快捷方式)")
 	payloadFile := fs.String("f", "", "从 JSON 文件读取 payload(高级)")
 	timeout := fs.Int("timeout", 60, "任务超时秒数")
@@ -183,7 +183,7 @@ func cronAdd(cfg config, args []string) error {
 		return errors.New("-a <agent_id> 必填")
 	}
 	if *cronExpr == "" {
-		return errors.New("-expr <cron表达式> 必填,如 '-expr \"@every 30s\"' 或 '-expr \"0 */5 * * * *\"'")
+		return errors.New("-expr <cron表达式> 必填,如 '-expr \"@every 30s\"' 或 '-expr \"*/5 * * * *\"'(5 字段:分 时 日 月 周)")
 	}
 	if !proto.IsValidTaskType(*taskType) {
 		return fmt.Errorf("未知任务类型: %s", *taskType)
@@ -201,11 +201,9 @@ func cronAdd(cfg config, args []string) error {
 		Timeout:  *timeout,
 	}
 	if *disabled {
+		// 显式写 enabled:false;不写这个字段 = 默认启用(Relay 侧区分「省略」与「false」)
 		f := false
 		rule.Enabled = &f
-		// P1-C6:用 CreatedAt=-1 哨兵告诉 scheduler 这是禁用规则
-		// (bool 零值无法区分"未设"和"显式 false",用 CreatedAt 作标记)
-		rule.CreatedAt = -1
 	}
 	var created cronRuleCLI
 	if err := apiPost(cfg, "/api/crons", rule, &created); err != nil {

@@ -110,6 +110,21 @@ var ValidTaskTypes = map[string]bool{
 // IsValidTaskType 判断是否为已知任务类型。
 func IsValidTaskType(t string) bool { return ValidTaskTypes[t] }
 
+// 能力标记:出现在 Register.Capabilities 里,但不是任务类型(不对应任何 executor)。
+// Agent 上报(agent/connection.go 的 advertisedCaps)与 Relay 注册收敛
+// (relay/register_sanitize.go)共用这一份定义:往 Agent 加新标记必须登记在这里,
+// 否则会被 Relay 当成未知能力丢掉。
+const (
+	CapShell      = "shell"       // 交互式终端会话(I1)
+	CapXferOffset = "xfer_offset" // 文件分片下载 offset/limit(S4)
+	CapUpdateDL   = "update_dl"   // update 任务支持 download_url 模式(Agent 自己 HTTP 拉取)
+)
+
+// IsKnownCapability 判断能力名是否已知:任务类型或能力标记。
+func IsKnownCapability(c string) bool {
+	return ValidTaskTypes[c] || c == CapShell || c == CapXferOffset || c == CapUpdateDL
+}
+
 // P0-P2 修复:协议版本校验。
 // 当前只支持 v1,未来演进时需放宽或协商。
 // 不匹配时调用方应记录/拒绝,防止 v2 载荷被当 v1 解析。
@@ -247,13 +262,18 @@ type TaskResult struct {
 	Error    string          `json:"error,omitempty"`
 }
 
-// TaskProgress 长任务（browse/guiclick）的流式进度。
+// TaskProgress 长任务的流式进度。
 type TaskProgress struct {
 	TaskID  string `json:"task_id"`
 	Step    string `json:"step"`    // 当前步骤标识
-	Message string `json:"message"` // 人类可读描述
+	Message string `json:"message"` // 人类可读描述;Step == StepStdout 时是 stdout 的一块原样字节
 	Percent int    `json:"percent"` // 0-100
 }
+
+// StepStdout TaskProgress.Step 的约定值:实时输出。powershell / script 任务的 stdout 分块外送,
+// Message 是原样字节(含换行、可能切在行中间,Percent 恒为 0),不是人类可读的进度文案。
+// 执行器产生(executors)、Agent 原样上报、Relay 原样转发、CLI 原样打印。
+const StepStdout = "stdout"
 
 // --- 各任务类型的 Payload ---
 

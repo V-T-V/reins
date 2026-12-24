@@ -56,6 +56,12 @@ th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--dim);font-weight:600}
 td:first-child{font-weight:600}
 .yes{color:var(--accent)}.no{color:var(--dim)}.warn{color:var(--y)}
+.shot{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:0 0 18px}
+.shot a{display:block}
+.shot img{display:block;width:100%;height:auto}
+.shot.narrow{max-width:800px;margin:0 auto 18px}
+.shot figcaption{padding:11px 16px;color:var(--dim);font-size:13.5px;border-top:1px solid var(--line);line-height:1.6}
+@media(max-width:679px){.nav-console{display:none}}
 footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid var(--line)}
 .badges{margin-top:16px}
 .badges img{margin:0 3px}
@@ -69,6 +75,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
       <a href="https://github.com/V-T-V/reins">GitHub</a>
       <a href="https://github.com/V-T-V/reins/releases">下载</a>
       <a href="https://github.com/V-T-V/reins/blob/main/README.zh-CN.md">文档</a>
+      <a class="nav-console" href="#console">控制台</a>
       <a href="#ai-agent">AI Agent</a>
       <a href="#quickstart">快速开始</a>
       <a href="/">English</a>
@@ -88,7 +95,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
   <div class="badges">
     <a href="https://github.com/V-T-V/reins/stargazers"><img src="https://img.shields.io/github/stars/V-T-V/reins?style=social" alt="stars"></a>
     <a href="https://github.com/V-T-V/reins/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/V-T-V/reins/ci.yml" alt="CI"></a>
-    <img src="https://img.shields.io/badge/tests-641-brightgreen" alt="tests">
+    <img src="https://img.shields.io/badge/tests-1067-brightgreen" alt="tests">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   </div>
   <div class="terminal">
@@ -107,6 +114,49 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
 <span class="g">✅ 成功(1.4s)</span> WS-KIOSK-01</pre>
   </div>
 </div>
+
+<section id="console">
+  <div class="wrap">
+    <h2>当前权限下的每一台机器，连同机器信息<span class="en">内嵌 Web 控制台 · 服务端绑定身份</span></h2>
+    <p class="lead">Relay 自带内嵌 Web 控制台——不用另部署前端。登录后，左侧列出的正是这份凭据有权管理的机器，不多不少：每张卡片带着 Agent ID、主机名、操作系统、Agent 版本、在线时长、执行器能力和标签。接下来能对这些机器做什么，取决于 Relay 给这份凭据绑定的角色。</p>
+    <figure class="shot">
+      <a href="../console-demo.gif" target="_blank" rel="noopener"><img src="../console-demo.gif" width="960" height="600" loading="lazy" alt="Reins Web 控制台录屏：管理员登录列出三台机器，对其中一台执行 PowerShell 任务，按标签 env=prod 批量下发，审计日志记录谁做了什么，acme 租户的 operator 只看到两台"></a>
+      <figcaption>本地演示实录，35 秒：管理员登录 → 对一台机器执行一条只读 PowerShell 命令 → 按标签 <code>env=prod</code> 批量下发 → 审计日志 → 换 <code>acme</code> 租户的 operator 登录。真实的 v5.0.0 二进制，三个 Agent 跑在同一台主机上；字幕为后期添加，ID 与主机名是示例值。控制台界面目前只有中文。</figcaption>
+    </figure>
+    <p class="lead" style="margin-top:34px">换成某个租户的 operator 凭据登录，同一个控制台只显示——也只接受针对——该租户机器的任务。绑定关系由 Relay 自己维护：机器归属于注册它时所用凭据的租户；客户端出示的 <code>tenant:role:</code> 前缀里，只有 secret 段参与匹配。</p>
+    <figure class="shot narrow">
+      <a href="../console-scope.png" target="_blank" rel="noopener"><img src="../console-scope.png" width="728" height="596" loading="lazy" alt="控制台侧栏的两张截图并排：管理员凭据列出三台机器，acme 租户的 operator 凭据列出两台"></a>
+      <figcaption>同一个控制台的两张截图并排放：管理员凭据列出全部三台机器；<code>acme</code> 租户的 operator 凭据只列出注册在 <code>acme</code> 下的两台。</figcaption>
+    </figure>
+    <div class="grid" style="margin-top:26px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))">
+      <div class="card"><div class="icon">📊</div><h3>概览</h3><p>运行指标 + 实时结果流：Agent 一执行完，结果经 SSE 立刻推到页面。</p></div>
+      <div class="card"><div class="icon">⚡</div><h3>任务执行</h3><p>选一台机器，执行 PowerShell、脚本、文件上传 / 下载、截图或浏览器自动化。按标签把一条命令一次分发到所有带该标签的机器，逐台显示进度。可打开交互式终端、传输大文件。</p></div>
+      <div class="card"><div class="icon">🗂️</div><h3>任务历史</h3><p>提交过的每个任务：时间、ID、类型、目标、状态、参数。可按状态、类型、Agent 筛选；点一行加载该任务的结果。</p></div>
+      <div class="card"><div class="icon">📜</div><h3>审计日志</h3><p>哪个身份、何时、对哪台机器、做了什么——只追加的哈希链。点一行查看含 <code>prev_hash</code> / <code>this_hash</code> 的完整记录；可导出 CEF / Syslog 接入 SIEM。</p></div>
+    </div>
+    <div class="tbl" style="margin-top:26px"><table>
+      <tr><th>能力</th><th>admin</th><th>operator</th><th>viewer</th></tr>
+      <tr><td>查看机器 · 任务历史 · 审计日志<span style="font-weight:400;color:var(--dim)">（本租户）</span></td><td class="yes">✅ 全部租户</td><td class="yes">✅</td><td class="yes">✅</td></tr>
+      <tr><td>执行任务 · 脚本 · 传输 · 批量 / DAG</td><td class="yes">✅</td><td class="yes">✅</td><td class="no">✖</td></tr>
+      <tr><td>电源操作 · Agent 更新 · 更新包上传</td><td class="yes">✅</td><td class="no">✖</td><td class="no">✖</td></tr>
+      <tr><td>注册 Agent</td><td class="yes">✅</td><td class="yes">✅</td><td class="no">✖</td></tr>
+    </table></div>
+    <p style="color:var(--dim);font-size:13px;margin-top:10px">凭据的租户与角色以 Relay 自己的凭据表为准——客户端出示的前缀不作数。用管理员凭据注册的机器只有管理员可见。</p>
+    <div class="terminal" style="max-width:none;margin:26px 0 0">
+      <div class="bar">配置——单个二进制、少量旗标（完整参考见 DEPLOYMENT.md）</div>
+<pre><span class="c"># 单凭据——裸 secret 即全局 admin</span>
+<span class="g">$</span> ./reins-relay -addr :7780 -token <span class="y">"change-me-to-a-long-random-secret"</span>
+<span class="b">║  reins 服务端已启动!  Web UI: http://localhost:7780  ║</span>
+
+<span class="c"># 多凭据——每条都写成 [:tenant:]role:secret，全局 admin 写作 :admin:</span>
+<span class="g">$</span> ./reins-relay -addr :7780 -token <span class="y">":admin:s0,acme:operator:s1,globex:viewer:s2"</span>
+
+<span class="c"># 生产加固——客户端证书、反代前缀、命令白名单（allow-only）、webhook 告警</span>
+<span class="g">$</span> ./reins-relay -addr :7780 -token <span class="y">"…"</span> -mtls -tls-cert server.pem -tls-key server.key \
+    -external-url https://ops.example.com/rmm -policy-allow <span class="y">'^Get-'</span> -webhooks https://hooks.example.com/reins</pre>
+    </div>
+  </div>
+</section>
 
 <section id="ai-agent">
   <div class="wrap">
@@ -154,7 +204,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
     <p class="lead">Teleport 换了许可证、MeshCentral 的 Agent 总被杀软盯上、TacticalRMM 是套 Python 全家桶——你需要一个真开源、单二进制、企业级安全原语齐全的远程运维平面。</p>
     <div class="grid">
       <div class="card"><div class="icon">🔒</div><h3>零入站端口</h3><p>Agent 反向 WebSocket 出站连接穿透 NAT。你的主机对互联网完全不可达——这是 NIST 800-207 说的"消除隐式网络信任"。</p></div>
-      <div class="card"><div class="icon">🐴</div><h3>单二进制</h3><p>Relay 是一个静态 Go 二进制(bbolt 持久化,零外部依赖;Redis 可选水平扩展)。不是 Docker Compose 十件套。</p></div>
+      <div class="card"><div class="icon">🐴</div><h3>单二进制</h3><p>Relay 是一个静态 Go 二进制(bbolt 持久化,零外部依赖)。不是 Docker Compose 十件套。</p></div>
       <div class="card"><div class="icon">🪪</div><h3>每设备一个身份</h3><p>mTLS + 内置 CA + CRL 吊销;多租户 RBAC(admin/operator/viewer)+ 组织配额隔离;命令黑/白名单 Relay 与 Agent 双侧执行。</p></div>
       <div class="card"><div class="icon">📜</div><h3>审计链防篡改</h3><p>hash chain 审计日志 + CEF/Syslog SIEM 导出 + 会话录屏(asciinema)。这正是 CISA AA23-025A 要求企业盘点的 approved-RMM 该有的样子。</p></div>
       <div class="card"><div class="icon">🤖</div><h3>AI 代理的缰绳</h3><p>被管项目在仓库根写 .reins/rules.md 运维规则——AI/自动化必须先 rules read 读规则并携带内容指纹 ack,规则一改旧 ack 立即失效。先读规则,再碰服务器。</p></div>

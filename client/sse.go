@@ -8,9 +8,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/V-T-V/reins/proto"
@@ -37,6 +38,11 @@ type EventHandler func(event Event)
 //	        fmt.Println(result.Stdout)
 //	    }
 //	})
+//
+// 返回值:服务端把流关了返回 nil;ctx 取消返回 ctx 的错误(errors.Is 认得出);别的读取错误原样带上。
+// 解析用 StreamExec 同一个解析器(单行上限 64MB)。修前用 bufio.Scanner,默认单行上限 256KB——
+// task_result 事件带着整段 stdout,超过就「token too long」,整条流悄悄断掉、事件丢了;
+// 取消时返回的也是网络层的读取错误而不是 ctx 的错误。
 func (c *Client) SubscribeEvents(ctx context.Context, handler EventHandler) error {
 	u := c.baseURL + "/api/events"
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
@@ -55,46 +61,28 @@ func (c *Client) SubscribeEvents(ctx context.Context, handler EventHandler) erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("SSE HTTP %d", resp.StatusCode)
+		return fmt.Errorf("SSE: %w", statusError("GET", "/api/events", resp))
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 256*1024), 256*1024)
-	var eventType string
-	var dataBuf strings.Builder
-
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		ev, err := readSSE2(reader)
+		if ev != nil && len(ev.data) > 0 {
+			handler(Event{Type: ev.event, Data: json.RawMessage(ev.data)})
 		}
-		line := scanner.Text()
-		if line == "" {
-			// 空行 = 事件边界
-			if dataBuf.Len() > 0 {
-				handler(Event{
-					Type: eventType,
-					Data: json.RawMessage(dataBuf.String()),
-				})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			eventType = ""
-			dataBuf.Reset()
-			continue
-		}
-		if strings.HasPrefix(line, "event:") {
-			eventType = strings.TrimSpace(line[6:])
-		} else if strings.HasPrefix(line, "data:") {
-			if dataBuf.Len() > 0 {
-				dataBuf.WriteByte('\n')
+			if errors.Is(err, io.EOF) {
+				return nil
 			}
-			dataBuf.WriteString(strings.TrimSpace(line[5:]))
+			return fmt.Errorf("SSE 读取失败: %w", err)
 		}
 	}
-	return scanner.Err()
 }
 
-// SubscribeTaskResult 订阅指定 task 的结果(阻塞直到拿到 task_result 或超时)。
+// SubscribeTaskResult 订阅指定 task 的结果(阻塞直到拿到 task_result、事件流结束或超时)。
 //
 // 用法:
 //
@@ -107,6 +95,7 @@ func (c *Client) SubscribeTaskResult(ctx context.Context, taskID string, timeout
 	defer cancel()
 
 	go func() {
+		got := false
 		err := c.SubscribeEvents(subCtx, func(ev Event) {
 			if ev.Type != "task_result" {
 				return
@@ -126,12 +115,21 @@ func (c *Client) SubscribeTaskResult(ctx context.Context, taskID string, timeout
 			}
 			var result proto.TaskResult
 			json.Unmarshal(outer.Data, &result)
+			got = true
 			resultCh <- &result
 			cancel()
 		})
-		if err != nil {
-			errCh <- err
+		// 订阅一结束(出错、被服务端关掉、ctx 取消)就叫醒等结果的人。修前只有出错才报:流被服务端
+		// 正常关掉时什么也不报,调用方干等到超时才发现根本没结果。
+		switch {
+		case got:
+			return
+		case err == nil:
+			err = fmt.Errorf("事件流结束: 没等到任务 %s 的结果", taskID)
+		case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+			err = ctx.Err()
 		}
+		errCh <- err
 	}()
 
 	select {

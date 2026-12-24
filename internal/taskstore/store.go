@@ -32,6 +32,16 @@ type TaskStore interface {
 	DeleteTask(taskID string) error
 	CASDispatchToPending(taskID string) error
 	ReapToPending(taskID string) error
+	// NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去
+	// (拒收是背压不是投递失败——不退次数,等空位的任务重投几次就被 MaxTaskAttempts 判成 poison)。
+	// 返回 true = 这次调用真的退回了;已是 pending 的不改、返回 false;终态 / 不存在返回 error。
+	// 两个实现(bbolt / 内存)都必须实现——补投记账不允许只修一份。
+	NackToPending(taskID string) (bool, error)
+	// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改。
+	// SaveTask 是无条件覆盖——「先 GetTask 再 SaveTask」两步之间没有互斥,并发的同 ID 提交会全部过查重、
+	// 互相覆盖(2026-12-22 实测:同一个 task_id 并发提交 8 次,8 个都回 202)。凡是「新建」语义的入口都走它。
+	// 两个实现(bbolt / 内存)都必须实现——创建不覆盖不允许只修一份。
+	CreateTask(task StoredTask) error
 	// AgentTenant 返回 Agent 的服务端绑定租户(2026 租户加固:注册时由 Relay 按连接
 	// 凭据写入,是 Agent 归属的权威来源;离线后仍可查)。未绑定返回 ok=false。
 	// 两个实现(bbolt/内存)都必须实现——归属与租户过滤不允许只修一份。
@@ -134,6 +144,8 @@ func validTransition(from, to string) bool {
 // bbolt 写事务天然串行，保证 reaper 与 result 并发时不会丢失更新
 // （原 View+Update 两步非原子，可能 completed 被 reaper 覆盖为 pending）。
 func (s *Store) UpdateTaskStatus(taskID, newStatus string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -177,6 +189,8 @@ func (s *Store) UpdateTaskStatus(taskID, newStatus string) error {
 // 用于 P0-C3 修复:dispatchTask 投递前占坑,防止并发重复投递。
 // 返回 nil 表示 CAS 成功(本调用方获得投递权),返回 error 表示已被投递/终态。
 func (s *Store) CASDispatchToPending(taskID string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -219,6 +233,8 @@ func (s *Store) CASDispatchToPending(taskID string) error {
 // P0-C2 修复:reaper 用此方法替代裸 SaveTask,防止覆盖终态导致重复执行。
 // 若任务已是终态(completed/failed/cancelled),返回 error 不修改。
 func (s *Store) ReapToPending(taskID string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -253,16 +269,62 @@ func (s *Store) ReapToPending(taskID string) error {
 	})
 }
 
+// NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去。
+// 已经是 pending 的(重复的拒收帧、reaper 已经回退过)什么都不改——不然同一条任务每收到一帧就多退一次。
+// 已是终态的返回 error,不修改。
+func (s *Store) NackToPending(taskID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+	var moved bool
+	err := s.db.Batch(func(tx *bolt.Tx) error {
+		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
+		if raw == nil {
+			return fmt.Errorf("任务 %s 不存在", taskID)
+		}
+		var current StoredTask
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("任务 %s 解析失败: %w", taskID, err)
+		}
+		if isTerminal(current.Status) {
+			return fmt.Errorf("任务 %s 已是终态 %s,拒绝回退", taskID, current.Status)
+		}
+		oldStatus := current.Status
+		if oldStatus == StatusPending {
+			return nil
+		}
+		current.Status = StatusPending
+		if current.Attempt > 0 {
+			current.Attempt--
+		}
+		current.UpdatedAt = time.Now().UnixMilli()
+		data, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
+		idxBucket.Delete(statusKey(oldStatus, taskID))
+		if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
+			return err
+		}
+		moved = true
+		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
+	})
+	return moved, err
+}
+
 // Store 基于 bbolt 的任务持久化层。
 //
 // 修复 R2(P0) + F1(P1)：Relay 重启后内存任务全部丢失。
 // bbolt 单文件、纯 Go、单写多读，与单二进制部署契合。
 //
-// 并发：bbolt 自身支持多读单写（DB.Open 读事务可并发，写事务串行）。
-// 这里额外用写 channel 串行化业务层写请求，避免重复 Open 写事务。
+// 并发：bbolt 自身支持多读单写（读事务可并发，写事务由它自己串行），业务层的写不需要再互斥。
+// Store 这把锁只保护一件事：Close 换掉 s.db——其余方法持读锁用 s.db，Close 持写锁等它们都返回。
 type Store struct {
 	db   *bolt.DB
-	mu   sync.Mutex // 保护 Close(防并发 Close)
+	mu   sync.RWMutex // 写锁只给 Close(换掉 s.db);其余方法读锁——用 s.db 期间库不会被关,读之间不互斥
 	path string
 }
 
@@ -290,7 +352,11 @@ func OpenStore(path string) (*Store, error) {
 	return &Store{db: db, path: path}, nil
 }
 
-// Close 关闭存储。
+// Close 关闭存储:等正在进行的读写(它们持读锁)都返回,再关库;之后各方法报 ErrStoreClosed(读方法按 P2-7 回空值)。
+//
+// 2026-12-23 之前只有写方法持锁:其余方法不加锁读 s.db、这里加锁写 s.db = nil——读与写并发是数据竞争
+// (竞态检测下报),更要紧的是「检查非 nil → 这里置 nil → 调 s.db.View」会空指针 panic,而且不等正在跑的读写。
+// 写方法原来持的也是这把锁:它们的互斥由 bbolt 负责(写事务串行、Batch 自己合批),所以一律改成读锁。
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -314,8 +380,8 @@ func (s *Store) SaveTask(t StoredTask) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -337,26 +403,66 @@ func (s *Store) SaveTask(t StoredTask) error {
 	})
 }
 
+// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改——「查有没有」与「写进去」
+// 在同一个写事务里。UpdatedAt 为 0 时填当前时间;同时写状态索引(与 SaveTask 同)。
+func (s *Store) CreateTask(t StoredTask) error {
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = time.Now().UnixMilli()
+	}
+	data, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		id := []byte(t.Request.TaskID)
+		if tx.Bucket([]byte(bucketTasks)).Get(id) != nil {
+			return ErrTaskExists
+		}
+		if err := tx.Bucket([]byte(bucketTasks)).Put(id, data); err != nil {
+			return err
+		}
+		return tx.Bucket([]byte(bucketTasksByStatus)).Put(statusKey(t.Status, t.Request.TaskID), []byte{})
+	})
+}
+
+// afterReadView 测试接缝:GetTask / GetResult 的读事务结束之后调用(测试里在这里让库扩容、重新映射;生产里是 nil)。
+var afterReadView func()
+
 // GetTask 读取单个任务。
 // P2-7：db==nil 返回 nil（优雅降级）。
+//
+// 2026-12-23:解析挪进读事务里。bucket.Get 给的字节直接指向 bbolt 的内存映射,只在这次事务期间有效——
+// 此前在事务结束之后才解析,并发写入让库扩容(重新映射、旧地址被解除映射)时进程段错误退出
+// (Linux 门禁上被「同时提交 40 个电源操作」的用例撞出来一次:fatal error: fault,调用栈 json.Unmarshal ← GetTask)。
 func (s *Store) GetTask(taskID string) (*StoredTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil, nil
 	}
-	var raw []byte
+	var t StoredTask
+	found := false
 	err := s.db.View(func(tx *bolt.Tx) error {
-		raw = tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
-		return nil
+		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
+		if raw == nil {
+			return nil
+		}
+		found = true
+		return json.Unmarshal(raw, &t)
 	})
+	if afterReadView != nil {
+		afterReadView()
+	}
 	if err != nil {
 		return nil, err
 	}
-	if raw == nil {
+	if !found {
 		return nil, nil
-	}
-	var t StoredTask
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil, err
 	}
 	return &t, nil
 }
@@ -368,8 +474,8 @@ func (s *Store) SaveResult(taskID string, r proto.TaskResult) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -378,25 +484,31 @@ func (s *Store) SaveResult(taskID string, r proto.TaskResult) error {
 	})
 }
 
-// GetResult 读取任务结果。
+// GetResult 读取任务结果(解析在读事务里做,理由同 GetTask)。
 func (s *Store) GetResult(taskID string) (*proto.TaskResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil, nil
 	}
-	var raw []byte
+	var r proto.TaskResult
+	found := false
 	err := s.db.View(func(tx *bolt.Tx) error {
-		raw = tx.Bucket([]byte(bucketResults)).Get([]byte(taskID))
-		return nil
+		raw := tx.Bucket([]byte(bucketResults)).Get([]byte(taskID))
+		if raw == nil {
+			return nil
+		}
+		found = true
+		return json.Unmarshal(raw, &r)
 	})
+	if afterReadView != nil {
+		afterReadView()
+	}
 	if err != nil {
 		return nil, err
 	}
-	if raw == nil {
+	if !found {
 		return nil, nil
-	}
-	var r proto.TaskResult
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, err
 	}
 	return &r, nil
 }
@@ -406,6 +518,8 @@ func (s *Store) GetResult(taskID string) (*proto.TaskResult, error) {
 // F1 优化：走 bucketTasksByStatus 索引按前缀扫描，O(匹配数) 而非 O(全表)。
 // 原 1000 任务全表扫描 11ms → 索引扫描仅遍历匹配状态的任务。
 func (s *Store) ListTasksByStatus(statuses ...string) ([]StoredTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil, nil
 	}
@@ -436,6 +550,8 @@ func (s *Store) ListTasksByStatus(statuses ...string) ([]StoredTask, error) {
 
 // ListTasks 列出全部任务（最新在前），供审计/查询。
 func (s *Store) ListTasks(limit int) ([]StoredTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil, ErrStoreClosed
 	}
@@ -467,6 +583,8 @@ func (s *Store) ListTasks(limit int) ([]StoredTask, error) {
 // Limit 按"已收录(匹配)数"计数——与 ListTasks 的"解析成功数"上限同义,
 // 内存上界一致(Limit × sizeof(StoredTask))。
 func (s *Store) ListTasksQuery(q TaskQuery) ([]StoredTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil, ErrStoreClosed
 	}
@@ -557,6 +675,8 @@ func jsonSafePlainTask(s string) bool {
 
 // DeleteTask 删除任务（通常不用，审计保留；测试可清）。同时清理状态索引。
 func (s *Store) DeleteTask(taskID string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -576,10 +696,43 @@ func (s *Store) DeleteTask(taskID string) error {
 // ErrStoreClosed 存储已关闭。
 var ErrStoreClosed = errors.New("store closed")
 
+// ErrTaskExists CreateTask 时 task_id 已存在——新建不许覆盖(要覆盖用 SaveTask)。
+var ErrTaskExists = errors.New("task already exists")
+
 // --- H2 Cron 规则持久化 ---
 
-// SaveCronRule 保存定时任务规则。
+// ErrCronRuleExists CreateCronRule 时规则 ID 已存在——新建不许覆盖(要覆盖用 SaveCronRule)。
+var ErrCronRuleExists = errors.New("cron rule already exists")
+
+// CreateCronRule 新建定时规则:ID 已存在时返回 ErrCronRuleExists、什么都不改。
+// SaveCronRule 是无条件覆盖——调度器此前「先查再存」且两步之间没有互斥,并发的同 ID 提交会全部过查重、互相覆盖
+// (2026-12-22 实测:两个租户同时用同一个规则 ID 建规则,两个都回 201)。新建语义的入口走它。
+func (s *Store) CreateCronRule(rule CronRule) error {
+	data, err := json.Marshal(rule)
+	if err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(bucketCrons))
+		if err != nil {
+			return err
+		}
+		if bucket.Get([]byte(rule.ID)) != nil {
+			return ErrCronRuleExists
+		}
+		return bucket.Put([]byte(rule.ID), data)
+	})
+}
+
+// SaveCronRule 保存定时任务规则(无条件覆盖;新建走 CreateCronRule)。
 func (s *Store) SaveCronRule(rule CronRule) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -598,6 +751,8 @@ func (s *Store) SaveCronRule(rule CronRule) error {
 
 // DeleteCronRule 删除定时任务规则。
 func (s *Store) DeleteCronRule(ruleID string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -612,6 +767,8 @@ func (s *Store) DeleteCronRule(ruleID string) error {
 
 // LoadCronRules 加载所有定时任务规则。
 func (s *Store) LoadCronRules() []CronRule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil
 	}
@@ -664,6 +821,8 @@ type StoredOrg struct {
 
 // SaveOrg 保存组织(含配额与启停状态)。
 func (s *Store) SaveOrg(org StoredOrg) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -682,6 +841,8 @@ func (s *Store) SaveOrg(org StoredOrg) error {
 
 // DeleteOrg 删除组织。
 func (s *Store) DeleteOrg(orgID string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return ErrStoreClosed
 	}
@@ -696,6 +857,8 @@ func (s *Store) DeleteOrg(orgID string) error {
 
 // LoadOrgs 加载所有组织。
 func (s *Store) LoadOrgs() []StoredOrg {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil
 	}
@@ -727,6 +890,8 @@ const bucketAgentTenants = "agent_tenants"
 
 // AgentTenant 返回 Agent 的服务端绑定租户;未绑定返回 ok=false。
 func (s *Store) AgentTenant(agentID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil || agentID == "" {
 		return "", false
 	}
@@ -748,6 +913,8 @@ func (s *Store) AgentTenant(agentID string) (string, bool) {
 // BindAgentTenant insert-if-absent:同一事务内"查无才写",返回最终生效的租户。
 // 并发的两个不同租户首次注册同一 agentID 时,后到者拿到先到者的绑定并被拒。
 func (s *Store) BindAgentTenant(agentID, tenant string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return "", ErrStoreClosed
 	}
@@ -775,6 +942,8 @@ func (s *Store) BindAgentTenant(agentID, tenant string) (string, error) {
 
 // UnbindAgentTenant 删除绑定;返回是否存在过。
 func (s *Store) UnbindAgentTenant(agentID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return false, ErrStoreClosed
 	}
@@ -796,6 +965,8 @@ func (s *Store) UnbindAgentTenant(agentID string) (bool, error) {
 // ListAgentTenants 返回全部绑定(agentID → 租户)。
 func (s *Store) ListAgentTenants() (map[string]string, error) {
 	out := map[string]string{}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.db == nil {
 		return out, nil
 	}

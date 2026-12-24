@@ -176,7 +176,7 @@ func (d *batchDispatcher) dispatchOne(ctx context.Context, req BatchRequest, age
 	if d.dispatchFn == nil {
 		return "", fmt.Errorf("无投递函数")
 	}
-	taskID := fmt.Sprintf("batch-%s-%s-a%d-%d", req.BatchID, agentID, attempt, time.Now().UnixNano())
+	taskID := fmt.Sprintf("batch-%s-%s-a%d-%d", req.BatchID, agentID, attempt, uniqueNano())
 	task := proto.TaskRequest{
 		TaskID:  taskID,
 		Type:    req.Type,

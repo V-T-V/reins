@@ -59,9 +59,11 @@ $ProgressPreference = 'SilentlyContinue'
 # Relay 在 /install.ps1 服务时注入本机外部地址与部署专用 Token(如已配置
 # -install-token),使零参数 iex 全自动部署——地址与 Token 都无需中间传递。
 # 占位符未被替换(静态副本/直接读源码)时视为空,走交互兜底。
-$BakedServer = "__REINS_SERVER_URL__"
-$BakedRelay  = "__REINS_RELAY_URL__"
-$BakedToken  = "__REINS_TOKEN__"
+# 三个值都放在单引号字面量里(服务端把值里的单引号写两个):双引号串会展开 $…——
+# Token 含 $ 时会被换成别的值,地址里的 $(…) 会被执行。
+$BakedServer = '__REINS_SERVER_URL__'
+$BakedRelay  = '__REINS_RELAY_URL__'
+$BakedToken  = '__REINS_TOKEN__'
 if ($BakedServer -match '^__.*__$') { $BakedServer = "" }
 if ($BakedRelay  -match '^__.*__$') { $BakedRelay  = "" }
 if ($BakedToken  -match '^__.*__$') { $BakedToken  = "" }

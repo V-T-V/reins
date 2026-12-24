@@ -76,10 +76,10 @@ func TestXferTicketStoreSemantics(t *testing.T) {
 		t.Error("一次性:consume 后应拒绝")
 	}
 
-	// 过期票据 → 拒 + 清理
+	// 过期票据 → 拒 + 清理(过期 3 分钟:只早 1 秒的话,墙钟一回拨它就又「没过期」了)
 	s.Add(proto.XferTicketGrant{
 		TicketID: "t2", SecretHash: ticketSecretHash(sec),
-		Path: "p", Direction: "upload", ExpiryUnix: time.Now().Add(-time.Second).Unix(),
+		Path: "p", Direction: "upload", ExpiryUnix: time.Now().Add(-3 * time.Minute).Unix(),
 	})
 	if s.verifyConsume("t2", sec, "p", "upload", false) {
 		t.Error("过期票据应拒绝")

@@ -50,14 +50,20 @@ func (p *WorkerPool) Submit(ctx context.Context, job func()) {
 				return
 			}
 		}
-		// W3:任务 panic 隔离
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[pool] 任务 panic(已恢复): %v\n%s", r, debug.Stack())
-			}
-		}()
-		job()
+		p.run(job)
 	}()
+}
+
+// run 跑一个任务。panic 不带出这条协程(W3:任务 panic 隔离)——两条提交路径都从这里进,
+// 此前只有 Submit 带 recover,而任务实际走的是 TrySubmit:执行器里一个 panic 就带崩整个 Agent。
+// 任务自己的失败结果由 runTask 回(它把执行器的 panic 转成失败结果);这里是兜底。
+func (p *WorkerPool) run(job func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[pool] 任务 panic(已恢复): %v\n%s", r, debug.Stack())
+		}
+	}()
+	job()
 }
 
 // TrySubmit 非阻塞提交。池满立即返回 false（调用方可据此发 NACK）。
@@ -66,7 +72,7 @@ func (p *WorkerPool) TrySubmit(job func()) bool {
 	if p.slots == nil {
 		// 无限模式，直接提交
 		p.wg.Add(1)
-		go func() { defer p.wg.Done(); job() }()
+		go func() { defer p.wg.Done(); p.run(job) }()
 		return true
 	}
 	select {
@@ -75,7 +81,7 @@ func (p *WorkerPool) TrySubmit(job func()) bool {
 		go func() {
 			defer p.wg.Done()
 			defer func() { p.slots <- struct{}{} }()
-			job()
+			p.run(job)
 		}()
 		return true
 	default:

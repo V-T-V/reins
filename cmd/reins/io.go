@@ -12,9 +12,10 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/V-T-V/reins/internal/clixml"
 )
 
 // --- bufio ---
@@ -121,25 +122,7 @@ func outputJSON(v any) {
 // jsonMode 全局 flag:是否启用 JSON 输出(由 main 设置)。
 var jsonMode bool
 
-// filterCLIXML 过滤 PowerShell CLIXML 噪音输出。
-// PowerShell 在非交互模式下 stderr 会输出 #< CLIXML\n<Objs>...</Objs> 编码块,
-// 包含进度条/警告等噪音。此函数移除这些块,只保留有用文本。
+// filterCLIXML 清理 PowerShell 的 CLIXML 输出。解码在 internal/clixml——Agent(老调用方式)与 MCP 共用同一份。
 func filterCLIXML(s string) string {
-	if s == "" {
-		return s
-	}
-	// 移除 #< CLIXML 开头的块
-	if idx := strings.Index(s, "#< CLIXML"); idx >= 0 {
-		// 找 CLIXML 块结束(</Objs> 或到末尾)
-		end := strings.Index(s[idx:], "</Objs>")
-		if end >= 0 {
-			end += idx + len("</Objs>")
-			s = s[:idx] + s[end:]
-		} else {
-			s = s[:idx] // 无结束标记,截断
-		}
-	}
-	// 移除残留的 _x000D__x000A_ 编码(CR LF 的 CLIXML 编码)
-	s = strings.ReplaceAll(s, "_x000D__x000A_", "")
-	return strings.TrimSpace(s)
+	return clixml.Filter(s)
 }

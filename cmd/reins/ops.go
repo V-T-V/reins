@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -23,13 +24,17 @@ import (
 // === sysinfo 一次性系统体检 ===
 
 func cmdSysinfo(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	if agentID == "" {
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	if agentID == "" || len(a.pos) > 0 {
 		return fmt.Errorf("用法: reins sysinfo -a <agent>")
 	}
-	// 平台分派:Linux 走 sh(/proc+df 手拼同构 JSON),Windows 走 PowerShell(P1-4)
+	// 平台分派:Linux 走 sh(/proc+df 手拼同构 JSON),其余走 PowerShell(P1-4)。sh 版依赖 /proc,只认 Linux——
+	// macOS 的 Agent 没有 /proc,维持原行为(未验证)。
 	var stdout string
-	var err error
 	if isLinuxAgent(cfg, agentID) {
 		stdout, err = runOpsScript(cfg, agentID, buildSysinfoScript(true), 15)
 	} else {
@@ -109,196 +114,359 @@ func getFloat(m map[string]interface{}, k string) float64 {
 	return 0
 }
 
-// === service 服务管理 ===
+/// === service 服务管理 ===
 
 func cmdService(cfg config, args []string) error {
-	if len(args) == 0 {
+	a, err := parseArgs(&cfg, args, "-a", "--status")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) == 0 {
 		return fmt.Errorf("用法: reins service <list|start|stop|restart> -a <agent> [name]")
 	}
-	agentID := extractArg(args, "-a")
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
-	switch args[0] {
+	switch a.pos[0] {
 	case "list", "ls":
-		statusFilter := extractArg(args, "--status")
-		var stdout string
-		var err error
-		if isLinuxAgent(cfg, agentID) {
-			// systemd:unit/load/active/sub 描述
-			cmd := "systemctl list-units --type=service --all --no-pager --no-legend | awk '{print $1, $3, $4, $5}'"
-			if statusFilter != "" {
-				cmd = fmt.Sprintf("systemctl list-units --type=service --state=%s --no-pager --no-legend | awk '{print $1, $3, $4, $5}'", statusFilter)
-			}
-			stdout, err = runOpsScript(cfg, agentID, cmd, 30)
-		} else {
-			cmd := "Get-Service | Select Name,DisplayName,Status,StartType | ConvertTo-Csv -NoTypeInformation"
-			if statusFilter != "" {
-				cmd = fmt.Sprintf("Get-Service | Where Status -eq '%s' | Select Name,DisplayName,Status,StartType | ConvertTo-Csv -NoTypeInformation", statusFilter)
-			}
-			stdout, err = runOpsTask(cfg, agentID, cmd, 30)
+		status := a.Get("--status")
+		if status != "" && !isServiceStatus(status) {
+			return fmt.Errorf("--status 应是 Running / Stopped 这样的状态名,实际 %q", status)
 		}
+		stdout, err := runOpsDialect(cfg, agentID, serviceListPS(status), serviceListSh(status), 30)
 		if err != nil {
 			return err
 		}
 		fmt.Println(stdout)
 		return nil
-	case "start":
-		name := posArg(args, 1)
-		if name == "" {
-			return fmt.Errorf("用法: reins service start -a <agent> <name>")
+	case "start", "stop", "restart":
+		if len(a.pos) < 2 {
+			return fmt.Errorf("用法: reins service %s -a <agent> <name>", a.pos[0])
 		}
-		return runSvcAction(cfg, agentID, "Start-Service", "start", name)
-	case "stop":
-		name := posArg(args, 1)
-		if name == "" {
-			return fmt.Errorf("用法: reins service stop -a <agent> <name>")
+		if err := validServiceName(a.pos[1]); err != nil {
+			return err
 		}
-		return runSvcAction(cfg, agentID, "Stop-Service", "stop", name)
-	case "restart":
-		name := posArg(args, 1)
-		if name == "" {
-			return fmt.Errorf("用法: reins service restart -a <agent> <name>")
-		}
-		return runSvcAction(cfg, agentID, "Restart-Service", "restart", name)
+		return runSvcAction(cfg, agentID, a.pos[0], a.pos[1])
 	default:
-		return fmt.Errorf("未知 service 子命令: %s", args[0])
+		return fmt.Errorf("未知 service 子命令: %s", a.pos[0])
 	}
 }
 
-// runSvcAction 服务操作(双方言):psAction 为 Windows cmdlet(如 Start-Service),
-// linuxAction 为 systemctl 子命令(如 start)。
-func runSvcAction(cfg config, agentID, psAction, linuxAction, svcName string) error {
-	linux := isLinuxAgent(cfg, agentID)
-	// 先查当前状态
-	var curStatus string
-	if linux {
-		curStatus, _ = runOpsScript(cfg, agentID, fmt.Sprintf("systemctl is-active '%s'; true", svcName), 10)
-	} else {
-		curStatus, _ = runOpsTask(cfg, agentID, fmt.Sprintf("(Get-Service -Name '%s').Status", svcName), 10)
+// 服务操作在三处各自的写法:Windows 的 cmdlet、systemctl 的子命令、中文动词。
+var serviceCmdlet = map[string]string{"start": "Start-Service", "stop": "Stop-Service", "restart": "Restart-Service"}
+
+var serviceVerb = map[string]string{"start": "启动", "stop": "停止", "restart": "重启"}
+
+// serviceListPS / serviceListSh 列出服务(可按状态过滤;status 已校验只含字母)。
+func serviceListPS(status string) string {
+	if status == "" {
+		return "Get-Service | Select Name,DisplayName,Status,StartType | ConvertTo-Csv -NoTypeInformation"
 	}
-	fmt.Printf("服务 %s 当前状态: %s\n", svcName, strings.TrimSpace(curStatus))
-	// 执行操作
-	var err error
-	if linux {
-		_, err = runOpsScript(cfg, agentID, fmt.Sprintf("systemctl %s '%s' 2>&1; true", linuxAction, svcName), 20)
-	} else {
-		_, err = runOpsTask(cfg, agentID, fmt.Sprintf("%s -Name '%s'; Write-Output 'done'", psAction, svcName), 20)
+	return fmt.Sprintf("Get-Service | Where Status -eq '%s' | Select Name,DisplayName,Status,StartType | ConvertTo-Csv -NoTypeInformation", status)
+}
+
+func serviceListSh(status string) string {
+	if status == "" {
+		return "systemctl list-units --type=service --all --no-pager --no-legend | awk '{print $1, $3, $4, $5}'"
 	}
-	if err != nil {
+	return fmt.Sprintf("systemctl list-units --type=service --state=%s --no-pager --no-legend | awk '{print $1, $3, $4, $5}'", systemctlState(status))
+}
+
+// systemctlState 把状态名换成 systemctl 的写法:它只认小写的 active / inactive / failed …,
+// `--status Running`(Windows 的状态名)原样传过去是「--state=Running」,一个单元都列不出来。
+func systemctlState(status string) string {
+	switch strings.ToLower(status) {
+	case "running":
+		return "active"
+	case "stopped":
+		return "inactive"
+	}
+	return strings.ToLower(status)
+}
+
+// isASCIILetter c 是否 ASCII 字母。
+func isASCIILetter(c rune) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// isServiceStatus 状态名只允许字母(Running / stopped / failed …)——它要拼进远端命令。
+func isServiceStatus(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if !isASCIILetter(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// validServiceName 服务名以单引号字面量拼进远端命令:不许有控制字符,不许以 - 开头
+// (systemctl / PowerShell 会当成选项)。
+func validServiceName(name string) error {
+	if name == "" {
+		return fmt.Errorf("服务名不能为空")
+	}
+	if strings.HasPrefix(name, "-") {
+		return fmt.Errorf("服务名不能以 - 开头: %q", name)
+	}
+	for _, c := range name {
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("服务名里有控制字符: %q", name)
+		}
+	}
+	return nil
+}
+
+// validServiceNameFor 按目标平台的规则校验服务名。systemctl 把 * ? [ 当模式:`service stop
+// -a <agent> '*'` 会停掉所有在运行的单元,所以 Linux 上带这些字符的名字直接拒(单元名里
+// 这些字符本来要写成 \x2a 这样的转义形式)。Windows 侧不需要拒:cmdlet 的名字按字面量转义
+// (见 psLiteralName)。
+func validServiceNameFor(name string, linux bool) error {
+	if err := validServiceName(name); err != nil {
 		return err
 	}
-	// 查新状态
-	var newStatus string
-	if linux {
-		newStatus, _ = runOpsScript(cfg, agentID, fmt.Sprintf("systemctl is-active '%s'; true", svcName), 10)
-	} else {
-		newStatus, _ = runOpsTask(cfg, agentID, fmt.Sprintf("(Get-Service -Name '%s').Status", svcName), 10)
+	if linux && strings.ContainsAny(name, "*?[") {
+		return fmt.Errorf("服务名 %q 里有通配符字符:systemctl 会把它们当模式,一次操作所有匹配的单元——请写确切的服务名", name)
 	}
-	fmt.Printf("✅ 操作完成,新状态: %s\n", strings.TrimSpace(newStatus))
 	return nil
+}
+
+// psLiteralName 把服务名 / 进程名按字面量交给 -Name。Get-Service / Start-Service / Stop-Service /
+// Restart-Service / Get-Process / Stop-Process 的 -Name 都认通配符:本机实测
+// `Get-Service -Name '*'` 匹配 338 个服务、`Get-Process -Name '*'` 匹配 544 个进程,
+// `service stop -a <agent> '*'` 会停掉整台机器的服务。
+func psLiteralName(name string) string {
+	return "([WildcardPattern]::Escape(" + psQuote(name) + "))"
+}
+
+// serviceStatusPS 查服务状态。$ErrorActionPreference = 'Stop':服务不存在时任务失败,
+// 不再静默返回空。
+func serviceStatusPS(name string) string {
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; (Get-Service -Name %s).Status.ToString()`, psLiteralName(name))
+}
+
+// serviceStatusSh 输出 active / inactive / failed …。单元不存在时说明并 以非零退出。
+// is-active 对「没在运行」也返回非零,那是正常答案,所以最后一句不传播退出码。
+func serviceStatusSh(name string) string {
+	return fmt.Sprintf(`u=%s
+if ! command -v systemctl >/dev/null 2>&1; then echo "systemctl not available" >&2; exit 1; fi
+load=$(systemctl show -p LoadState --value -- "$u" 2>/dev/null)
+if [ "$load" = "not-found" ] || [ -z "$load" ]; then echo "service not found: $u" >&2; exit 1; fi
+systemctl is-active -- "$u" || true`, shQuote(name))
+}
+
+// serviceActionPS 执行操作。此前没有 $ErrorActionPreference = 'Stop':Start-Service 的
+// 非终止错误不改变退出码,后面还跟了一句 Write-Output 'done'——服务不存在也「成功」。
+func serviceActionPS(psAction, name string) string {
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; %s -Name %s`, psAction, psLiteralName(name))
+}
+
+// serviceActionSh 执行操作。此前命令后面跟了 `2>&1; true`——输出被丢掉、退出码被改成 0。
+func serviceActionSh(linuxAction, name string) string {
+	return fmt.Sprintf(`systemctl %s -- %s`, linuxAction, shQuote(name))
+}
+
+// runSvcAction 服务操作:查状态 → 操作 → 再查状态;状态没变成预期就按失败报。
+// 此前无论成败都打「✅ 操作完成」。
+func runSvcAction(cfg config, agentID, action, svcName string) error {
+	linux := isLinuxAgent(cfg, agentID)
+	if err := validServiceNameFor(svcName, linux); err != nil {
+		return err
+	}
+	status := func() (string, error) {
+		if linux {
+			return runOpsScript(cfg, agentID, serviceStatusSh(svcName), 10)
+		}
+		return runOpsTask(cfg, agentID, serviceStatusPS(svcName), 10)
+	}
+	before, err := status()
+	if err != nil {
+		return fmt.Errorf("查询服务 %s 的状态失败: %w", svcName, err)
+	}
+	fmt.Printf("服务 %s 当前状态: %s\n", svcName, strings.TrimSpace(before))
+
+	if linux {
+		_, err = runOpsScript(cfg, agentID, serviceActionSh(action, svcName), 30)
+	} else {
+		_, err = runOpsTask(cfg, agentID, serviceActionPS(serviceCmdlet[action], svcName), 30)
+	}
+	if err != nil {
+		return fmt.Errorf("%s服务 %s 失败: %w", serviceVerb[action], svcName, err)
+	}
+	after, err := status()
+	if err != nil {
+		return fmt.Errorf("操作已执行,但查询服务 %s 的新状态失败: %w", svcName, err)
+	}
+	after = strings.TrimSpace(after)
+	if !serviceReached(action, after, linux) {
+		return errTaskFailed(fmt.Sprintf("%s服务 %s 已执行,但状态是 %s(预期 %s)", serviceVerb[action], svcName, after, serviceExpect(action, linux)))
+	}
+	fmt.Printf("✅ 已%s服务 %s,当前状态: %s\n", serviceVerb[action], svcName, after)
+	return nil
+}
+
+// serviceExpect 操作之后服务应处的状态(Windows 是 Get-Service 的状态名,Linux 是 is-active 的输出)。
+func serviceExpect(action string, linux bool) string {
+	if action == "stop" {
+		if linux {
+			return "inactive"
+		}
+		return "Stopped"
+	}
+	if linux {
+		return "active"
+	}
+	return "Running"
+}
+
+// serviceReached 报告操作之后的状态是否达到预期。stop 之后 Linux 上停在 failed 也算停下了
+// (之前崩溃过的单元停止后可能仍是 failed)。
+func serviceReached(action, after string, linux bool) bool {
+	if after == serviceExpect(action, linux) {
+		return true
+	}
+	return action == "stop" && linux && after == "failed"
 }
 
 // === proc 进程管理 ===
 
 func cmdProc(cfg config, args []string) error {
-	if len(args) == 0 {
+	a, err := parseArgs(&cfg, args, "-a", "--sort", "-n")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) == 0 {
 		return fmt.Errorf("用法: reins proc <list|kill> -a <agent>")
 	}
-	agentID := extractArg(args, "-a")
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
-	switch args[0] {
+	switch a.pos[0] {
 	case "list", "ls":
-		sortBy := extractArg(args, "--sort")
+		sortBy := a.Get("--sort")
 		if sortBy == "" {
 			sortBy = "cpu"
 		}
-		n := 20
-		nStr := extractArg(args, "-n")
-		if nStr != "" {
-			fmt.Sscanf(nStr, "%d", &n)
+		if sortBy != "cpu" && sortBy != "mem" {
+			return fmt.Errorf("--sort 应是 cpu 或 mem,实际 %q", sortBy)
 		}
-		var stdout string
-		var err error
-		if isLinuxAgent(cfg, agentID) {
-			// ps:PID/名称/CPU%/MEM%/RSS(KB),按 cpu 或 rss(mem) 降序
-			sortKey := "-pcpu"
-			if sortBy == "mem" {
-				sortKey = "-rss"
-			}
-			stdout, err = runOpsScript(cfg, agentID,
-				fmt.Sprintf("ps -eo pid,comm,pcpu,pmem,rss --sort=%s | head -n %d", sortKey, n+1), 15)
-		} else {
-			sortField := "CPU"
-			if sortBy == "mem" {
-				sortField = "WS"
-			}
-			stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Get-Process | Sort %s -Desc | Select -First %d Name,Id,CPU,@{n='Mem(MB)';e={[int]($_.WS/1MB)}} | Format-Table -AutoSize | Out-String", sortField, n), 15)
+		n, err := a.posCount("-n", 20, 1, 1000)
+		if err != nil {
+			return err
 		}
+		stdout, err := runOpsDialect(cfg, agentID, procListPS(sortBy, n), procListSh(sortBy, n), 15)
 		if err != nil {
 			return err
 		}
 		fmt.Println(stdout)
 		return nil
 	case "kill":
-		target := posArg(args, 1)
-		if target == "" {
+		if len(a.pos) < 2 {
 			return fmt.Errorf("用法: reins proc kill -a <agent> <pid|name>")
 		}
-		var stdout string
-		var err error
-		if isLinuxAgent(cfg, agentID) {
-			// 数字当 PID,否则当进程名(pkill)
-			cmd := fmt.Sprintf("pkill -9 -x '%s'; echo \"killed %s\"", target, target)
-			if isAllDigit(target) {
-				cmd = fmt.Sprintf("kill -9 %s; echo \"killed pid %s\"", target, target)
-			}
-			stdout, err = runOpsScript(cfg, agentID, cmd, 10)
-		} else {
-			// 数字当 PID,否则当进程名
-			cmd := fmt.Sprintf("Stop-Process -Name '%s' -Force; Write-Output 'killed %s'", target, target)
-			if isAllDigit(target) {
-				cmd = fmt.Sprintf("Stop-Process -Id %s -Force; Write-Output 'killed pid %s'", target, target)
-			}
-			stdout, err = runOpsTask(cfg, agentID, cmd, 10)
-		}
-		if err != nil {
+		target := a.pos[1]
+		if err := validProcTarget(target); err != nil {
 			return err
 		}
-		fmt.Printf("✅ %s\n", strings.TrimSpace(stdout))
+		if usesShDialect(cfg, agentID) {
+			_, err = runOpsScript(cfg, agentID, procKillSh(target), 10)
+		} else {
+			_, err = runOpsTask(cfg, agentID, procKillPS(target), 10)
+		}
+		if err != nil {
+			return fmt.Errorf("结束进程 %s 失败: %w", target, err)
+		}
+		fmt.Printf("✅ 已结束进程 %s\n", target)
 		return nil
 	default:
-		return fmt.Errorf("未知 proc 子命令: %s", args[0])
+		return fmt.Errorf("未知 proc 子命令: %s", a.pos[0])
 	}
+}
+
+// validProcTarget 目标是 PID(全数字)或进程名(不含控制字符、不以 - 开头)。
+func validProcTarget(target string) error {
+	if target == "" {
+		return fmt.Errorf("进程 PID 或名字不能为空")
+	}
+	if isAllDigit(target) {
+		return nil
+	}
+	if strings.HasPrefix(target, "-") {
+		return fmt.Errorf("进程名不能以 - 开头: %q", target)
+	}
+	for _, c := range target {
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("进程名里有控制字符: %q", target)
+		}
+	}
+	return nil
+}
+
+// procListPS / procListSh 列出占 CPU 或内存最多的 n 个进程。
+func procListPS(sortBy string, n int) string {
+	sortField := "CPU"
+	if sortBy == "mem" {
+		sortField = "WS"
+	}
+	return fmt.Sprintf("Get-Process | Sort-Object %s -Descending | Select-Object -First %d Name,Id,CPU,@{n='Mem(MB)';e={[int]($_.WS/1MB)}} | Format-Table -AutoSize | Out-String", sortField, n)
+}
+
+func procListSh(sortBy string, n int) string {
+	sortKey := "-pcpu"
+	if sortBy == "mem" {
+		sortKey = "-rss"
+	}
+	return fmt.Sprintf("ps -eo pid,comm,pcpu,pmem,rss --sort=%s | head -n %d", sortKey, n+1)
+}
+
+// procKillPS / procKillSh 结束进程。出错即非零退出——此前命令后面自己 echo 了一句
+// 「killed …」,进程不存在时也照打。
+func procKillPS(target string) string {
+	if isAllDigit(target) {
+		return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; Stop-Process -Id %s -Force`, target)
+	}
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'; Stop-Process -Name %s -Force`, psLiteralName(target))
+}
+
+func procKillSh(target string) string {
+	if isAllDigit(target) {
+		return fmt.Sprintf(`kill -9 %s`, target)
+	}
+	// pkill -x 按正则匹配:'a.b' 不转义会连 axb 一起结束。名字放进单引号字面量交给 echo
+	// (放双引号里的话,$ 与反引号会被 shell 展开)。pkill 没匹配到进程时退出码 1 且什么也不说:补一句说明
+	return fmt.Sprintf(`pkill -9 -x -- %s || { echo "no process named:" %s >&2; exit 1; }`, shQuote(regexp.QuoteMeta(target)), shQuote(target))
 }
 
 // === power 电源操作 ===
 
+// cmdPower 电源操作。--delay 修前只认 --delay=N 一种写法:`--delay 60` 被整个忽略——本机实测请求体里
+// delay=0,「延迟 60 秒关机」成了立刻关机;写错的值(--delay abc / -5)也照样下发。
 func cmdPower(cfg config, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("用法: reins power <shutdown|restart|sleep|lock> -a <agent>")
+	a, err := parseArgsSpec(&cfg, args, argSpec{value: []string{"-a", "--delay"}, bool: []string{"--force", "--yes", "-y"}})
+	if err != nil {
+		return err
 	}
-	agentID := extractArg(args, "-a")
+	if len(a.pos) == 0 {
+		return fmt.Errorf("用法: reins power <shutdown|restart|sleep|lock> -a <agent> [--delay 秒] [--force] [--yes]")
+	}
+	if len(a.pos) > 1 {
+		return fmt.Errorf("power 只接一个位置参数(操作),多余的是: %s", strings.Join(a.pos[1:], " "))
+	}
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
-	force := false
-	yes := false
-	delay := 0
-	for _, a := range args {
-		if a == "--force" {
-			force = true
-		}
-		if a == "--yes" || a == "-y" {
-			yes = true
-		}
-		if strings.HasPrefix(a, "--delay=") {
-			fmt.Sscanf(strings.TrimPrefix(a, "--delay="), "%d", &delay)
-		}
+	force := a.Has("--force")
+	yes := a.Has("--yes") || a.Has("-y")
+	delay, err := a.posCount("--delay", 0, 0, 86400)
+	if err != nil {
+		return err
 	}
-	op := args[0]
+	op := a.pos[0]
 	switch op {
 	case "shutdown", "restart", "sleep", "lock":
 	default:
@@ -344,22 +512,31 @@ func cmdPower(cfg config, args []string) error {
 
 // === monitor 流式监测 ===
 
+// cmdMonitor 流式监测。--interval / --duration 修前是 fmt.Sscanf:写错了(--interval abc)悄悄用默认值,
+// 0 和负数原样交给 Agent。
 func cmdMonitor(cfg config, args []string) error {
-	if len(args) == 0 {
+	a, err := parseArgs(&cfg, args, "-a", "--interval", "--duration")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) == 0 {
 		return fmt.Errorf("用法: reins monitor <top|cpu|mem|disk|net|gpu|svc> -a <agent> [--interval 3] [--duration 60]")
 	}
-	subCmd := args[0]
-	agentID := extractArg(args, "-a")
+	if len(a.pos) > 1 {
+		return fmt.Errorf("monitor 只接一个位置参数(子命令),多余的是: %s", strings.Join(a.pos[1:], " "))
+	}
+	subCmd := a.pos[0]
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
-	interval := 3
-	duration := 60
-	if v := extractArg(args, "--interval"); v != "" {
-		fmt.Sscanf(v, "%d", &interval)
+	interval, err := a.posCount("--interval", 3, 1, 3600)
+	if err != nil {
+		return err
 	}
-	if v := extractArg(args, "--duration"); v != "" {
-		fmt.Sscanf(v, "%d", &duration)
+	duration, err := a.posCount("--duration", 60, 1, 86400)
+	if err != nil {
+		return err
 	}
 
 	// 子命令映射到采集 metrics
@@ -386,7 +563,7 @@ func cmdMonitor(cfg config, args []string) error {
 	}
 
 	// 下发 monitor 任务(--no-wait,不等终态)
-	taskID := "monitor-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "monitor-" + fmt.Sprint(uniqueNano())
 	payload, _ := json.Marshal(proto.MonitorTask{
 		Interval: interval,
 		Duration: duration,
@@ -651,62 +828,10 @@ func formatInt(n int64) string {
 }
 
 // === 辅助 ===
+// (runOpsTask / runOpsScript / runOpsDialect 在 agentplat.go)
 
-// runOpsTask 下发 powershell 命令并等待结果,返回 stdout。
-func runOpsTask(cfg config, agentID, cmd string, timeout int) (string, error) {
-	if agentID == "" {
-		return "", fmt.Errorf("-a <agent_id> 必填")
-	}
-	payload, _ := json.Marshal(struct {
-		Command string `json:"command"`
-	}{Command: cmd})
-	taskID := "ops-" + fmt.Sprint(time.Now().UnixNano())
-	body := struct {
-		TaskID  string          `json:"task_id"`
-		Type    string          `json:"type"`
-		AgentID string          `json:"agent_id"`
-		Payload json.RawMessage `json:"payload"`
-		Timeout int             `json:"timeout"`
-	}{
-		TaskID: taskID, Type: "powershell", AgentID: agentID,
-		Payload: payload, Timeout: timeout,
-	}
-	var resp struct {
-		TaskID string `json:"task_id"`
-		Status string `json:"status"`
-	}
-	if err := apiPost(cfg, "/api/tasks", body, &resp); err != nil {
-		return "", err
-	}
-	// 轮询等结果
-	for i := 0; i < timeout+10; i++ {
-		var r struct {
-			Task *struct {
-				Status string `json:"status"`
-			} `json:"task"`
-			Result *struct {
-				Stdout  string `json:"stdout"`
-				Success bool   `json:"success"`
-				Error   string `json:"error"`
-			} `json:"result"`
-		}
-		if err := apiGet(cfg, "/api/tasks/"+taskID, &r); err == nil && r.Task != nil {
-			if r.Task.Status == proto.StatusCompleted || r.Task.Status == proto.StatusFailed {
-				if r.Result != nil {
-					if !r.Result.Success {
-						return "", fmt.Errorf("%s", r.Result.Error)
-					}
-					return r.Result.Stdout, nil
-				}
-				return "", nil
-			}
-		}
-		time.Sleep(time.Second)
-	}
-	return "", fmt.Errorf("任务超时")
-}
-
-// posArg 取位置参数(args[n],跳过 - 开头的)。
+// posArg 取位置参数(args[n],跳过 - 开头的)。旧口径:flag 的值也算位置参数——只剩还没迁到
+// parseArgs 的命令在用,新代码别用。
 func posArg(args []string, n int) string {
 	count := 0
 	for _, a := range args {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,76 +30,31 @@ import (
 	"time"
 )
 
-// remoteFileSize 查远端文件大小(下发 powershell)。
+// remoteFileSize 查远端文件大小(按目标 Agent 的平台选 PowerShell / sh 方言,见 chunked_remote.go)。
+// 修前只发 powershell 任务:Linux Agent 上从来查不到,main 里 `err == nil` 的判断让分片下载悄悄不发生;
+// 路径原样拼进单引号、绝对路径也被 Join-Path $ws、Test-Path 用位置参数(路径带方括号的文件查不到);
+// 任务失败只报「无法解析文件大小」。文件不存在时返回 errRemoteNotFound。
 func remoteFileSize(cfg config, agentID, remotePath string) (int64, error) {
-	cmd := fmt.Sprintf(`%s
-$f = Join-Path $ws '%s'
-if (Test-Path $f) { (Get-Item $f).Length } else { Write-Output 'NOTFOUND' }
-`, fmt.Sprintf(workspaceProbePS, remotePath), remotePath)
-	taskID := fmt.Sprintf("stat-%d", time.Now().UnixNano())
-	body := map[string]any{
-		"task_id":  taskID,
-		"agent_id": agentID,
-		"type":     "powershell",
-		"payload":  map[string]string{"command": cmd},
-	}
-	if err := apiPost(cfg, "/api/tasks", body, nil); err != nil {
-		return 0, err
-	}
-	result, err := waitTaskResult(cfg, taskID, 30)
+	stdout, err := runOpsDialect(cfg, agentID, chunkStatPS(remotePath), chunkStatSh(remotePath), 30)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("查远端文件大小失败: %w", err)
 	}
-	stdout, _ := result["stdout"].(string)
-	for _, line := range splitLines(stdout) {
-		if line == "NOTFOUND" {
-			return 0, fmt.Errorf("远端文件不存在")
-		}
-		var sz int64
-		if _, err := fmt.Sscanf(line, "%d", &sz); err == nil && sz > 0 {
-			return sz, nil
-		}
-	}
-	return 0, fmt.Errorf("无法解析文件大小: %s", stdout)
+	return parseRemoteSize(stdout)
 }
 
-// remoteFileSHA256 查远端文件 SHA256(下发 powershell)。
+// remoteFileSHA256 查远端文件 SHA256(按目标 Agent 的平台选方言)。文件不存在时返回 errRemoteNotFound。
 func remoteFileSHA256(cfg config, agentID, remotePath string) (string, error) {
-	cmd := fmt.Sprintf(`%s
-$f = Join-Path $ws '%s'
-if (Test-Path $f) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() } else { Write-Output 'NOTFOUND' }
-`, fmt.Sprintf(workspaceProbePS, remotePath), remotePath)
-	taskID := fmt.Sprintf("sha-%d", time.Now().UnixNano())
-	body := map[string]any{
-		"task_id":  taskID,
-		"agent_id": agentID,
-		"type":     "powershell",
-		"payload":  map[string]string{"command": cmd},
-	}
-	if err := apiPost(cfg, "/api/tasks", body, nil); err != nil {
-		return "", err
-	}
-	result, err := waitTaskResult(cfg, taskID, 120)
+	stdout, err := runOpsDialect(cfg, agentID, chunkShaPS(remotePath), chunkShaSh(remotePath), 120)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("查远端文件 SHA256 失败: %w", err)
 	}
-	stdout, _ := result["stdout"].(string)
-	for _, line := range splitLines(stdout) {
-		if line == "NOTFOUND" {
-			return "", fmt.Errorf("远端文件不存在")
-		}
-		// SHA256 是 64 位十六进制
-		if len(line) == 64 {
-			return line, nil
-		}
-	}
-	return "", fmt.Errorf("无法解析 SHA256: %s", stdout)
+	return parseRemoteSHA(stdout)
 }
 
 // fileDownloadChunked 分片下载大文件。
 //
 // 流程:
-//  1. 查远端文件大小 + SHA256(powershell 任务)
+//  1. 查远端 SHA256(按平台选方言;大小已知不用查)
 //  2. 检查本地已存在的 .ftpartNN(断点续传)
 //  3. 并发下载每片(offset/limit → /api/transfer/download)
 //  4. 本地合并 + SHA256 校验
@@ -120,10 +76,13 @@ func fileDownloadChunked(cfg config, agentID, remotePath, localPath string, tota
 	// 1. 查远端 SHA256(用于最终校验,大小已知不用查)
 	fmt.Printf("   查询远端 SHA256...\n")
 	remoteSHA, err := remoteFileSHA256(cfg, agentID, remotePath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "   ⚠️ 查询 SHA256 失败(继续,跳过校验): %v\n", err)
-		remoteSHA = ""
-	} else {
+	switch {
+	case errors.Is(err, errRemoteNotFound):
+		// 大小查得到、哈希查不到:文件在两次查询之间没了——直接报,别去下一堆注定失败的分片
+		return fmt.Errorf("远端文件不存在: %s", remotePath)
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "   ⚠️ 查询 SHA256 失败,下载完成后不做整文件校验: %v\n", err)
+	default:
 		fmt.Printf("   远端 SHA256: %s\n", remoteSHA)
 	}
 
@@ -334,7 +293,7 @@ func downloadSingleChunk(cfg config, agentID, remotePath, partFile string, off, 
 			return nil
 		}
 	}
-	transferID := fmt.Sprintf("dl-%d-chunk%d", time.Now().UnixNano(), idx)
+	transferID := fmt.Sprintf("dl-%d-chunk%d", uniqueNano(), idx)
 	q := url.Values{}
 	q.Set("agent_id", agentID)
 	q.Set("path", remotePath)

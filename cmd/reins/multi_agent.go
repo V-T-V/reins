@@ -1,8 +1,11 @@
-// CLI deploy batch / health-check / inventory / history — 多 Agent 运维扩展(F1-F4)。
+// CLI health-check / inventory / history — 多 Agent 运维扩展(F2-F4)。
+//
+// deploy batch 不在这里:它在帮助和 README 里写着,却从来没有接进 cmdDeploy——现在是如实的
+// 「尚未实现」(deploy.go)。按标签批量部署要做的话,得按 deploy run 的步骤语义(upload / exec / script /
+// retry / 规则 ack)对每个 Agent 各跑一遍,不是把每步当 PowerShell 命令发。
 //
 // 用法:
 //
-//	reins deploy batch <playbook.json> --tag env=prod       多 Agent 并行部署
 //	reins health-check [--tag env=prod] [--schedule "*/5 * * * *"]  健康巡检
 //	reins inventory [--format csv|json]                      Agent 清单导出
 //	reins history [--agent <id>] [--status failed] [-n 100]  历史趋势统计
@@ -14,106 +17,19 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
-	"time"
 )
-
-// === F1: deploy batch 多 Agent 并行部署 ===
-
-func cmdDeployBatch(cfg config, args []string) error {
-	playbookPath := posArg(args, 0)
-	tag := extractArg(args, "--tag")
-	if playbookPath == "" || tag == "" {
-		return fmt.Errorf("用法: reins deploy batch <playbook.json> --tag <tag>")
-	}
-
-	// 加载 playbook
-	pb, err := loadPlaybook(playbookPath)
-	if err != nil {
-		return err
-	}
-
-	// 查找匹配 Agent
-	var resp struct {
-		Agents []struct {
-			AgentID string            `json:"agent_id"`
-			Tags    map[string]string `json:"tags"`
-		} `json:"agents"`
-	}
-	if err := apiGet(cfg, "/api/agents", &resp); err != nil {
-		return err
-	}
-	var agentIDs []string
-	for _, a := range resp.Agents {
-		if matchTag(a.Tags, tag) {
-			agentIDs = append(agentIDs, a.AgentID)
-		}
-	}
-	if len(agentIDs) == 0 {
-		return fmt.Errorf("无匹配 tag=%s 的在线 Agent", tag)
-	}
-
-	fmt.Printf("🚀 批量部署: %s → %d 个 Agent\n\n", pb.Name, len(agentIDs))
-
-	// 并行部署
-	type deployResult struct {
-		AgentID string
-		Success bool
-		Error   string
-		Steps   int
-		Time    time.Duration
-	}
-	results := make([]deployResult, len(agentIDs))
-	var wg sync.WaitGroup
-	for i, aid := range agentIDs {
-		wg.Add(1)
-		go func(idx int, agentID string) {
-			defer wg.Done()
-			start := time.Now()
-			// 修改 playbook 的 target 为当前 Agent
-			pbCopy := *pb
-			pbCopy.Target = agentID
-			// 串行执行 steps
-			stepOK := 0
-			for _, step := range pbCopy.Steps {
-				cmd := substituteVars(step.Cmd, map[string]string{})
-				_, err := runOpsTask(cfg, agentID, cmd, 60)
-				if err != nil {
-					results[idx] = deployResult{AgentID: agentID, Success: false, Error: err.Error(), Steps: stepOK, Time: time.Since(start)}
-					return
-				}
-				stepOK++
-			}
-			results[idx] = deployResult{AgentID: agentID, Success: true, Steps: stepOK, Time: time.Since(start)}
-		}(i, aid)
-	}
-	wg.Wait()
-
-	// 汇总
-	success := 0
-	failed := 0
-	for _, r := range results {
-		status := "✅"
-		if !r.Success {
-			status = "❌"
-			failed++
-		} else {
-			success++
-		}
-		fmt.Printf("%s %s (%d 步, %v)\n", status, r.AgentID, r.Steps, r.Time.Round(time.Second))
-		if r.Error != "" {
-			fmt.Printf("   错误: %s\n", r.Error)
-		}
-	}
-	fmt.Printf("\n汇总: ✅ %d 成功 | ❌ %d 失败\n", success, failed)
-	return nil
-}
 
 // === F2: health-check 健康巡检 ===
 
 func cmdHealthCheck(cfg config, args []string) error {
-	tag := extractArg(args, "--tag")
-	schedule := extractArg(args, "--schedule")
+	a, err := parseArgs(&cfg, args, "--tag", "--schedule")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("health-check 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	tag, schedule := a.Get("--tag"), a.Get("--schedule")
 
 	// 如果指定了 --schedule,创建 cron 规则
 	if schedule != "" {
@@ -122,6 +38,7 @@ func cmdHealthCheck(cfg config, args []string) error {
 		var resp struct {
 			Agents []struct {
 				AgentID string            `json:"agent_id"`
+				OS      string            `json:"os"`
 				Tags    map[string]string `json:"tags"`
 			} `json:"agents"`
 		}
@@ -129,8 +46,14 @@ func cmdHealthCheck(cfg config, args []string) error {
 			return err
 		}
 		count := 0
-		for _, a := range resp.Agents {
-			if tag != "" && !matchTag(a.Tags, tag) {
+		failed := 0
+		for _, ag := range resp.Agents {
+			if tag != "" && !matchTag(ag.Tags, tag) {
+				continue
+			}
+			// 巡检脚本是 PowerShell:只在 Windows 的 Agent 上建规则,其余平台如实跳过
+			if ag.OS != "" && !strings.HasPrefix(ag.OS, "windows") {
+				fmt.Fprintf(os.Stderr, "⏭ %s 跳过:巡检脚本只支持 Windows Agent(平台 %s)\n", ag.AgentID, ag.OS)
 				continue
 			}
 			// 创建巡检 cron
@@ -139,33 +62,52 @@ func cmdHealthCheck(cfg config, args []string) error {
 			cronBody := cronRuleCLI{
 				CronExpr: schedule,
 				TaskType: "powershell",
-				AgentID:  a.AgentID,
+				AgentID:  ag.AgentID,
 				Payload:  payload,
 				Timeout:  30,
 			}
 			var created cronRuleCLI
 			if err := apiPost(cfg, "/api/crons", cronBody, &created); err != nil {
-				fmt.Fprintf(os.Stderr, "⚠️ %s 创建巡检规则失败: %v\n", a.AgentID, err)
+				fmt.Fprintf(os.Stderr, "⚠️ %s 创建巡检规则失败: %v\n", ag.AgentID, err)
+				failed++
 				continue
 			}
-			fmt.Printf("✅ %s 巡检已创建 (cron=%s, id=%s)\n", a.AgentID, schedule, created.ID)
+			fmt.Printf("✅ %s 巡检已创建 (cron=%s, id=%s)\n", ag.AgentID, schedule, created.ID)
 			count++
 		}
 		fmt.Printf("\n共创建 %d 个巡检规则\n", count)
+		if failed > 0 {
+			return errTaskFailed(fmt.Sprintf("%d 个 Agent 的巡检规则创建失败", failed))
+		}
 		return nil
 	}
 
-	// 一次性巡检(复用 diagnose)
+	// 一次性巡检(复用 diagnose;连接参数已经写回 cfg,只把过滤条件传下去)
+	diagArgs := []string{}
+	if tag != "" {
+		diagArgs = append(diagArgs, "--tag", tag)
+	}
 	fmt.Println("🏥 健康巡检(一次性)")
-	return cmdDiagnose(cfg, args)
+	return cmdDiagnose(cfg, diagArgs)
 }
 
 // === F3: inventory 清单导出 ===
 
 func cmdInventory(cfg config, args []string) error {
-	format := extractArg(args, "--format")
+	a, err := parseArgs(&cfg, args, "--format")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("inventory 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	// 修前 --format 写错了悄悄按 json 输出
+	format := a.Get("--format")
 	if format == "" {
 		format = "json"
+	}
+	if format != "json" && format != "csv" {
+		return fmt.Errorf("--format 只支持 json / csv,实际 %q", format)
 	}
 
 	var resp struct {
@@ -208,12 +150,20 @@ func cmdInventory(cfg config, args []string) error {
 
 // === F4: history 历史趋势统计 ===
 
+// cmdHistory 历史趋势统计。-n 修前是 fmt.Sscanf:`-n abc` 悄悄用 100,`-n -1` / `-n 0` 原样拼进查询
+// (本机实测 `/api/tasks?limit=-1`)。
 func cmdHistory(cfg config, args []string) error {
-	agentFilter := extractArg(args, "--agent")
-	statusFilter := extractArg(args, "--status")
-	limit := 100
-	if l := extractArg(args, "-n"); l != "" {
-		fmt.Sscanf(l, "%d", &limit)
+	a, err := parseArgs(&cfg, args, "--agent", "--status", "-n")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("history 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	agentFilter, statusFilter := a.Get("--agent"), a.Get("--status")
+	limit, err := a.posCount("-n", 100, 1, 1000)
+	if err != nil {
+		return err
 	}
 
 	var resp struct {

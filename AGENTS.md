@@ -9,7 +9,7 @@ Go 实现的**企业级零信任远程访问平台**(v5.0.0)——通过反向 W
 ```
 CLI (38 命令)  ──HTTP/SSE──►  Relay 中继服务器  ◄──反向WS长连接──  Agent (Windows 服务)
 Web UI (内嵌)                  (40 API 端点)                        ├ powershell   PowerShell -EncodedCommand
-SDK (Go client)                ├ bbolt/Redis 持久化                  ├ script       脚本执行(BOM)
+SDK (Go client)                ├ bbolt 持久化                        ├ script       脚本执行(BOM)
                                ├ Prometheus /metrics + pprof          ├ file         文件传输(SHA256)
                                ├ mTLS + CA + CRL                      ├ screenshot   PrintWindow 截图
                                ├ RBAC 多租户(admin/op/viewer)         ├ browse       chromedp 浏览器自动化
@@ -34,10 +34,10 @@ SDK (Go client)                ├ bbolt/Redis 持久化                  ├ sc
 
 ### 做 / 不做
 
-**做**:远程任务执行、穿透 NAT、文件传输、端口转发、部署编排、自更新、系统监控、服务/进程/电源管理、审计防篡改、RBAC 多租户、Secret 管理、Session 录屏、水平扩展(Redis+Pub/Sub)、SDK。
+**做**:远程任务执行、穿透 NAT、文件传输、端口转发、部署编排、自更新、系统监控、服务/进程/电源管理、审计防篡改、RBAC 多租户、Secret 管理、Session 录屏、SDK。
 
 **不做(明确假设)**:
-- 单 Relay 为默认(水平扩展需 Redis 共享状态,已预留 TaskStore interface)
+- 单 Relay 为默认,也是目前唯一的形态(水平扩展需 Redis 共享状态:TaskStore interface 已预留,Redis 后端与事件联邦没有实现)
 - Agent 默认 Windows(Linux 预留,部分执行器跨平台)
 - 命令策略默认黑名单 best-effort(可绕过);可选 allow-only 白名单(Relay -policy-allow / Agent policy_allow,交集语义黑名单兜底)
 - 传输 Complete 终态帧 at-least-once(resultQueue 补发);progress/终端输出 best-effort(录屏兜底)
@@ -47,17 +47,17 @@ SDK (Go client)                ├ bbolt/Redis 持久化                  ├ sc
 - **G1**:Agent 注册为 Windows 服务,开机自启、崩溃自恢复(OnFailure=restart),经反向 WS 上线到 Relay。
 - **G2**:CLI/Web 下发任务 → Relay 路由 → Agent 执行 → 结果实时回流(SSE/轮询)。
 - **G3**:9 类任务执行器 + 51 CLI 命令 + 42 API 端点,覆盖诊断/执行/传输/部署/配置/监控/管理/守护/安全。
-- **G4**:水平扩展就绪(TaskStore interface + Redis 后端 + Pub/Sub 事件联邦 + Agent 多 Relay 故障切换)。
+- **G4**:水平扩展——只有 TaskStore interface 与 Agent 的备用 Relay 列表;Redis 后端与事件联邦的草稿在 v4.2(2026-07-31)删掉了,没有实现。
 - **G5**(v4.3.3):批量任务分发(一对多/聚合/重试/进度跟踪)+ 多租户组织/角色策略/配额 + 审计 SIEM 导出。
 - **G6**(v4.5.0→v4.6.0):批量任务编排 DAG——`internal/dagflow` 调度核心(依赖建模+并发上限+失败级联跳过+ContinueOnError 软依赖,纯逻辑零依赖、确定性可测);v4.6.0 接入 relay 编排端点(POST /api/dag 提交/GET 列表与逐节点状态快照,策略逐节点校验+审计+TTL 注册表)与 CLI(`reins dag apply/list/status`),节点执行体复用既有任务投递链路(store 持久化+WS dispatch+终态轮询)。
 - **成功标准**:231 Go 文件 / 42K 行 / 496 测试 + 22 基准 / 端到端全路径验证通过(rounds 1-10 + 2026-09-03 rules 门禁冒烟 + 2026-09-14 webhook/tls_watcher/智能调度负载收口)。
 
 ## 架构假设(4 项显式假设)
 
-1. **单 Relay 默认**:多 Relay 需 Redis 共享状态(Store/Registry/EventBus 三层抽象化已就绪)。
+1. **单 Relay 默认**:多 Relay 需 Redis 共享状态(Store 有接口;Registry / EventBus 还是进程内的)。
 2. **Agent 主动外连**:Relay 不主动连 Agent,Agent 反向 WS。端口转发隧道复用此连接。
 3. **PowerShell 为 Windows 核心执行器**:-EncodedCommand(UTF16LE),命令策略黑名单 + Agent 侧二次校验。
-4. **bbolt 单文件为默认持久化**:Redis 后端可选(TaskStore interface 切换)。
+4. **bbolt 单文件为默认持久化**:Redis 后端没有实现(TaskStore interface 是留口)。
 
 ## 项目结构(v5.0.0)
 
@@ -68,7 +68,6 @@ reins/
 │   ├── router.go       # REST 路由(42 端点)
 │   ├── store.go        # bbolt TaskStore + TaskStore interface + CAS/ReapToPending
 │   ├── memstore.go     # 内存版 TaskStore(mock/测试/轻量部署)
-│   ├── redis_store.go  # Redis 版 TaskStore(水平扩展)
 │   ├── batchdispatch.go # 批量任务分发(一对多/聚合/重试/进度跟踪)[round 8]
 │   ├── tenant.go       # 多租户组织/角色策略/配额/隔离过滤 [round 7]
 │   ├── reaper.go       # 超时任务回收
@@ -84,7 +83,6 @@ reins/
 │   ├── scheduler_smart.go # 智能调度(负载均衡)
 │   ├── scriptlib.go    # 脚本库(远端脚本存储)
 │   ├── tunnel.go       # 隧道透传(端口转发)
-│   ├── event_federation.go # Redis Pub/Sub 事件联邦
 │   ├── logging.go      # slog 结构化日志
 │   ├── metrics.go      # Prometheus /metrics + pprof
 │   ├── tls_watcher.go  # TLS 证书过期检测
@@ -138,18 +136,50 @@ reins/
 └── Makefile            # 世界级构建系统(15 targets)
 ```
 
-## 指标(v5.0.0,2026-11-24 租户隔离加固口径刷新)
+## 指标(v5.0.0,2026-12-21 口径刷新)
 
-> v5.0.0 已于 2026-11-30 发布(tag `v5.0.0` → f17bfde;Release 含 22 个包 + SBOM,校验用 `checksums.txt`)。v4.9.2 → v5.0.0 之间的各轮(2026-11-13 UI 打磨+打包分发+发布纪律 / 11-14 性能优化轮 / 11-16 死码收口 / 11-17 F5 批 C+verify 技能 / 11-18 债务收口 / 11-24 与 11-29 租户隔离两轮加固 / 11-29 MCP 镜像)账目见 CHANGELOG.md 的 `[v5.0.0]` 节;发版当天的收尾(发版脚本两处缺陷、goreleaser 配置迁移)见其上的 `[未发布]` 节。
+> v5.0.0 已于 2026-11-30 发布(tag `v5.0.0` → f17bfde;Release 含 22 个包 + SBOM,校验用 `checksums.txt`)。v4.9.2 → v5.0.0 之间的各轮(2026-11-13 UI 打磨+打包分发+发布纪律 / 11-14 性能优化轮 / 11-16 死码收口 / 11-17 F5 批 C+verify 技能 / 11-18 债务收口 / 11-24 与 11-29 租户隔离两轮加固 / 11-29 MCP 镜像)账目见 CHANGELOG.md 的 `[v5.0.0]` 节;发版当天的收尾(发版脚本两处缺陷、goreleaser 配置迁移)见其上的 `[未发布]` 节。发版后的各轮(2026-12-01 ~ 12-16):PR #10 Coveralls 徽章;PR #12 `reins-mcp` tools/list 的 `required:null` 修复(测试 641 → 642,见 `[未发布]`);PR #13 README/落地页 Star 转化位;PR #14 ~ #15 英文落地页在根路径、中文迁 `/zh/`、窄屏表格横滚;PR #16 控制台实录 GIF(v5.0.0 二进制、回环演示、去标识)+「当前权限下的机器」章上移到首屏之后,README 双语顶部嵌同一张图。落地页与 README 里的每条控制台表述都要能在 `relay/web/app.js` 里找到实现——2026-12-16 重写时修掉了旧草稿三处不实表述(「一键重跑」「页内一键核对链」都不存在;多凭据列表里裸 secret 启动即拒,全局 admin 必须写 `:admin:secret`)。
 >
 > ⚠ **镜像包是私有的(2026-11-30 实测)**:Release 工作流会把 `ghcr.io/v-t-v/reins-relay` / `reins-agent` 推到 ghcr.io,但这两个 package 的可见性是 Private——匿名读清单 403(对照:公开 package 匿名 200),`docker pull` 需要登录且有读权限。对外文案不要写「docker pull ghcr.io/v-t-v/…」;要公开须所有者在 GitHub Packages 设置里改可见性,`deploy/helm/reins/values.yaml` 的默认镜像(`ghcr.io/qiushichang/…:2.2.0`)更是早已失效。
+>
+> **第三轮加固(2026-12-17 ~ 18,未随版发布)**:对 v5.0.0 之后没有深审过的面做的缺陷清查——Agent、CLI、Go SDK、Relay 鉴权链之外的模块、Web 控制台、安装脚本;每一条都先红后绿,测试 642 → 720,账目见 CHANGELOG 最上面的 `[未发布] — 2026-12-18` 节。要点:控制台结果里的图片字段可在管理员浏览器执行脚本(真浏览器实测)、SSE 重连后终端 / 传输监听器丢失、Agent 注册的自报字段不收敛、`/install.ps1` 把请求 Host 头烘焙进双引号串、含 `$` 的部署 Token 被展开、上传摘要畸形让 Agent panic 并锁死路径、过大的 `.part` 被当成已完成、路径策略不解析上级目录的符号链接 / junction、定时任务新建即禁用 + 跨租户同 ID 覆盖、`reins events` 被短 task_id 弄崩、`config set` 任务失败照样报成功并把 UTF-8 配置按 ANSI 回写、SDK `StreamExec` 在流提前结束时 100% CPU 空转。遗留(见「下一步」):`'%s'` 直拼的远端命令已全部收掉(分片传输在第四轮第四批、net / find / config 在第三批、service / proc / logs / sync / snapshot / watch 在第二批;`deploy_init` / `rescue` 里还有两处 PowerShell 路径)、控制台 CSP、MCP / proto / Agent 控制面没有深审。
+
+> **第四轮(2026-12-21,未随版发布)**:从 `reins logs tail`「名为实时、实际轮询」查起——**执行器把 `ProgressFunc` 整个丢掉**,流式端点 / SDK `StreamExec` / CLI `task stream` / 控制台这条「实时输出」链路上从来没有输出走过。现在 powershell / script 任务的 stdout 在执行期间按块上报(`task_progress` 的 `step=stdout`,约定值 `proto.StepStdout`),CLI 原样打印、控制台执行中的卡片有实时输出框;`logs tail` 改走流式端点。沿途修掉几个既有缺陷:超时的命令在 Windows 上一律被记成「exit exit status 1」(Job 对象总是先杀到,`Wait` 报的是 ExitError)、失败的命令看不到原因(CLIXML 块被整个删掉 / 控制台原样显示整块 XML)、Ctrl+C 之后远端命令一直跑到超时、`--filter` 拼进远端命令即注入、审计日志关闭与并发 `Log` 的数据竞争(CI 的 `-race` 报出)。测试 720 → 765,账目见 CHANGELOG `[未发布] — 2026-12-21 实时输出` 节。
+>
+> **第四轮第二批(2026-12-21 ~ 22,未随版发布)**:CLI 的运维命令(service / proc / logs / sync / snapshot / watch / tag,以及 net / find / config 的参数解析)。最要紧的一条:**PowerShell 的 `-Name` 认通配符**——`Get-Service / Start-Service / Stop-Service / Get-Process / Stop-Process` 都按模式匹配,本机实测 `'*'` 匹配 338 个服务、544 个进程,`reins service stop -a <agent> '*'` 会停掉整台机器的服务、`proc kill '*'` 会结束所有能结束的进程;现在名字按字面量交给 cmdlet(`psLiteralName`),Linux 上 systemctl 的通配符直接拒、`pkill / pgrep -x` 按正则转义。其余:各命令手写的参数解析把 flag 的值当成位置参数(`service start -a <agent> <name>` 取到的服务名是 agent id),统一走 `parseArgs`;任务 ID 用裸的 `UnixNano()` 在 Windows 上背靠背会撞(200 个里 56 个,Relay 回 409),全仓改走 `uniqueNano()`;`service start / stop / restart`、`proc kill`、`sync`、`logs read` 无论成败都报成功,现在失败如实报告并按约定给退出码;Linux Agent 上 `logs read / list / search` 从没工作过(发的是 powershell 任务),`watch add` 只会建 PowerShell 规则,`snapshot take` 只打印不保存——都改成按目标平台双方言;`watch check` 把名字原样拼进远端命令;`tag add / remove` 此前只是让 Agent 回显一句「已更新」,现在如实报「改不了」。端到端在真实的 Windows Agent(46 项)与 WSL 里的真实 Linux Agent(62 项,systemd,脚本经 dash)上各跑一遍,后者又逮到两个:Linux 快照的进程列表不稳定(采集脚本自己的管道被数进去)、Agent 路径黑名单按子串匹配误伤 `~/bin` 这类路径;还查出一个口径问题没动——`allow_all_roots` 的默认值不生效(见「下一步」)。测试 765 → 815,账目见 CHANGELOG `[未发布] — 2026-12-21 运维命令` 节。
+>
+> **第四轮第三批(2026-12-22,未随版发布)**:CLI 里最后三组还把用户输入原样拼进远端命令的命令——`net`(主机 / 端口 / 状态)、`find`(目录 / 路径 / 模式)、`config get / backup / diff`(路径)。现在下发前校验(主机名只认 ASCII 字母、数字和 `. - _ [ ] % :`、不以 `-` 开头;端口 1 ~ 65535;`--state` 白名单),路径按字面量(PowerShell `-LiteralPath` + 单引号写两个,sh 单引号字面量 + `--`),按目标平台双方言,要查的东西不存在是任务失败(退出码 2)而不是一段空输出。做的过程中量出来一条 Windows PowerShell 的行为:**路径里有方括号时,`Get-Item` / `Resolve-Path` / `Get-FileHash` / `Copy-Item` 对不存在的目标不报错**(退出码 0、`$?` 为真;`Get-Content` / `Get-ChildItem` / `Select-String` 照常报错;`Test-Path -LiteralPath` 判断正确)——已经上线的 `config backup` 因此会对不存在的文件显示「✅ 已备份」而什么都没备份;现在存在性一律用 `Test-Path -LiteralPath` 显式判断。`net check` 的 IPv6 通了(修前 `[::1]:端口` 被拒;Windows 侧 `TcpClient` 的构造函数决定地址族——`Connect('::1', 端口)` 是把地址当主机名解析;Linux 侧 bash 的 `/dev/tcp` 要写不带括号的 `::1`)。端到端在真实的 Windows Agent(35 项)与 WSL 里的真实 Linux Agent(37 项)上各跑一遍。测试 815 → 831,账目见 CHANGELOG `[未发布] — 2026-12-22 net / find / config` 节。
+>
+> **第四轮第四批(2026-12-22,未随版发布)**:`file upload / download` 超过 50MB 时的分片传输——查已传分片、合并、查大小、查哈希四件远端操作全是 powershell 任务,**Linux Agent 上 50MB 以上的文件传不了**:对真实 Linux Agent 实测,60MB 的文件 6 片全传上去之后合并任务被 Relay 拒收,这个错被当成可重试、整文件重传两轮后放弃;下载方向的查大小失败后一声不响退回整文件下载,分片下载与 SHA256 校验在 Linux 上从来不会发生。现在四件操作都有 sh 版(`cmd/reins/chunked_remote.go`),按目标平台选方言;路径按字面量、`Test-Path -LiteralPath`;查大小 / 查哈希对绝对路径不再 `Join-Path $ws`(2026-09-16 漏的);合并失败分三类——远端 `MERGE_FAIL` 与 Relay 拒收是结构性失败、不重试,网络 / 超时才重试;合并先写 `.merging` 再改名顶替;平台查不到时分片上传一开始就停。sh 版算 SHA256 有哪个工具用哪个(`sha256sum` / `shasum` / `openssl`——macOS 默认没有 `sha256sum`)。端到端在真实的 Windows Agent(`reins-agent.exe`,当前目录不是 workspace,15 项)与 WSL 里的真实 Linux Agent(18 项)上各用 60MB 的文件把分片上传、断点续传、分片下载跑一遍。测试 831 → 844,账目见 CHANGELOG `[未发布] — 2026-12-22 分片传输` 节。
+>
+> **第四轮第五批(2026-12-22,未随版发布)**:CLI 里其余命令的旧参数解析——exec、power、monitor、sysinfo、update、diagnose / compare / group、inventory / health-check / history、tag、rescue、deploy、workflow alert 与 file 的参数入口全部换到 `parseArgs`(前四批换完了运维命令、net / find / config、分片传输)。最要紧的三条:**`exec --parallel -1` 是 panic、`--parallel 0` 是死锁**;**`power shutdown --delay 60` 的空格写法被整个忽略**——本机抓包请求体里 `delay=0`,「延迟 60 秒关机」成了立刻关机;`alert add --gt "90); calc;"` 把阈值原样拼进巡检的 PowerShell 命令。顺着真机端到端还查出四件不属于参数解析的事:`deploy batch` 在帮助和 README 里写着、却从来没有接进命令分发(半成品已删,现在如实报「尚未实现」);只写 `target_tag` 的 playbook 校验放行、到第一步才失败(现在校验就拦下);`update rollback` 什么都没回滚却显示成功(现在如实报错);rescue 的两段脚本与 CLI 不管远端成没成功都退出码 0(现在脚本核对服务状态、CLI 按结果给退出码,脚本在本机用桩真的跑过,修前的脚本原文作对照)。另外:`exec -c` 现在按每个 Agent 的平台选任务类型(Linux / macOS 的 Agent 不再被一律拒绝)、Relay 回 403 是退出码 5(help 里写的「策略拦截」此前只在文件传输被拒时出现)、通用的 sh 命令(结束进程 / 建目录 / tail / 改配置 / 脚本语言推断)放宽到所有非 Windows 的已知平台。端到端在真实的 Windows Agent(55 项;电源操作 Agent 故意不带授权标签——Relay 一律拒绝,本机不可能真的关机;rescue 脚本真的执行 `sc.exe`,跑前先确认本机没有那个服务)与 WSL 里的真实 Linux Agent(51 项)上各跑一遍。测试 844 → 869,账目见 CHANGELOG `[未发布] — 2026-12-22 其余命令的旧参数解析` 节。
+>
+> **第五轮第一批(2026-12-22,未随版发布)**:对象从 CLI 换到 Go SDK(`client` 包)与 MCP 服务器 `reins-mcp`。最要紧的一条:SDK 的 `RunCommand` / `StreamCommand` / `Sysinfo` 只会发 powershell 任务——真实 Linux Agent 上 Relay 直接回 400,SDK 与 MCP 的 `reins_run_command` 对非 Windows 的机器完全不可用(工具说明里却写着「Linux 走 sh」);现在按目标 Agent 的平台选任务类型(Windows 与平台未知的维持 powershell,其余发 sh 脚本),`Sysinfo` 在非 Windows 上是一段 POSIX sh、字段与 Windows 版相同。其余:任务 / 上传的 ID 是 `sdk-<纳秒戳>`(Windows 上 200 个并发只有 12 个不同的 ID——现在带递增序号)、下载的 transfer_id 写死成 `dl-compress`(并发下载互相顶掉通道)、所有错误只有一句「HTTP 403」(现在带 Relay 的原因)、`Secrets().Delete` 不看 HTTP 状态、任务被取消要等超时窗口走完才报「任务超时」、上传 / 下载 / 版本二进制的流被 http 客户端的 60 秒总超时掐断(连读 body 也算)、上传不带大小与校验和、`SubscribeEvents` 单行上限 256KB(大结果的 `task_result` 事件整条流悄悄断掉)、MCP 的工具参数不校验(`limit: 100000` 把整份任务历史倒给 AI)、处理器 panic 冲垮 stdio 循环、stdin 超过 8MB 的行静默退出码 0。端到端在真实的 Windows Agent(MCP 走 stdio JSON-RPC,SDK 走仓库外的探针程序;36 项;Agent 不带 `power_allowed` 标签——电源操作 Relay 一律拒绝)与 WSL 里的真实 Linux Agent(34 项)上各跑一遍;修前同一套脚本分别是 16 过 / 17 不过、11 过 / 20 不过。端到端还顺带取证了一条 **Relay 调度的既有缺陷**:Agent 工作池满之后回退 pending 的任务没人补投(第五轮第二批已修)。测试 869 → 900,账目见 CHANGELOG `[未发布] — 2026-12-22 Go SDK 与 MCP 服务器` 节。
+>
+> **第五轮第二批(2026-12-22,未随版发布)**:Relay 调度——上一批端到端顺带取证的那条缺陷。最要紧的一条:**Agent 工作池满(`max_concurrent_tasks`,默认 4)之后回退 pending 的任务没人补投**——补投只发生在 Agent 重连的时候;真实 Relay + 真实 Agent 实测(Windows 与 WSL Linux 一致):60 个并发下发,52 / 48 个一直卡在 pending 直到调用方超时,4 个 8 秒长任务加 1 个短任务、短任务卡 78 秒后超时。现在 Relay 给每台 Agent 记一份「被拒」状态(`relay/backlog.go`):Agent 每结束一个任务就补投一个,没有结束信号时按退避探测(1 秒起、翻倍、封顶 30 秒),重连照旧全量补投。同一块里修掉的:每次投递 Attempt 记两次(上限 5 实际只允许 3 次)、下发之后的回写盖掉先到的 ACK / NACK / result、拒收烧投递次数(新 `NackToPending`)、在途计数只增不减(`SelectBestAgent` 被历史累计带偏;结果 / 拒收 / 取消三条路径都减、只在状态转换成功时减)、并发投递同一条任务时后到的回 502。做的时候自己引入、审读 diff 时发现又修掉的三处(各有一条红用例):过不了租户闸的任务挡住后面的、两条补投抢同一条任务时输掉的凭据被白扔、补投时帧写不出去还接着往下写。端到端在真实的 Windows Agent 与 WSL 里的真实 Linux Agent 上各 12 项,修前同一套脚本都是 6 过 / 6 不过。测试 900 → 930,账目见 CHANGELOG `[未发布] — 2026-12-22 Relay 调度` 节。
+>
+> **第五轮第三批(2026-12-22 ~ 23,未随版发布)**:任务 ID——上一批在基线日志里看到「一个任务 ID 被下发了 58 次」。最要紧的一条:**同一个 `task_id` 并发重复提交会互相覆盖**——查重是「先 `GetTask`、再 `SaveTask`」,两步之间没有互斥,`SaveTask` 无条件覆盖(用例:8 个并发全部回 202,任务列表里只剩最后一份;两个租户各给自己的 Agent 提交同一个 ID 也是两个都成功)。现在存储层有 `CreateTask`(bbolt / 内存:同一个写事务里「不存在才建」),普通 / 流式两个端点撞上回 409。**Relay 与 CLI 自己生成的 ID 撞号**:电源操作 / 脚本库运行 / 更新 / 批量的任务 ID 是「前缀 + 裸纳秒戳」(Windows 上同时提交 40 个电源操作只剩 18 条)、cron 任务的 ID 精确到秒(同一秒两次触发互相覆盖)、`randSuffix` 取的是时钟位——现在共用 `internal/uniq`(进程内严格递增的纳秒戳),这些入口的落盘也走 `CreateTask`(撞号是报错,不是覆盖)。顺着「拿时钟当 ID / 名字」把全仓再扫一遍又修掉同类:cron 规则的自动 ID 是毫秒戳、新建规则查重与落盘不原子(两个租户并发同一个规则 ID,两个都 201、同一规则到点触发两遍 → `CreateCronRule` + 持锁)、`task run` 的任务 ID 是毫秒戳(第四轮漏了这一处)、批量 / DAG 作业 ID / shell 会话 ID / 兜底 `transfer_id` 是裸纳秒戳;更新仓库的自动版本号、CLI 的自动快照名精确到秒、撞了静默覆盖(→ 撞名换序号 + 排它创建;显式版本号 / 显式 `--name` 同名覆盖不变)。★收尾时门禁在 Linux 上撞出一个既有的崩溃(不是本批改出来的,自 7-22 引入 bbolt 持久化起就在,v4.8.0 / v4.9.2 / v5.0.0 都含):`Store.GetTask` / `GetResult` 在读事务结束之后才解析指向 bbolt 内存映射的字节,并发写入让库扩容时进程段错误退出 → 解析挪进事务。测试 930 → 963,变异守护 44 处,账目见 CHANGELOG `[未发布] — 2026-12-23 任务 ID` 节。
+>
+> **第五轮第四批(2026-12-23,未随版发布)**:任务存储关闭——上一批写存储用例时在竞态检测下撞上过一次。最要紧的一条:**关库与并发读写是数据竞争,而且关库不等正在进行的读写**——`Store` 里只有 4 个写方法与 `Close` 持同一把互斥锁,其余 20 个方法不加锁读 `s.db`,`Close` 持锁把它置成 nil(竞态检测下 20 个方法各报一次;「检查非 nil → 被置成 nil → 调 `s.db.View`」会空指针 panic;库在读写进行中被关掉)。现在锁换成读写锁:除了 `Close`,每个方法在用 `s.db` 的整个期间持读锁,`Close` 持写锁等它们都返回再关库;写方法之间不再在 `Store` 这一层排队(互斥由 bbolt 负责)。用例 3 条:24 个公开操作每个单独一轮与关库并发(竞态检测下看)、关库等正在进行的读取(接缝,哪个平台都能跑)、关闭后的行为锁定。测试 963 → 966,变异守护 7 处(Linux `-race` 全杀;靠接缝的 2 处 Windows 上也杀),账目见 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节。
+>
+> **第五轮第五批(2026-12-23,未随版发布)**:传输与隧道的通道登记表——文件传输与端口转发隧道的等待 / 数据通道按调用方给的 `transfer_id` / `tunnel_id` 无条件登记。最要紧的几条:**进行中的 ID 被同 ID 的后到请求顶掉**(下载进行中再上传同一个 ID:上传回 200「成功」,下载等到超时)、**隧道开头的数据被丢**(Relay 到控制台开始轮询才登记数据通道,Agent 回 ready 之后才登记会话——SSH 横幅 / 第一个请求就这么没了)、**Agent 断线后下载 / 轮询挂到 30 分钟超时,回 ready 之前断线时上传 / 下载空指针 panic**。现在:登记前先占位(进行中 409)、开隧道时就登记数据通道、轮询接已有会话(并发 409 / 不存在 404)、处理函数看结束信号并回 502;Agent 先登记再回 ready、重复 ID 拒绝;CLI `tunnel open` 被 Relay 拒绝时打印 Relay 的原因。隧道的会话由此改成从开隧道留到隧道关闭,配了三条保障(轮询流断开到下一条接上之间帧先攒着、没人在读时缓冲满了丢帧且等着的帧在轮询流走了时被叫醒、60 秒没有轮询流自动关并通知 Agent)——★注意「没人读的隧道把 Agent 连接挡住」是**这个新生命周期带来的风险**,不是修前的缺陷(修前轮询处理函数退出时即清通道、帧是静默丢的;收尾时实测纠正过一次写错的说法)。用例 24 条:真 Relay + 真 WebSocket + 假 Agent(能把一次传输停在「进行中」)加三条直接调的单元用例。测试 966 → 990,变异守护 32 处(Windows 与 Linux 全杀),账目见 CHANGELOG `[未发布] — 2026-12-23 传输与隧道的通道登记表` 节。
+>
+> **第五轮第六批(2026-12-23,未随版发布)**:Agent 控制面——任务从工作池到回结果、收循环里没隔 panic 的信令、数据面连接、交互式 shell 会话。最要紧的几条:**执行器里一个 panic 带崩整个 Agent 进程**(任务跑在 `TrySubmit` 起的协程里,只有 `Submit` 带 recover:这台机器上全部会话 / 传输 / 隧道一起断,任务没有结果)、**Relay 推来一条不带载荷的 `xfer_ticket` 就能带崩 Agent**(日志里对票据 ID 定长切片,这一支也没隔 panic)、**shell 会话进程退出时最后一段输出会丢**(`cmd.Wait()` 一返回就发 Exit,不等读协程送完;CLI 的 `reins shell` 收到 Exit 就退出)。现在:panic 转成这条任务的失败结果照常回、池加兜底、panic 的失败不进幂等缓存;票据三支信令隔 panic、字段不全不入库;先读完再 Wait、再发 Exit;同一个会话 ID 已在用就拒绝(此前直接覆盖,旧 shell 进程成了孤儿),会话 ID 只认一套安全字符(它直接拼成录屏文件名);数据面连接的写协程绑自己的 ctx(此前每断一次漏一个)、重连退避与主连接同款复位;任务取消句柄按条摘(同一任务 ID 的两段执行重叠时后一段此前取消不了);`lastInput` 读写同锁。用例 11 条:两条「会不会带崩」在子进程里跑,shell 会话起本机真实进程。测试 990 → 1001,变异守护 35 处(Windows 与 Linux 全杀;其中 1 处要在竞态检测下才看得出),账目见 CHANGELOG `[未发布] — 2026-12-23 Agent 控制面` 节。
+>
+> **第五轮第七批(2026-12-23,未随版发布)**:PowerShell 反馈面——所有者问「大模型对 Windows PowerShell 不熟,有何解法」,先把模型实际拿到的东西量了一遍(58 个探针脚本 + 29 个边角脚本在新老两种调用方式下对拍)。最要紧的几条:**MCP 的 `reins_run_command` 成功时只回 stdout**(非终止错误不改变退出码,写错的命令在模型眼里是「成功」)、**SDK 与 MCP 拿到的 stderr 是一坨 CLIXML**(只有 CLI 一份解码;`RunCommand` 失败时的错误文本是 `exit 127: exit exit status 127; #< CLIXML`)、**报错位置的行列号算的是整段命令、回显的是 Agent 的前缀**、**语法错误只有一句消息、没有行列号**。现在:Agent 的内联命令改走 stdin——命令行上只有一段固定的包装脚本,它用目标机自己的解析器先过语法(有错就带着行列号、ErrorId 与一行按 ErrorId 配的提示退出,不执行),报错位置相对用户脚本,stderr 是纯文本,脚本不再受命令行长度限制、也不在进程命令行里露出来;受约束语言模式的机器和顶层写了 `return` / `break` / `continue` 的脚本走老方式(前者靠一行带一次性随机串的标记回落,脚本不会被跑两遍);36 类脚本新老两种方式的退出码逐条对拍一致。三个入口共用 `internal/clixml` 的解码,SDK 加 `RunCommandFull` / `CommandFailureError`,MCP 成功时带 `exit_code` / `stderr` / 提醒并在工具说明里写明目标是 5.1。速查表 `docs/powershell-notes.md`(每条实测过,15 条钉在 `TestPowerShellDialectFacts`)。顺带照出既有测试里的一个隐患:`executors` 里两条「策略会拦截」的用例把 `Stop-Service -Name WinDefend -Force` 和 `Format-Volume -DriveLetter C` **真的交给 PowerShell 执行**(前者默认策略里没有规则,一直是测试机上的 Defender 在拦)→ 默认策略加两条规则(停 / 改 Defender 的服务、`Set-MpPreference -Disable… $true`;32 → 34 条,Relay 与 Agent 共用),五条用例改成登记「只记录、不执行」的执行器。用例 32 条。测试 1001 → 1033,变异守护 108 处(104 处杀死;存活的 4 处逐条定性为等价或本机验不了;都在 Windows 上跑),账目见 CHANGELOG `[未发布] — 2026-12-23 PowerShell 反馈面` 节。★这一批的 Linux 门禁没在本地跑(开发机 WSL 卡死,见「已知坑位」),以 PR 的 CI 为准。
+>
+> **第五轮第八批(2026-12-24,未随版发布)**:Agent 配置与服务控制——两个只读子代理交上来的候选清单(未经核对)里挑 Agent 这一面的逐条核实,先取红再修。**配置里的时长写法**:注释一直推荐 `"1h"` / `"30m"`,`time.Duration` 只读整数,照着写就是崩溃循环 → 现在两种都认(存回仍是整数)。**服务模式不校验配置**:`heartbeat: 15` 的人以为是 15 秒、实际 15 纳秒 → 把会闯祸的两项收回安全范围并大声记日志(install / run 仍是配错就拒绝启动)。**服务管理命令写死 `reins-agent`** → 从配置里读。**mTLS 注册的四处**:URL 非法时空指针 panic、请求没有自己的超时、CA 解析不出证书也报成功、服务模式注册失败后永远不重试(断电后 Agent 比 Relay 先起来就永远离线)→ 逐条修。**结果队列的「失败 10 次放弃」是死代码**(计数加在副本上)→ 现在真的会丢队首。**故障切换改写配置里的 `relay_url`、TunnelReady 回调是无锁的全局变量**(后者拿 CI 的竞态检测器取的红)→ 各自加锁、配置不再变。顺带 `saveConfig` 改原子写。测试 1033 → 1044(agent 106 → 117;新增 16、删 5 条只测了测试辅助方法的),账目见 CHANGELOG `[未发布] — 2026-12-24 Agent 配置与服务控制` 节。
+>
+> **第五轮第九批(2026-12-24,未随版发布)**:自更新与看门狗——上一批清单里剩下的逐条核实,先取红再修;头一条是安全问题。**持有 update 权限的操作员能把 Agent 的凭证引到自己的服务器**:Relay 拼 download 模式的下载地址时取操作员请求里的 `Host` / `X-Forwarded-Host`(没配 `-external-url` 的话),Agent 拿到地址就带着 `Authorization: Bearer <token>` 去取 → Relay 改按这个 Agent 自己连进来用的地址拼(拼不出可信地址就降级内联),Agent 只从 `relay_url` 指的那个 Relay 取、凭证只发给同源的地址。**自动更新与推送式更新共用一个暂存文件、而自动更新的下载不在锁内**(取红时推送式更新报「SHA256 计算失败: 找不到 .auto」)→ 下载与应用整段占 `updateMu`。**看门狗查不到从服务的状态也救援、也回滚**(服务名对不上 / SCM 没应答 → 三轮后把好好的从 Agent 换成上一版)→ 查不到什么都不做。**回滚 / 落位失败时现役二进制不还回去**(看门狗那处直接返回;健康回滚与落位失败只试一次改名、不看结果,任务结果照样写「已回滚」)→ 改名不行就按字节拷回去,结果照实说。**`slave-state.json` 的计数从来不对** → 累加。顺带:`.bak` 走原子写、`atomicWriteFile` 改名前落盘、下载 512MB 上限。测试 1044 → 1064(agent 117 → 134、relay 397 → 400),变异守护 22 处(全杀;其中 1 处首轮存活——用例只钉住了「报错」,没钉住「读够上限就停」,加强后杀)。★v4.8.0 ~ v5.0.0 都有这条凭证外引的链路,建议尽快出补丁版。账目见 CHANGELOG `[未发布] — 2026-12-24 自更新与看门狗` 节。
+>
+> **第五轮第十批(2026-12-24,未随版发布)**:文件传输会话与「对负载敏感」的断言——**`HandleInit` 对同一个 transferID 无条件覆盖**:旧会话的文件句柄没人关、它占着的路径要到重连才清(旧会话收尾时放的是新会话登记的路径) → 会话还在就拒绝(查与占在同一段锁里,被拒的 init 不留占位)。**对负载敏感的断言**(子代理点了 10 条):`GOMAXPROCS=1` / `=2` 下合计约 1000 遍,没有一条红,没复现的不改;只把「结果一到就睡 300ms 再断言没补投」的两处改成先等结果处理完再留送达时间(改前改后对同一个变异体都是红的)。测试 1064 → 1067(agent 134 → 137)。账目见 CHANGELOG `[未发布] — 2026-12-24 文件传输会话` 节。
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 269 |
-| 代码行 | 33,700+(非测试 .go,`wc -l`,2026-11-24 实测;此前的 50,800+ 基准无法复现,不再沿用) |
+| Go 文件 | 369 |
+| 代码行 | 39,700+(非测试 .go,`wc -l`,2026-12-24 实测;同日早些时候的 39,500+、39,200+、12-23 的 38,600+、同日早些时候的 38,100+、12-22 的 37,800+、37,300+、36,800+、36,700+、2026-12-21 的 36,200+、2026-12-18 的 34,900+ 是旧口径) |
 | Go 包 | 7 核心包(relay/agent/cmd/client/proto/console/executors) |
-| 测试用例 | 641(函数口径,门禁/徽章同源;运行口径 636 PASS + 1 既有 SKIP=非 Windows 守卫——2026-11-30 实测) |
+| 测试用例 | 1067(函数口径,门禁/徽章同源;运行口径 Windows 1054 PASS + 4 SKIP、Linux 1027 PASS + 24 SKIP〔PowerShell 依赖 / 要 /proc 的用例〕——Windows 2026-12-24 实测;Linux 这一批是按对账规则推算的,WSL 卡住没实测,以 CI 为准) |
 | 基准测试 | 35 |
 | CLI 命令 | 50+ |
 | API 端点 | 40+ |
@@ -171,52 +201,54 @@ reins/
 | **relay** 批量分发 | 95% | 一对多 + 聚合 + 指数退避重试 + 实时进度 + REST 异步端点(POST /api/batch + SSE 进度) [round 8+2026-08-18] | ✅ |
 | **relay** DAG 编排 | 95% | POST /api/dag 提交(Validate+逐节点策略校验)+ GET 列表/逐节点状态快照;节点=agent_id/tag 扇出投递+终态轮询;失败级联跳过对下游零投递 [v4.6.0] | ✅ |
 | **relay** 多租户 | 90% | 组织/角色策略/配额/隔离过滤 + bbolt 持久化(tenants bucket,重启恢复) + authorize 接入 OrgEnabled fail-closed [2026-08-18] | ✅ |
-| **relay** 安全层 | 90% | mTLS + 内置 CA + CRL + 命令策略黑名单(离线缓存路径同拦,P1-7[2026-09-14]) + Secret 管理 | ✅ |
+| **relay** 安全层 | 90% | mTLS + 内置 CA + CRL + 命令策略黑名单(离线缓存路径同拦,P1-7[2026-09-14]) + Secret 管理 + 注册自报字段收敛(能力白名单 / 去控制字符 / 直连地址形态)+ 定时规则落库前校验(ID / 表达式 / 重复 409)[2026-12-18] | ✅ |
 | **relay** 审计 | 95% | hash chain 防篡改 + 异步落盘 + SIEM 导出 [round 6] | ✅ |
-| **relay** 水平扩展 | 70% | TaskStore interface + Redis + Pub/Sub 联邦;多 Relay 故障切换 | 🟡 生产验证待补 |
-| **agent** 执行器 | 90% | 9 类任务(PS/script/file/screenshot/browse/guiclick/update/power/monitor) | ✅ |
+| **relay** 水平扩展 | 10% | 只有 TaskStore interface 与 Agent 的备用 Relay 列表;Redis 后端 / 事件联邦没有实现(草稿在 v4.2 删除) | ⚪ 没有实现 |
+| **agent** 执行器 | 90% | 9 类任务(PS/script/file/screenshot/browse/guiclick/update/power/monitor);路径策略先解析「已存在的最近一级上级目录」再查黑 / 白名单(上级目录是符号链接 / junction 时新文件不再落到允许根之外)[2026-12-18];powershell / script 的 stdout 按块实时外送(旁路:结果字节不变、`Write` 里不外送、待送封顶 64KB 丢最旧、收尾有 2 秒预算),超时 / 取消按 ctx 如实报告(此前 Windows 上一律是「exit exit status 1」)[2026-12-21] | ✅ |
 | **agent** 连接管理 | 95% | 反向 WS + 断线重连 + 心跳 + 主从双 Agent + 死连接 watchdog(S1)+ 孤儿分片 sweep(S3)+ **自动更新轮询**(auto_update/download_url,复用健康回滚安全网)[2026-09-17] | ✅ |
-| **agent** 文件传输 | 95% | 并发分片 + 断点续传 + path 互斥(R1)+ 已满快路径(R2)+ 流式低内存(R3)+ 能力协商(S4)+ per-chunk SHA256 收完即校验(损坏当场删 .part 拒绝)[2026-09-13] + **内网直连监听**(xfer_listen/自签 TLS/票据一次性+data_token/悬空会话 2min 清扫)[2026-09-16] | ✅ |
-| **agent** Linux | 85% | script lang=sh + monitor /proc + CLI 命令族平台方言化全覆盖(logs/sysinfo/service/proc/net/find/config/diagnose/compare/sync/watch/snapshot/tag,双方言一次直达;workflow/playbook/exec 为用户内容型)+ 三平台编译门禁(P1-4 七步);Linux 实机验证已做(2026-10-27 WSL2/Ubuntu 24.04 全链路:agent list 显 linux/amd64 且 caps 正确裁剪/script lang=sh 实跑/sysinfo /proc 方言;改进项已修:v4.9.1 task run 按 agent os 自动选 lang+新增 -lang flag) | ✅ |
-| **cmd** CLI | 90% | 51 命令 + 流式 + TUI + 退出码体系 | ✅ |
-| **client** SDK | 88% | 45+ 方法 + Update 服务(List/Latest/Push/DownloadStream)+Version() [2026-10-23] + 流式 + 工具发现 | ✅ |
+| **agent** 文件传输 | 95% | 并发分片 + 断点续传 + path 互斥(R1)+ 已满快路径(R2)+ 流式低内存(R3)+ 能力协商(S4)+ per-chunk SHA256 收完即校验(损坏当场删 .part 拒绝)[2026-09-13] + **内网直连监听**(xfer_listen/自签 TLS/票据一次性+data_token/悬空会话 2min 清扫)[2026-09-16] + 畸形摘要不 panic(失败后路径与会话释放)、比声明大的 .part 丢弃重传、Relay 入口校验 `?sha256=`[2026-12-18] | ✅ |
+| **agent** Linux | 85% | script lang=sh + monitor /proc + CLI 运维命令按目标平台双方言(logs / service / proc / sync / snapshot / watch——2026-12-21 之前「方言化全覆盖」的说法不实:`logs read / list / search` 发的是 powershell 任务、`watch add` 只会建 PowerShell 规则、快照的表头被算成服务;net / find / config / sysinfo / diagnose / compare 只迁了参数解析,拼串未收;workflow / playbook / exec 为用户内容型)+ 三平台编译门禁(P1-4 七步);Linux 真实 Agent 端到端(WSL2/Ubuntu 24.04,systemd,脚本经 dash):端到端 62 项全过;更早的全链路验证 2026-10-27(agent list 显 linux/amd64 且 caps 正确裁剪/script lang=sh 实跑/sysinfo /proc 方言;改进项已修:v4.9.1 task run 按 agent os 自动选 lang+新增 -lang flag) | ✅ |
+| **cmd** CLI | 90% | 51 命令 + 流式(`task stream` 原样实时打印 stdout,`logs tail` 走流式端点、`--filter` 在 CLI 侧按行过滤、Ctrl+C 取消远端任务)+ TUI + 退出码体系;运维命令(service / proc / logs / sync / snapshot / watch / tag 与 net / find / config)的参数解析统一 `parseArgs`、按目标平台双方言、失败如实报告并按约定给退出码、服务名 / 进程名按字面量匹配[2026-12-21];其余命令(exec / deploy / diagnose / multi_agent / rescue / update / power / monitor / file / sysinfo)仍是旧解析 | ✅ |
+| **client** SDK | 88% | 45+ 方法 + Update 服务(List/Latest/Push/DownloadStream)+Version() [2026-10-23] + 流式(`StreamExec` 收得到 stdout 块:step=`proto.StepStdout`)+ 工具发现 | ✅ |
 | **proto** 协议 | 95% | Envelope + 30 消息 + 二进制帧 + tunnel | ✅ |
-| **console** Web | 80% | 反向代理 + 内嵌前端 + 实时事件 | 🟡 |
-| **executors** | 90% | 8 执行器实现 + 跨平台 | ✅ |
+| **console** Web | 80% | 反向代理 + 内嵌前端 + 实时事件;动态插值全转义、图片只放行内嵌位图、监听器随 SSE 重连重挂(`relay/testdata/console_harness.js` 守着)[2026-12-18];执行中的卡片有实时输出框(只留最后 32K 字符、自动滚到底),结果与实时输出里的 CLIXML 块解码成报错文本[2026-12-21];没有 CSP、index.html 仍有静态内联事件处理器 | 🟡 |
+| **executors** | 90% | 8 执行器实现 + 跨平台;PowerShell / script 的 stdout 分块外送(`stdoutTee`)[2026-12-21];PowerShell 内联命令走 stdin + 包装脚本(语法预检与提示、受约束语言模式回落、顶层 return 走老方式)[2026-12-23] | ✅ |
 | **internal/dagflow** | 95% | DAG 编排核心(Validate 图校验+Run 并发上限调度+失败级联+软依赖,串行模式启动序列完全确定) | ✅ v4.6.0 已接 relay 编排端点+CLI dag 子命令 |
 
 **安全假设(显式)**:
-- 单 Relay 为默认(水平扩展需 Redis 共享状态,接口已就绪)。
+- 单 Relay 为默认(水平扩展需 Redis 共享状态:接口已留,实现没有)。
 - Agent 默认 Windows(Linux 预留,部分执行器跨平台)。
 - 命令策略默认黑名单 best-effort(可绕过);可选 allow-only 白名单(Relay -policy-allow / Agent policy_allow,交集语义黑名单兜底)。
 - 传输 Complete 终态帧 at-least-once(resultQueue 补发);progress/终端输出 best-effort(录屏兜底)。
 
 ---
 
-## 测试覆盖(v5.0.0,2026-11-24 复测)
+## 测试覆盖(v5.0.0,2026-12-21 复测)
 
-641 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 14 包全绿 = 636 PASS + 1 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫,既有)——函数口径与运行口径的差 = 平台构建标签孪生文件(`//go:build linux` 的 monitor_procfs 3 函数、`!windows` 的 job_unix 孪生)+TestMain 助手行。按包分布与重点验证场景:
+1067 测试函数(grep `^func Test` 全仓口径,check-docs 门禁与 README 徽章同源)+ 35 基准;运行口径 `go test ./... -count=1` 16 包全绿——Windows 1054 PASS + 4 SKIP(`TestScriptNonWindowsGuard` 非 Windows 守卫、`TestSnapshotShDoesNotListItsOwnPipeline` 与 `TestChunkWorkspaceProbeShFollowsParentChain`〔要 /proc,仅 Linux〕、`TestSDKSysinfoShScriptRunsOnThisHost`〔要真实的 /proc,仅非 Windows;MSYS 的 /proc 是模拟的〕),Linux 1027 PASS + 24 SKIP(executors 的 7 个 PowerShell / ps1 依赖用例〔既有〕+ 第五轮第七批的 17 条要真 `powershell.exe` 的用例;★第七 ~ 十批的 Linux 数是按同一套规则推算的——开发机 WSL 卡死,没在本地实测,以 PR 的 CI〔ubuntu、`go test -race`〕全绿为准)。函数口径与运行口径的差 = 平台构建标签孪生文件 + TestMain 助手行 − 3 个 fuzz 目标(`FuzzParseBinaryFrame` / `FuzzParseTunnelFrame` / `FuzzEnvelopeDecode` 以种子语料当普通用例跑,`^func Test` 数不到)。Windows 上不编译 11 个(`//go:build linux` monitor_procfs 3、`!windows` job_unix 2 + exitresult_unix 2 + stream_unix 1 + policy_deny_unix 1 + logs_tail_real_unix 2),Linux 上不编译 18 个(job_windows 2、exitresult_windows 2、stream_windows 1、config_set_windows 1、logs_tail_real_windows 2、ops_ps_real_windows 2、snapshot_windows 1、remote_quoting_windows 3、bracket_paths_windows 1、chunked_remote_windows 2、rescue_scripts_windows 1):Windows 1067 − 11 − 1 + 3 = 1058(1054 PASS + 4 SKIP),Linux 1067 − 18 − 1 + 3 = 1051(1027 PASS + 24 SKIP,推算)(2026-12-21 ~ 22 用 `go list -test` 按 GOOS 取参与编译的测试文件逐包对账:「编译的测试函数 + fuzz 目标」与运行数每个包都相等,只有 proto 运行 49 > 函数 46——差的正是那 3 个 fuzz 目标)。★门禁数的是全部 `^func Test` 行,**含 `TestMain`**;自己的计数脚本若扣掉 `TestMain` 就会比门禁少 1——第四轮先按 764 写进了五份文档,被 `check-docs.sh` 拦下(实测 765)。按包分布与重点验证场景:
 
 | 包 | 测试数 | _test 文件 | 重点场景 |
 |----|--------|--------|----------|
-| **relay** | 281 | 44 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14] |
-| **agent** | 86 | 20 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/drain/requeue/flushTo 写失败保留)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13] |
-| **executors** | 57 | 12 | PowerShell(中文乱码修复)/脚本 BOM/截图/浏览器/GUI 点击/电源/监控;rules 门禁(发现去重/指纹组合/Dispatcher 校验/op=rules/变更失效闭环)[v4.4.0];平台孪生测试文件(procfs=linux/job=windows与unix 各一份,Windows 跑 windows 侧) |
+| **relay** | 400 | 65 | 多客户端路由/断线重连/心跳[round2];6 类执行器[round3];console 转发[round4];mTLS 双向认证[round5];审计查询/导出[round6];多租户隔离[round7];批量分发/重试/进度[round8];SecretStore(TTL/一次性/并发防重放)/ScriptLibrary(路径穿越拒绝)/buffer_pool/审计错误路径/Prom 命名空间一致性[round9-10];transfer upload sha256 透传 E2E(真 WS fake Agent 全链路)[2026-09-13];webhook 收口(5 事件接线)+离线缓存策略绕过回归(P1-7)+tls_watcher+智能调度负载接线[2026-09-14];审计 JSON 查询端点(过滤/分页/hash chain 透出)+单遍扫描等价性 9 组[2026-11-13/14];9 基准热路径环回(事件丢失即 Fatal)[2026-11-14];凭据绑定身份 / Agent 归属绑定 / 对象级授权全覆盖(SSE·数据面·脚本库·Secret·批量·更新包·离线缓存——验收锚在加固前代码上 19 红)[2026-11-24/29];第三轮加固 18:注册自报字段收敛(公开部署 Token 带 HTML 能力 / ESC 主机名注册)、`/install.ps1` 单引号烘焙与 Host 校验(13 种非法 Host)、bootstrap 参数、上传摘要校验全链路(5 种畸形摘要 Agent 收不到 init)、cron 规则(不带 enabled 即启用并在 3 秒内触发 / 重复 ID 409)、流式端点审计·离线排队·viewer·快结果不漏、控制台三份拷贝逐字节一致 + 核对脚本(原版 101 条违规)、OpenAPI 契约对账(路径键不重复 + 注册的 /api 路由双向对账;在基线契约上报 3 类问题)[2026-12-18];第四轮 4:stdout 块透传(原样 / 按序 / 全在 task_result 之前,并扇出到控制台事件流)、事件总线丢弃日志限速、审计日志关闭与并发 Log(`-race` 下复现)[2026-12-21];第五轮第二批 27:被拒的任务有空位就补投 / 没信号也退避重试且不成风暴 / 拒收不耗尽投递次数 / 一次投递记一次 Attempt / 在途回到 0 / 选最闲的不被历史带偏 / 抢在收尾前的回帧不被盖掉(接缝挡住收尾) / 并发投递后到的视为已投递 / 取消释放在途并腾位置 / 重连全量补投 / 结果不抢刚提交的 / 探测只补一个 / 在途在写帧之前加 / 结果与取消只减一次(存储装饰器排出先后) / 过不了闸的不挡后面的 / 输掉竞争不白扔凭据 / 帧写不出去就停并退避再探 / 超次数的不挡后面的 / 中央闸判据七种情形;调度表 7(假定时器);第五轮第三批 21:同 ID 并发提交只有一个成功(普通 / 跨租户 / 流式与普通抢同一个 ID / 离线排队)、cron 任务同一秒两次触发是两条任务、同时提交 40 个电源操作是 40 个任务、纳秒戳钉住不动时电源 / cron / 脚本库 / 更新撞号不覆盖、各入口都经过 `uniqueNano`、随机后缀不是时钟位、其余 ID(批量作业 / DAG 作业 / shell 会话 / 上传与下载的兜底 `transfer_id`)里的号来自 `uniqueNano`、cron 规则不带 id 时是纳秒戳且并发同一个规则 ID 只有一个成功(cron 引擎只登记一条)、同步批量里有目标任务建不出来时那台不投 / 不记提交 / 不写审计、自动版本号同一秒先后 / 并发上传不重名且内容与 SHA256 各对各的、只剩旁车的名字也跳过、显式版本号同名仍覆盖[2026-12-22];第五轮第五批 20:传输与隧道的通道登记表(同 ID 的上传 / 下载回 409 且先到的下载拿到完整内容 / 并发同 ID 下载只有一个进行 / 轮询开始前 Agent 发来的数据不丢 / 在用时再开 409 且原来的流照常 / 第二个轮询 409 且第一个照常 / 轮询没开过或已关掉的隧道 404、关隧道后在用的流结束、ID 可再开 / 往不存在的隧道发数据 404 / 有人在读的隧道过了好几个期限也不关〔端到端〕+ 到期检查到点时发现有人在读也不关〔直接调〕/ 最后一条轮询流走了之后到期关掉 / 开成功后一直没人轮询到期关并通知 Agent / 没人在读时的大量帧不挡这台 Agent 的其它消息〔新生命周期的锁定,修前也绿〕/ 轮询流断开后 Agent 的帧不挡这台 Agent 的其它消息〔同上〕/ 有消费者时缓冲满了按背压等、消费者走了等着的帧不再等〔直接对会话验,红在头一版实现上〕/ Agent 断线后下载与轮询立即结束、上传 / 下载 / 开隧道在回 ready 之前断线各回 502、上传在校验结果回来之前断线回 502)[2026-12-23];第五轮第九批 3:update 任务的下载地址(伪造 Host / X-Forwarded-Host 的操作员请求进不了 download_url / 拼不出 Agent 连得上的地址降级内联 / ExternalURL 优先、没配按连接地址 / 连接地址只取连接自己的 Host、TLS 与反代头定协议)[2026-12-24] |
+| **agent** | 137 | 32 | 连接主循环/文件传输(续传+hash)/shell 会话/录屏/自更新/健康自检/可靠性(path互斥/已满快路径/sweep/watchdog);rQueue 可靠投递(FIFO/flushTo 写失败保留、队首连续 10 次发不出去才丢;drain 只有测试在用)[round9];单片 SHA 校验防线(匹配成功 rename/不匹配删 .part 防续传死循环)[2026-09-13];传输完整性(短摘要在完成路径 / 快路径都不 panic 且路径与会话释放、同路径立刻可重传 / 过大 .part 丢弃 / 等大 .part 快路径回归 / 自更新执行器短摘要)+ 能力标记逐项过 proto 白名单的来回绊线[2026-12-18];第五轮第五批 3:隧道会话登记(同一个 `tunnel_id` 开第二次被拒、不再拨连接、不顶掉第一条 / ready 刚发出去就到的数据写到远端 / 登记的「不存在才登记」兜底与 cancel 配置〔直接调〕)[2026-12-23];第五轮第六批 11:Agent 控制面(执行器 panic 转失败结果、票据信令校验与隔离、会话先读完再 Exit / 重复 ID 拒绝 / ID 校验、数据连接写协程与重连退避、取消句柄按条摘、`lastInput` 加锁)[2026-12-23];第五轮第八批 16:配置里的时长写法(纳秒整数 / 带单位的串 / 写错的串点名 / 存回仍是整数)、服务模式把危险的值收回安全范围(心跳过短 / 自动更新过短 / 合法配置原样)、服务管理命令按配置里的角色找服务(三种角色 / 没有配置文件 / 显式 service_name)、注册(URL 非法不 panic / 有自己的超时 / CA 解析不出证书要报错 / 失败不落盘 / 续签失败磁盘上一样不动)、服务模式注册失败的重试(Relay 一直 500 就一直试 / 前几次失败后恢复 / Relay 明确拒绝只试一次)、配置文件整份写、结果队列(队首连着 10 次发不出去才丢、每条各算各的)、故障切换不改写配置、TunnelReady 回调读写同步[2026-12-24];第五轮第九批 17:下载凭证只发 Relay 自己的地址(同源原样用 / 别的主机按 relay_url 重拼 / 明文同主机也拒 / 不知道自己的 Relay 时拒 / 没凭证不限)、download 模式从自己的 Relay 取(别的主机收不到请求与 token)、下载大小上限(给了 Content-Length / 没给按实际字节数拦且读够就停)、自动更新等推送式更新让出暂存文件、看门狗(查不到状态不 sc 不回滚 / 查得到照常救援与回滚 / 回滚换不进去把二进制还回去 / 状态文件的次数累加与历史不冲 / `sc.exe query` 输出解析)、健康回滚(正常 / 没有 .bak 不动 / 换不进去还回去 / 改名被拒按字节拷回去)、`.bak` 原子写、落位失败旧版本归位[2026-12-24];第五轮第十批 3:文件传输会话拒绝重复的 transferID(下载方向旧会话原样还在并照常传完、传完后 ID 能再用 / 上传方向换路径也拒、旧会话结束时路径放掉 / 被拒的 init 不把 ID 一直占着)[2026-12-24] |
+| **executors** | 101 | 21 | PowerShell(中文乱码修复)/脚本 BOM/截图/浏览器/GUI 点击/电源/监控;rules 门禁(发现去重/指纹组合/Dispatcher 校验/op=rules/变更失效闭环)[v4.4.0];平台孪生测试文件(procfs=linux/job=windows与unix 各一份,Windows 跑 windows 侧);路径策略的上级符号链接 / junction(链接目录下的新文件被拒、真实路径命中黑名单的新文件被拒;本机建不了符号链接时跳过)[2026-12-18];第四轮 19:`stdoutTee` 12 项(结果字节不变 / 不在 Write 里外送 / 慢链路不拖住 / 稀疏输出及时到 / 切块 / 丢最旧 / 时间预算 / pump 退出 / 并发写)+ PowerShell 与 sh 的真实执行(四行隔 250ms:第一块在命令结束前到)+ 超时如实报告(`exitResult` 六种组合 + 两个平台真实执行;修前 Windows 12/12 报「exit exit status 1」)[2026-12-21];路径黑名单的系统目录条目在路径边界上匹配(`~/bin`、`/opt/etc-tools` 放行,`/bin/sh`、`.ssh` 照拒;只在非 Windows 上跑)[2026-12-22];第五轮第七批 21:PowerShell 反馈面(没报错时 stderr 为空、报错是文本 / 回显出错的那一句 / 语法错误带行列号与 ErrorId / 9 种语法错误各带提示 / 长脚本不受命令行限制 / 命令行上看不到脚本 / 36 类脚本退出码与老方式对拍 / 7 类顶层 return 的脚本退出码不变 / 包装脚本用不了时回落且只跑一次 + 4 种长得像但不重跑 / 一次性串每次不同 / 开头的 BOM 忽略 / 包装脚本的变量不留在用户作用域 / 调用脚本块这一句自己出错也以 1 退出 / 分词器与提示的纯函数用例)+ 分发器策略的 5 条既有用例改成登记只记录的执行器[2026-12-23] |
 | **proto** | 46 | 5 | 消息编解码/边界/二进制帧/tunnel;Envelope(ID 唯一/错误路径/宽容解码)+Heartbeat omitempty 向后兼容+多消息类型往返[round9] |
 | **internal/wsx** | 5 | 1 | 优先级写引擎(P0 控制帧不被 P1 数据饿死/写错误经 Done 回传/ctx 契约两段分层断言/Start 幂等)+done channel 池化纪律[2026-11-14] |
 | **internal/dagflow** | 14 | 1 | 图校验 8 类非法图逐一拒绝+环点名;串行启动序列 50 次重跑逐位一致;并发峰值恰守上限 3;失败级联+软依赖;ctx 取消 skipped 收尾;带环图不死锁 [v4.5.0];v4.6.0 relay 端到端失败级联剧场 |
-| **internal/taskstore** | 14 | 2 | 存储层任务读写/ListTasksQuery 下推过滤等价性(bbolt/MemoryStore×9 组)+Limit 口径[2026-11-14] |
-| **internal/cmdpolicy** | 4 | 2 | 命令策略黑/白名单交集语义/hints 指引 |
+| **internal/taskstore** | 31 | 8 | 存储层任务读写/ListTasksQuery 下推过滤等价性(bbolt/MemoryStore×9 组)+Limit 口径[2026-11-14];租户过滤下推(bbolt/Memory 两存储逐条对拍)+ Agent 归属绑定持久化(重开保持 / 并发首注册只认一个)[2026-11-24];拒收回退 `NackToPending`(bbolt / 内存两实现:非终态回退并退次数、已是 pending 不动、终态与不存在报错、状态索引一致);创建不覆盖 `CreateTask`(bbolt / 内存两实现:建成 → 列得出 → 再建被拒且原记录不动 → CAS 之后仍被拒 → 删除后可重建;已关闭的 store 报错)与定时规则的 `CreateCronRule`(同一段,外加 `SaveCronRule` 仍无条件覆盖);读任务 / 结果的解析在读事务里做(读事务刚结束库就扩容——读出来完好;读事务刚结束 store 被关——这一次读取照常返回、进程不崩,任务 / 结果各一条;复现要先把桶写大到不能内联);关闭与并发读写(24 个公开操作每个单独一轮:8 个协程只调它、中途关库——不 panic、关了之后如实说「关了」〔优雅降级的 7 个回空值,其余 `ErrStoreClosed`;竞态检测下 20 个不持锁的方法各报一次〕;关库等正在进行的读取返回〔接缝把一次读卡在「事务已结束、还没返回」上〕;关闭后的行为锁定 + 公开操作登记数)[2026-12-23] |
+| **internal/uniq** | 2 | 1 | 进程内严格递增的纳秒戳(Relay 与 CLI 的任务 ID 共用):跟时钟走、时钟不动接着数;32 个协程 × 2000 次不重复[2026-12-22] |
+| **internal/clixml** | 2 | 1 | PowerShell CLIXML 解码(进度对象丢掉 / 报错行还原 / 实体转义 / 被截断的块 / 块前后的文本保留;2026-12-23 从 cmd/reins 挪来给 SDK 与 MCP 共用) |
+| **internal/cmdpolicy** | 5 | 3 | 命令策略黑/白名单交集语义/hints 指引;默认策略拦「关掉 Defender」的 7 种写法、5 种相近的不拦(规则 32 → 34 条;起因是既有用例以为 `Stop-Service -Name WinDefend` 一直被拦着——实测没有这条规则、是测试机上的 Defender 在拦)[2026-12-23] |
 | **internal/ca** | 7 | 1 | 内置 CA/enrollment/CRL |
-| **client** | 22 | 5 | SDK 方法/流式/工具发现/Update 服务(List/Latest/Push/DownloadStream)+Version()[2026-10-23] |
+| **client** | 52 | 10 | SDK 方法/流式/工具发现/Update 服务(List/Latest/Push/DownloadStream)+Version()[2026-10-23];StreamExec 六种流提前结束都能返回(修前 2 秒内都不返回)、大结果不截断(修前 stdout 被截成 0 字节)、长流不被客户端 60 秒超时掐断、ctx 取消能返回[2026-12-18];第五轮第一批 22:假 Relay 记录每个下发的任务 / 请求体 / query(命令按 Agent 平台选方言的四种平台、Linux 上的体检、任务 ID 200 个并发不重复、删除凭据被拒要报错、GET / POST / DELETE / 上传的错误带 Relay 的原因、取消立刻返回、终态没有结果不算成功、上传带大小与 SHA256、并发下载的 transfer_id 不重复)、白盒三条(带总超时的客户端调到 200ms、假 Relay 等 600ms——上传 / 下载 / 版本二进制的流都不经过它)、SSE(单行 2MB 的事件、取消返回 ctx 的错误、事件流结束不干等)、失败带 stderr;sh 体检脚本在 Linux 上真的跑[2026-12-22];第五轮第七批 4:`RunCommandFull` 交回 stderr 与退出码、任务失败与没拿到结果分开、失败文本不是 `#< CLIXML`、有别的含义的 error 照旧带着[2026-12-23] |
 | **console** | 14 | 3 | 反向代理/事件转发 |
-| **cmd/reins** | 50 | 13 | CLI 工具函数(flag 解析/大小解析/strip 剥离)[v4.3.3];rules read E2E/ack 缓存/-s 防呆/deploy 模板[v4.4.0];per-chunk SHA256(computeSectionSHA 段 hash/分片 query 下发/非分片预计算 E2E/Agent 拒绝冒泡)[2026-09-13];-o json task run 终态/task list[2026-08-18] |
-| **cmd/reins-mcp** | 8 | 1 | MCP stdio 握手/schema 校验/-32601/通知无响应/成败两路假 relay 投递链[v4.9.0] |
+| **cmd/reins** | 225 | 43 | CLI 工具函数(flag 解析/大小解析/strip 剥离)[v4.3.3];rules read E2E/ack 缓存/-s 防呆/deploy 模板[v4.4.0];per-chunk SHA256(computeSectionSHA 段 hash/分片 query 下发/非分片预计算 E2E/Agent 拒绝冒泡)[2026-09-13];-o json task run 终态/task list[2026-08-18];第三轮加固 47:假 Relay 夹具(按「方法 路径」分派 + 记录请求)+ 命令端到端(run 分派 / task run 的轮询·SSE·离线缓存·退出码 / events 的短 task_id·--filter 两种写法·--json / deploy 的 retry 与 validate / task stream 退出码 / agent list / task result·cancel / cron / revoke·enroll / batch / status)+ config set 的 sh 脚本真实 bash 执行与 PowerShell 脚本真实执行(仅 Windows)与假 Relay 流程[2026-12-18];第四轮 22:假 Relay 的 SSE 流上 `task stream`(原样打印 / 不重复 / `-q` / 半行 / Ctrl+C 取消与取消失败提示 / 断流不杀任务 / CLIXML 攒块清理)、`logs tail`(走流式端点 / 请求形状两方言 / `--filter` 行过滤 / 参数严格校验 / 失败退出码 2 与 stderr 可见 / 断流取消)、`endedByTimeLimit`、CLIXML 解码(报错行还原;修前 6 例全红)+ PowerShell 与 sh 的真实 tail(跟到运行中追加的行、文件不存在立刻失败)[2026-12-21];第四轮第二批 49:`parseArgs`(位置参数 / `-a=x` / 全局 flag 在后 / 未知参数 / 缺值)与数值 flag 严格解析、运维任务下发层(失败带原因、退出码 2 / 3、被取消不等超时)、任务 ID 背靠背不重复、service / proc / logs / sync / snapshot / watch / tag 的行为(假 Relay 记录每个下发的任务)、名字按字面量(`-Name` 通配符 / systemctl 通配符 / pkill 正则)、远端路径分隔符、快照脚本不把自己的管道数进进程列表,以及与 Agent 同一种调用方式的真实执行(PowerShell:`-EncodedCommand` + stdout / stderr 分开收;★第五轮第七批起 Agent 的内联命令改走 stdin + 包装脚本,这里的本地执行仍是 `-EncodedCommand`,验的是脚本本身;sh:`sh <临时文件>`,Linux 门禁上是 dash + 真实 systemd + procps)[2026-12-21];第四轮第三批 16:net / find / config 的目标校验(主机名 / 端口 / `--state` / 控制字符,10 种非法目标 × 两个平台都不下发)、方言与字面量(假 Relay 记录每个下发的任务)、带方括号的缺失路径必须失败(开头带「这台机器的 PowerShell 确实静默成功」的对照),以及 PowerShell 与 sh 两边的真实执行(Git Bash 与 WSL 的 dash 各一遍)[2026-12-22];第四轮第四批 13:分片传输的远端操作(假 Relay 记录每个下发的任务:方言 / 字面量 / 严格解析 / 结构性失败不重试 / 平台查不到就停)、合并失败三分类、PowerShell 与 sh 的真实执行(目录带单引号 / 方括号 / 空格 / 中文;.part 兜底;分片不全不动分片;sha256sum / shasum / openssl 回退;对照:位置参数的 `Test-Path` 对真实文件返回 False)、Linux 上沿父进程链找 Agent 的 workspace 探测)[2026-12-22];第四轮第五批 30:其余命令的参数解析(假 Relay 记录每个下发的任务与请求体:exec 的 panic / 死锁 / 方言、power 的 delay / force、file 的分片参数与尾随连接参数、alert 的阈值注入、15 个命令的未知参数、history / monitor 的数值范围、deploy init 的 flag 顺序)、`update rollback` 如实报错、`update push -f` 用上传响应里的版本、exec / rescue 按结果给退出码、Relay 403 → 退出码 5、平台判断分两类(通用 sh / Linux 专属)、`deploy batch` 未接通与 `target_tag` 校验,以及 rescue 两段脚本的真实执行(Windows PowerShell 5.1,`sc.exe` / `Start-Sleep` 换成桩;两条对照用修前脚本原文);第五轮第三批 3:`task run` 的任务 ID 里的号来自 `uniqueNano`、不带 `--name` 连续采三次是三份快照(内容各是各的、打印的是最终名字)、显式 `--name` 同名仍覆盖[2026-12-22];第五轮第五批 1:`tunnel open` 被 Relay 拒绝时打印 Relay 的原因(此前是「Agent 拒绝: 」加空原因)[2026-12-23];第五轮第七批 1:通用建议认得 Agent 新格式的语法错误、已带具体提示时不叠(CLIXML 解码的 2 条挪去 internal/clixml)[2026-12-23] |
+| **cmd/reins-mcp** | 23 | 4 | MCP stdio 握手/schema 校验/-32601/通知无响应/成败两路假 relay 投递链[v4.9.0];tools/list 零必填工具的 `required` 不序列化成 null(线上 JSON 字节锚)[2026-12-03];第五轮第一批 9:14 种无效参数一种都不碰 Relay、合法参数与缺省值照常下发、Linux 的 Agent 发 script 任务、终态没有结果不显示 ok、处理器 panic 变 isError 且服务照常处理下一条、错误文本带 Relay 的原因、失败时带远端 stderr、serve 对超长行 / 通知 / 非 JSON 的逐条应答[2026-12-22];第五轮第七批 5:成功时带 stderr / 退出码 / 提醒、stderr 为空时不带、没升级的 Agent 的 CLIXML 解掉、工具说明点名 5.1 与三处常踩的写法、`reins_task_run` / `reins_task_get` 解 CLIXML[2026-12-23] |
 | **cmd/gencert** | 3 | 1 | 自签证书工具(SAN 枚举)[2026-11-13] |
 
 **深度测试(rounds 1-10)**:round 1 修复 `TestMultiAgentRoutingE2E` 永久失败;rounds 2-7 逐层加深(relay 路由 → 执行器 → console → mTLS → 审计 → 多租户);round 8 覆盖批量分发不变量(并发投递/聚合/退避重试/幂等/ctx 取消/进度状态机);rounds 9-10 工作区深度推进——补 SecretStore/ScriptLibrary/buffer_pool/rQueue/Envelope 等弱测模块,修复空闲 Agent 掉线循环(S7 heartbeat_ack)、脚本库路径穿越漏洞、Prom 指标前缀 typo、审计写盘静默丢记录。
 
-**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全(race 检测需 cgo/gcc,本机未启用,靠互斥锁设计保证)。
+**并发安全**:批量进度跟踪用 `sync.RWMutex` 保护,`markRunning/markSucceeded/markFailed` 与并发 `Snapshot()` 线程安全。**race 检测怎么跑**:Windows 侧没有 gcc,开不了;WSL(Ubuntu 24.04)自带 gcc——把工作树按仓库原始字节导出到 WSL 的 `/tmp`(LF,等价于 CI 检出;做法见「已知坑位」的 `git archive` 一条)后 `CGO_ENABLED=1 go test -race -count=1 -covermode=atomic ./...`,约 50 ~ 90 秒跑完(2026-12-22 实测:14 包全绿、0 数据竞争,总覆盖率 66.3%——cmd/reins 57.8%、client 73.1%、agent 51.1%、relay 79.8%、executors 62.8%;修掉审计日志关闭与并发 `Log` 的竞争之前〔12-21〕报 1 处;第五轮第七 ~ 十批没重测——WSL 卡死,新数看 PR 上 Coveralls 的报告)。CI 的 Test 步骤就是这个命令,本地能原样复跑。审计日志的 `Log` / `Close` 用读写锁互斥(`sendMu`),`Close` 等写入循环真的退出(最多 2 秒)再关文件。
 
 **测试运行**:`go test ./... -count=1`(单 relay 包约 10s)。基准:`go test ./relay/ -bench=.`(22 项)。
 
@@ -228,15 +260,213 @@ reins/
 
 **智能调度负载接线(XL6 收口,2026-09-14)**:+4 测(relay 225→229),总数 496。`SelectBestAgent` 的负载评分自始是空壳——`cpu := 0.0 // TODO: 从 metrics 取`,CPU/内存恒 0,评分实际只剩在途任务数,"负载均衡选最优 Agent"的文档承诺名不副实。现接线:**monitor 执行器的 progress 帧回流**(`serveAgent` 收 `Step=="monitor"` 的 TaskProgress → `parseMonitorLoad` 从 `"<msg> | <MonitorSample JSON>"` 消息体提取 CPU/内存使用率 → `Registry.UpdateLoad` 负载缓存)→ `SelectBestAgent` 评分取 TTL 内(2 分钟)采样参与 `cpu*0.4+mem*0.3+任务数*10`,**过期/无采样评分回 0**——宁可用"无数据"也不拿陈旧负载数据当实时值(时钟不可注入,TTL 过期测试同包直改 `loadSeen` 回拨,是唯一确定性手段)。顺带:删 `AgentLoad` 死结构体(零引用)、修 SelectBestAgent 文档注释里与实现不符的评分公式(`TaskCount*0.3` → 实际 `任务数*10`)。测试:parseMonitorLoad 八分支(真实格式/嵌套字段/omitempty 零值 ok=true/无 JSON/悬掉 `{`/`}` 在 `{` 前/坏 JSON/空串)+UpdateLoad/LoadOf 契约+评分三锚(采样驱动选择/1 个在途任务(10 分)压过 60 分负载差/TTL 过期采样被无视使陈旧重载者反超胜出)+真 WS E2E(monitor 帧回流 LoadOf 断言/非 monitor step 与无 JSON 消息不触碰缓存/采样入缓存后 SelectBestAgent 闭环)。
 
+**第三轮加固(2026-12-17 ~ 18)**:+78 测(relay 18 / agent 6 / executors 3 / client 4 / cmd 47),642 → 720;每条缺陷先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-18`。这一轮的测试方法教训:
+- ★**自称「全量契约」的文档要有门禁**:`deploy/openapi.yaml` 里 `/api/tasks` 定义了两次(严格 YAML 解析器拒绝整份文件,宽松解析器用 get 覆盖 post),另有 7 个端点缺失或写错(`POST /api/dag` 三个、`/api/agents/bindings|unbind`、`POST /api/scripts/{name}/run`;`DELETE /api/crons` 的规则 ID 写成查询参数,代码只认路径)——README 一直写着「OpenAPI 全量契约」。现在 `relay/openapi_contract_test.go` 零依赖守着:路径键不重复 + 与源码里注册的 `/api/` 路由按「方法 路径」双向对账(在基线契约上报 3 类问题)。路由只认 `HandleFunc` / `Handle` 调用里的字面量,经别的辅助函数注册的看不见——加路由时记得同步契约,测试会提醒。
+- ★**收敛类白名单要把「对端真实发出来的集合」钉成测试**:注册能力白名单的首版只认任务类型,把 `update_dl` 丢了——靠一条既有测试(`TestUpdateApplyDownloadMode`)才红。补了 Agent 侧绊线(`agent/capabilities_test.go`:真实装配的执行器能力逐项过 `proto.IsKnownCapability`),以后往 Agent 加能力标记而没登记到 proto 直接红。
+- ★**桩 DOM 查得出转义,查不出时序**:控制台的 101 条违规靠带桩 DOM 的核对脚本(`relay/testdata/console_harness.js`,对每次 innerHTML 赋值做属性级解析)全查了出来;但「进度事件比 POST 响应先到 → 同一任务两张卡片」只有真浏览器的时间线(337ms 对 356ms)看得到——两层都要有。
+- ★**`esc` 不等于安全**:取消按钮的 task_id 拼在内联 `onclick` 里,`'` 转成 `&#39;` 后浏览器解码属性值时引号又回来了。外部数据进 HTML 只走文本或 `data` 属性 + 委托监听,不进内联事件。
+- ★**请求头是请求方说了算的**:`/install.ps1` 把 Host 头烘焙进双引号串——Go 的 HTTP 服务器只拒绝带双引号 / 空白的 Host,`$ ( ) ; '` 都合法,而双引号串里的 `$(…)` 会执行。烘焙值一律进单引号字面量,Host 只认域名 / IP / 端口字符,其余 400。
+- ★**给 shell 传字面量:单引号串里什么都不展开**(PowerShell 与 POSIX shell 都是),只需转义单引号本身;`awk -v` 会对值做转义处理(`\n` 变换行),要走 `ENVIRON`。`config set` 的「任务失败照样报成功 / 键当正则 / 按 ANSI 回写」是把下发给 Agent 的脚本抽成纯函数(`cmd/reins/config_set.go`)、在真实 bash 与真实 PowerShell 里跑出来并钉住的。
+- ★**挂死类缺陷要有 watchdog 才看得见**:SDK `StreamExec` 的 EOF 空转是 100% CPU 死循环,`go test` 只会表现为超时——`streamOrFail` 在 goroutine 里跑、2 秒不返回即判挂死,修前修后都能在 2 秒内给出结论(修前六种流提前结束全部挂死)。
+- ★**lint 要每批跑,不是收尾跑**:11 条(3 处无效赋值 + 8 条 staticcheck)到收尾才被 golangci-lint v2.12.2 揪出来。本机工作树是 CRLF 检出,格式化器会把每个文件都报一遍(256 条全是噪声)——按仓库原始字节导出后再跑;`git archive` 默认按本机 `core.autocrlf=true` 把输出转回 CRLF(原始 blob 0 个 CR、默认导出 492 个),要 `-c core.autocrlf=false -c core.eol=lf`。
+- **Windows 的 `os.Pipe` 缓冲只有 4KB**:`printUsage` 约 8KB,测试里等函数返回再读会在写管道处永久阻塞——`captureStdout` 改成边执行边排空。
+- **真实组件的最后一遍不能省**:verify 技能 6/6、控制台流程在真浏览器 + 真 Agent 上 27/27(套件 `01-console-token-flow` 的步骤逐条对应,外加「同一任务只有一张卡片」「hash chain 真断言」)——其中套件第 9 步的 async 脚本交给平台 `waitForCondition` 是空转的,自写脚本里才是真断言。
+
+**第四轮(2026-12-21)**:+45 测(relay 4 / executors 19 / cmd 22),720 → 765;每条缺陷先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-21`。这一轮的测试方法教训:
+- ★**「实时」要量到达时刻**:`logs tail` 名为实时、实际是轮询;执行器把 `ProgressFunc` 丢掉;链路上每一环单看都「支持流式」,只有端到端量「第一行何时到」(`task stream` 第一行比命令结束早 1.5 ~ 3 秒、tail 追加的行约 100ms 到)才露馅。同理「超时文案」在代码里写着,Windows 上 12/12 走的是另一条分支——注释 / 文案写了不等于跑得到。
+- ★**红测试要在会报红的环境里跑**:审计日志的数据竞争只在 `-race` 下红(Windows 没有 gcc 开不了),新测试先在 WSL 的 `-race` 上对旧代码跑出 `WARNING: DATA RACE` 再修。时序类竞争靠竞争检测器的 happens-before 分析就能确定性复现,不用碰运气。
+- ★**两份实现要对同一份原始数据对拍**:CLIXML 解码在 Go(CLI)与 JS(控制台)各一份——把真实失败的 stderr 落盘,两边各解一遍、输出逐字相同才算数。首版 JS 把 `"</Obj>"` 数成 7 个字符(实际 6)、`"#< CLIXML"` 数成 10(实际 9),报错行全被吃掉;harness 的红一直红到改对为止。切片长度用 `.length`,别手数。
+- ★**过滤函数会把要留的一起删掉**:`filterCLIXML` 名为「过滤噪音」,实际把块里的 `<S S="Error">` 报错行一起删了——Windows 上任何失败的命令,CLI 的 stderr 段都是空的。单测只测了「块被删掉」,没测「报错还在」。
+- ★**桩 DOM 查得出转义,查不出版式;版式要用坐标量**:真浏览器里 `getClientRects` 会把一行里的空白段单独给一个矩形——数「一个逻辑行占几个视觉行」要按 `top` 坐标数,按矩形数会把每一行都报成折行。
+- ★**小字号截图上「折行了」要先量像素行再下结论**:PowerShell 报错的指针行(`+` + 17 个空格 + 57 个 `~`)在缩略图上看着是「波浪线一行、`+` 一行」,两次目检都判成折行;按码点核对原始数据(没有隐藏字符)、DOM 每个逻辑行只有一个 `top`、再按像素行统计原图——三者一致:同一行,`~` 的字形画在行框最顶上 2px(本机 `monospace` 落到新宋体)、`+` 在下半部,上下差 3px。看图只能提出假设,「是不是换行」要拿原始字节和像素坐标定案。
+- ★**截图要停在看得见的地方**:结果流在「概览」页,提交任务在「任务执行」页——首遍截图全停在任务执行页,实时输出框的尺寸量出来全是 0(脚本的问题,不是产品的)。切回概览页再截、再量。
+- ★**流式输出里的块会切在任何位置**:CLIXML 块跨几块 stdout,实时打印要把块攒到收尾再清理;块没有收尾(进程被杀)时已收到的报错行也要还原。
+- **真实组件的最后一遍**:真实 Relay + 真实 Agent + 无头 Chromium + 真实 CLI 的 32 项(控制台执行中卡片有实时输出 / 自动滚到底 / 失败卡片有报错原文;CLI 逐行到达、tail 跟到追加行、到上限正常收尾、文件不存在立刻失败、同一条失败命令在 CLI 与控制台两边都显示报错原文)。
+
+**第四轮第二批(2026-12-21 ~ 22,运维命令)**:50 测(cmd/reins 49 / executors 1),765 → 815;对象是 CLI 的 service / proc / logs / sync / snapshot / watch / tag 与 net / find / config 的参数解析,每条缺陷先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-21 运维命令`。这一批的方法教训:
+- ★**参数名叫 `-Name`,不代表它按名字匹配**:Get-Service / Stop-Service / Get-Process / Stop-Process 的 `-Name` 认通配符,`service stop -a <agent> '*'` 会停掉整台机器的服务(本机实测 `'*'` 匹配 338 个服务、544 个进程);systemctl 把 `* ? [` 当模式;`pkill -x` 按正则。旧测试「名字原样拼进 `'%s'`」全绿——把值交给会解释它的程序之前,先问它怎么解释。验证办法:只读的查状态 + `-WhatIf`(操作类 cmdlet 不动系统)+ 对照(不转义时匹配到了 W32Time);破坏性路径不拿来做端到端(修前会真的停服务)。
+- ★**测试的调用方式要和线上一致**:sh 脚本此前用 `bash -c` 跑,Agent 用的是 `sh <临时文件>`(Ubuntu 上是 dash);PowerShell 此前用 `-Command` + 合并输出,Agent 用 UTF-8 前缀 + `-EncodedCommand`、stdout / stderr 分开收。换成一样的当天就逮到两处:`watch check --proc` 对不在的进程退出码 1(PowerShell 按 `$?` 给退出码,`-ErrorAction SilentlyContinue` 也压不住)、合并输出里模块首次加载的进度记录(CLIXML)把 JSON 冲散。
+- ★**「只在 Git Bash 里验过」是没看环境就下的结论**:Linux 门禁的 WSL(Ubuntu 24.04)里 systemd、procps、dash 都是真的——探一下(`systemctl is-system-running`、`readlink -f "$(command -v sh)"`)就能把「失败路径」换成真实数据上的断言,还能在同一个 WSL 里起一个真实的 Linux Agent 做端到端(62 项,当场逮到两个问题:Linux 快照的进程列表不稳定、Agent 路径黑名单按子串匹配误伤 `~/bin`)。
+- ★**「碰巧能用」的参数顺序每个命令都不一样——对着用法串逐条测**:各命令手写的 `extractArg` + `posArg` 把 flag 的值数成位置参数。子命令名还在 `args[0]` 的(service / proc / snapshot)按文档写法 `-a <agent> <name>` 取到的名字是 agent id;先剥掉子命令名的(logs)又碰巧对。每个命令「能用」的写法各不相同,只有把「flag 在前 / 在后 / `-a=x`」挨个跑一遍才看得全。新命令一律用 `parseArgs`(声明带值的 flag),别再手写。
+- ★**ID 别拿裸的 `time.Now().UnixNano()`**:Windows 时钟粒度粗,本机背靠背 200 个任务 56 个撞 ID,Relay 对重复 `task_id` 回 409——多步命令间歇性失败,而单步命令看不出来。是写「ID 必须互不相同」的测试时撞出来的(假 Relay 按 ID 找回复,第三个任务拿到了第二个的回复)。仓里早有 `uniqueNano()`,只是 16 处没跟上。
+- ★**空壳命令宁可如实报错**:`tag add` 让 Agent 回显一句「标签已更新」,`snapshot take` 报「已安装软件: 0 个」(从没采集),`watch add --restart` 被忽略却打印「重启命令」——打印成功比直接报错有害。改不了的(tag:要 Relay 侧维护标签)明确报「改不了、怎么改」,不替所有者做产品决定。
+- ★**测试会「因为错误的原因」通过**:`snapshot diff a.json b.json`(不带 `-a`)修前更早就坏了——取不到第二个文件名,直接报用法错误;「坏 JSON 应报错」那条因此一上来就是绿的。断言要窄到只认目标行为(报错里指明是哪个文件、为什么),红绿才算数。自己写的断言也一样:`captureStdout` 的返回值忘了接(`var out string` 没赋值)红的是测试不是产品——红跑时先看红的原因对不对。
+- ★**报错原文随系统语言走**:本机 PowerShell 的界面语言是中文(「找不到任何服务名称为…」),写死英文报错的真实执行测试当场红。断言只认「失败 + 输出里带上目标名字」;状态名(`Running` / `Stopped`)与 CLIXML 的结构不随语言变,可以认。
+- ★**端到端的目标要在被测系统的约束之内**:sync 推到 Agent 的 workspace 之外,被 Agent 的路径策略逐文件拒绝——产品行为其实是对的(如实报失败、退出码 2)。先读清拒绝原因再判是谁的问题(这次的原因读清了才发现文档与实际不符:`allow_all_roots` 默认不生效)。
+- ★**远端路径不能用本机的 `filepath`**:`filepath.ToSlash` 在 Linux 上是空操作、`filepath.Join` 是本机规则——Windows 上跑测试看不出来,Linux 门禁上 `TestSafeRelPath` 红了才知道(`remotePathSep` / `remoteJoin` 按远端的分隔符拼)。
+- ★**大段内容别经 shell**:Bash 工具里两百多行的 heredoc 被截断在半行(写盘的 Go 源码少了后半截);内联 `node -e` 里的 `>`、`|` 被当重定向 / 管道(命令行参数里的 `a|b` 也会——`wsl.exe … bash s.sh pkg 'A|B'` 的 `|` 被当管道);`//` 开头的参数被 MSYS 吃掉一个斜杠(节标记错位一个字符)。源码与长脚本一律用写文件工具落盘,再单独执行;替换脚本里每条替换都断言出现次数。
+- **真实组件的最后一遍**:真实 Relay + 真实 Agent + 真实 CLI,Windows 46 项、Linux(WSL2,systemd,dash)62 项——含两条守护规则由 Relay 的 cron 真的触发、`pkill -x` 按字面量不误伤、`sync` 的 `diff -r` 逐字节一致。
+
+**第四轮第三批(2026-12-22,net / find / config 的拼串)**:16 测(全在 cmd/reins),815 → 831;对象是 `net` / `find` / `config get · backup · diff` 的远端命令——主机 / 端口 / 路径 / 模式原样拼进去、PowerShell 侧用 `-Path`、平台查不到时只发 PowerShell、要查的东西不存在是一段空输出,每条先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-22 net / find / config`。这一批的方法教训:
+- ★**「不存在」在 PowerShell 里不是一个统一的行为**:同一个文件系统,`Get-Content` 对缺失文件报错,`Get-Item` / `Copy-Item` 在路径带方括号时不报错(退出码 0、`$?` 为真、`$Error` 里没有记录)。第一版 `find stat` 写的是「`$ErrorActionPreference = 'Stop'` + `Get-Item`」——读代码觉得万无一失,真实执行测试红 了才去量:24 种组合(15 个写法 × 3 种缺失路径)列成表,才定下规则「存在性只用 `Test-Path -LiteralPath` 判断」,并顺着查出已上线的 `config backup` 假成功。写「失败了就报」的脚本之前,先问用的那个 cmdlet 对「不存在」到底报不报。
+- ★**探针自己也会骗人**:量报错原文的探针第一版把 stdout / stderr 合并后再滤 CLIXML,滤函数把正常输出一起删了——十六个探针全是「退出 0、没有任何输出」,差点当成 PowerShell 的又一个怪行为下结论。两路分开收之后看到的是:脚本照常执行到了 `after`,只是那一句不报错。量东西的工具先要能在已知答案上给出已知答案(同一个探针里放一条必然有输出的对照)。
+- ★**同一个写法在两种 bash 上结果不同**:`/dev/tcp/[::1]/端口` 在 Git Bash 里通、在 Ubuntu 的 bash 5.2 里报 Invalid argument。Windows 门禁里的「sh 真实执行」是 Git Bash——它全绿之后,WSL 那一遍的 IPv6 用例才红。Linux 方言的最后验收只能在 Linux 上做。
+- ★**「0 个」要配上「总数」才是证据**:端到端里「Linux Agent 上 powershell 任务 0 个」第一版是空转——任务列表的字段在 `request` 下面,解析不到就数出 0,于是「通过」。加上「这个 Agent 上任务数 ≥ 20」这条前提才露馅(红了一跑,改对解析才绿)。
+- ★**别假设某个系统服务此刻的状态**:第二批的 `TestWatchRulePSRealExecution` 拿「`w32time` 在运行」当前提;它是触发启动的服务,闲一会儿自己停——合并第二天本机就是 Stopped,测试红(规则如实把它「拉起」,是测试的前提错了)。要「一个在运行的服务」就现找一个不会自己停的。
+- **端到端脚本自己的期望也会错**:首跑 32/35,三条红都是脚本的——grep 输出冒号后有空格、文件大小按 LF 数而文件是 CRLF、端口在表格里是单独一列(没有 `:端口`)。先读输出再判是谁的问题,别急着改产品。
+- **真实组件的最后一遍**:真实 Relay + 真实 Agent + 真实 CLI,测试目录名带单引号 / 方括号 / 空格 / 中文;Windows 35 项、Linux(WSL2,systemd,dash)37 项——含 IPv4 / IPv6 的 `net check`、七种非法目标被拒且不下发、带方括号的缺失路径下 `find stat` / `config backup` 必须失败且不生成 `.bak`、Linux Agent 上 26 个任务里 powershell 任务 0 个。
+
+**第四轮第四批(2026-12-22,分片传输的远端操作)**:13 测(全在 cmd/reins),831 → 844;对象是 `file upload / download` 超过 50MB 时在目标机上查已传分片 / 合并 / 查大小 / 查哈希——只有 PowerShell 一种方言、路径直拼、`Test-Path` 用位置参数、合并失败的原因被吞且被当成可重试、合并直接写目标文件,每条先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-22 分片传输`。这一批的方法教训:
+- ★**读代码与真实执行各逮到一半**:第一版写完通读,逮到三处(合并脚本把绝对路径的 `$dst` 拼成相对当前目录的路径、sh 列分片把通配符一起加了引号——永远列不出分片、sh 的绝对路径在空的 `$ws` 里找);真实执行又逮到两处测试自己的错(Linux 上把 Windows 的反斜杠路径喂给 sh、探测落空那条的比较对象写错)。新写的远端脚本跑之前,先对着「绝对 / 相对 × 两种方言」把四个出口(第一个分片、目标文件、目录、清理)各走一遍。
+- ★**变异守护才说得清用例守的是什么**:把八处写法逐个改回去,每一处都要有用例变红;只在 Linux 上跑的用例,变异体要拿到 WSL 里再杀(在 Windows 上「存活」是假象——那条用例根本没跑)。
+- ★**写脚本之前先问「目标机一定有这个命令吗」**:`sha256sum` 在 Linux 是标配,macOS 默认只有 `shasum`——第一版 sh 合并脚本在 macOS 上会直接 `MERGE_FAIL sha256sum not available`。回退链每一支都放进真实执行用例(`sha_tool=` 指定用哪个)。
+- **端到端要让探测「只能靠对的路」**:Agent 的当前目录故意不是 workspace(探测没找到 Agent、退回当前目录时用例会红);Agent 按正式的可执行文件名部署(PowerShell 侧按进程名的探测才真的被走到)。
+- **端到端里的路径要落在被测系统的约束之内**:Agent 的文件路径策略默认只允许 workspace 与 exe 目录,绝对路径的用例要把目标目录放在 exe 目录之下。
+- **真实组件的最后一遍**:真实 Relay + 真实 Agent + 真实 CLI,60MB 的文件;Windows 15 项、Linux(WSL2,dash)18 项——含目标机已有 5/6 片时跳过 5 片、每次上传的远端操作 script=2 / powershell=0、整文件传上去的大文件(旁边没有分片)也能分片下载。
+
+**第四轮第五批(2026-12-22,其余命令的旧参数解析)**:30 测(全在 cmd/reins),844 → 869;对象是还在用 `extractArg` / `posArg` / `fmt.Sscanf` / 标准库 `flag` 的命令,每条先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-22 其余命令的旧参数解析`。这一批的方法教训:
+- ★**「参数解析」这个题目会牵出命令本身的问题**:把 15 个命令的参数逐个翻一遍,才看到 `update rollback` 是空操作、`deploy batch` 没接线、rescue 的退出码不看结果、`exec -c` 只会发 powershell——都不是解析 bug,但都是在「这条命令到底做了什么」被逐条核对时露出来的。端到端脚本首轮 48 项里 5 项没过,4 项是我预期写错,1 项是 `deploy batch` 真的没接通。
+- ★**端到端里凡是有破坏性的命令,先让「被测系统拒绝它」**:电源操作给 Agent 故意不带 `power_allowed` 标签——Relay 一律 403,无论 CLI 发出什么本机都不可能真的关机;rescue 脚本会真的执行 `sc.exe`,跑之前先确认本机没有那个服务与安装目录,有就跳过。要验证的量(延迟)改从二次确认的提示里读。
+- ★**变异抽检逮到的是「测试没守的那条线」**:把平台判断改回「只认 linux」,对应用例没红——因为我测的是体检命令,而体检命令根本不走这个判断。一个判断被多处调用时,每类调用点至少要有一个用例;分清两类命令(通用的 sh、Linux 专属的 `/proc` / systemd)之后,两个方向各一个变异体才算守住。
+- ★**假 Relay 只看得见「发了什么」,看不见「对面的执行器认不认」**:`exec -s <x>.sh` 把语言标成 `bash`,假 Relay 上的用例一直全绿;真实 Linux Agent 上是「不支持的 lang: bash」——Linux 端到端首轮才红。请求体里的枚举值(语言 / 任务类型 / 状态名)要对着执行器的入口校验核一遍,不能靠测试自己认定。
+- **起名字之前先量它到底做什么**(上一批的教训再犯一次):`isLinuxAgent` 改名成 `usesShDialect` 时顺手把语义从「是 Linux」改成「该用 sh」,可它的调用点里有一半是只有 Linux 才有的东西。改名可以,改语义要把每个调用点都看一遍。
+- **对照用原文**:rescue 的两条对照用的是修前脚本的原文(只换服务名与安装目录),在同样的桩下退出码 0、打印「回滚完成」——不是凭记忆复述「以前大概是这样」。
+- **真实组件的最后一遍**:真实 Relay + 真实 Agent + 真实 CLI;Windows 55 项、Linux(WSL2,dash)51 项——含 `exec -c` 在 Linux Agent 上发的是 script 任务并在远端执行、`net ping [::1]` 两边都通、rescue 脚本对不存在的服务如实失败(退出码 2)、审计里没有任何电源操作下发记录。
+
+**第五轮第一批(2026-12-22,Go SDK 与 MCP 服务器)**:31 测(client 22、cmd/reins-mcp 9),869 → 900;对象是 SDK 的任务 / 文件传输 / SSE 与 MCP 服务器的参数入口,每条先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-22 Go SDK 与 MCP 服务器`。这一批的方法教训:
+- ★**端到端里「怎么都过不了」的那一项,先读被测系统的日志再改脚本**:60 个并发 SDK 任务 52 个超时,第一反应是把并发数调小绕过去;翻 Relay 日志才看到一行行 `收到 NACK … reason=pool_full,回退 pending`,再对着代码确认补投只在 Agent 重连时发生。压不上去的不是脚本,是被测系统的一个缺陷(Relay 调度,见「下一步」)。
+- ★**变异体对原有用例存活,先问是测试没守、还是两处改动重叠**:MCP「不追加 stderr」那个变异体对刚写的用例存活——不是用例没写,是 SDK 的错误里已经带了 stderr 第一行,同一个断言两处都能满足;把关键信息放到第二行才分得清。重叠的修复要有各自分得开的断言。
+- ★**时钟相关的用例把时钟钉死**:任务 ID 的序号在 Linux 上杀不掉(纳秒戳本来就不重复)——把取时间的函数做成变量、钉成常数,哪个平台都确定地验;真实时钟那条并发用例留着当复现。
+- ★**基线没有对应的 API 时,对照脚本标 n/a,不硬凑**:SDK 修前没有公开的 `Download`,端到端对基线跑时那两项如实标成 n/a,修前证据由客户端单测给。
+- ★**门禁脚本的退出码必须反映结果**:自己的一条龙门禁只把各步的退出码打印出来、自己永远退出 0——第一遍最终轮 golangci-lint 报了 6 条 `bodyclose`(SDK 里把关流包进了辅助函数,linter 认不出),它照样打印「gates exit=0」,是逐行读输出才发现的。改成任一步不过就非零退出,并拿修前那份导出做了红绿对照(旧脚本退出 0、新脚本退出 1)。这和 go-rmm 自己的 `check-docs.sh` 在 2026-11-18 修掉的 `set -e` 静默死是同一类病:看门禁要把每一步的结果读到,别只认最后一行的退出码。
+- **平台分支的用例要在那个平台上跑;变异脚本的「失效」一栏要当红看**:三个变异体因为改完留下没用的 import / 引用了不存在的变量而编译不过,换成能编译的写法才算数;只在 Linux 上跑的用例在 Windows 上是 SKIP,变异体当然「存活」。
+- **白盒替代慢链路**:没法在测试里等 60 秒,就把客户端的 Timeout 调小、让假 Relay 等得比它久——测的是「这条路走不走那个带总超时的客户端」,不是 60 秒这个数。
+- **真实组件的最后一遍**:真实 Relay + 真实 Agent + 真实 `reins-mcp`(stdio JSON-RPC)+ 仓库外的 SDK 探针;Windows 36 项、Linux(WSL2,dash)34 项——修前同一套脚本 16 过 / 17 不过、11 过 / 20 不过(Linux Agent 上 `reins_run_command` / `RunCommand` / `StreamCommand` / `Sysinfo` 全是 `POST /api/tasks: HTTP 400`)。
+
+**第五轮第二批(2026-12-22,Relay 调度)**:30 测(relay 27、internal/taskstore 3),900 → 930;对象是 Agent 工作池满之后 pending 任务的去向与投递记账,每条先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-22 Relay 调度`。这一批的方法教训:
+- ★**自己的修复也要从头审读**:修完、用例全绿、变异杀光之后把 diff 再读一遍,发现三处自己引入的问题——补投「一出错就停」让过不了租户闸的任务永远挡在队首(等于换一种形式把「卡在 pending」带回来)、两条补投抢同一条任务时输掉的凭据被白扔、帧写不出去还接着往下写;每处先补红用例再修。全绿只说明用例问过的问题都答对了。
+- ★**对照要对着正确的基线**:第一次拿 `ad70775`(第四轮修 SDK 任务 ID 之前)当「修前」,60 个并发只产生 4 个不同的任务 ID、58 个协程在轮询同一条任务——「58 个完成」是被上一批的缺陷搅乱的假象;换成 main(`e08881a`)才复现「52 个卡到超时」。修前证据用的树必须是这个分支真正分出来的那一个。
+- ★**端到端的「前提」项不过,先看是不是平台太快**:Linux 上 `echo` 几毫秒就跑完,60 个并发占不满 4 个位置,整段 0 次拒收——「全部完成 / Attempt 都是 1」是绿的,其实没走到补投;给每个任务睡 0.5 秒之后才真的经过「被拒 → 等空位 → 补投」。并发阶段要有一项证明「池真的满了」,否则那一段是没测到东西的绿。
+- ★**等「状态变了」不等于等「处理走完了」**:在途计数在状态转换之后才更新;「在途在写帧之前加」那条用例等到状态回到 pending 就放行,减在途那一下可能还没落——变异体 M21 在 Windows 上杀、在 WSL 上漏。改成等拒收处理的最后一步(补投会列一次 pending,用存储装饰器发信号)再放行,两个平台连跑都确定地杀。
+- ★**变异体挂错用例 = 假存活**:M29「一出错就停」挂在「过不了闸」那条用例上存活——那种任务现在在挑任务时就滤掉了,补投里不会再出这种错;能走到那一行的是超过最大投递次数的任务。每条变异体要挂在真正走到那行代码的用例上。
+- ★**用例的前提让用例自己说**:「输掉竞争」那条第一版拿 `probe` ×2 当「两个空位」——`probe` 是「至少一个」不是「加一个」,凭据只有 1 个,怎么修都不过(假红);改成 `slotFreed` ×2,并断言凭据数是 2。前提错了的红不是红证据。
+- ★**门禁跑在中途版本上也有价值,但最终代码上必须重跑**:第一遍门禁跑的是第二版之前的代码,逮到 4 条 staticcheck 和一处测试收尾的数据竞争(`httptest.Server.Close` 不等被劫持的 WebSocket 上的处理函数,迟到的 NACK 读 `s.db` 撞上 `Close` 写它)。
+- **真机端到端的修前 / 修后**:真实 Relay + 真实 Agent + 仓库外的 SDK 探针,Windows 12 项、Linux(WSL2,dash)12 项;修前同一套脚本两个平台都是 6 过 / 6 不过(60 个并发 Windows 只完成 8 个、Linux 完成 12 个,其余卡到调用方超时;Attempt 全是 2;短任务卡 78 秒)。
+
+**第五轮第三批(2026-12-22 ~ 23,任务 ID)**:33 测(relay 22、internal/taskstore 6、internal/uniq 2、cmd/reins 3),930 → 963;对象是任务 ID 与「创建不覆盖」,外加顺着「拿时钟当 ID / 名字」扫出来的同类(cron 规则 / `task run` / 批量与 DAG 作业 / shell 会话 / 传输 ID / 自动版本号 / 自动快照名),每条先写红测试再修,账目在 CHANGELOG `[未发布] — 2026-12-23 任务 ID`。这一批的方法教训:
+- ★**查到一类毛病,按「同类写法」把全仓再扫一遍**:任务 ID 查完之后以为收工,按「用时钟当 ID / 名字」(ID / name / key 的赋值里出现 `time.Now`)再搜一遍,又找出 cron 规则的自动 ID 与新建、`task run` 的任务 ID、批量 / DAG / shell / 传输的 ID、更新仓库的自动版本号、CLI 的自动快照名——第四轮把 CLI 的任务 ID 换成 `uniqueNano` 时就漏了 `task run` 这一处(当时没有「每个入口都经过它」的用例)。同类扫描的收尾标准是 grep 结果为零,不是「想不出来了」。
+- ★**「查重」与「写入」之间的窗口靠等是排不出来的**:并发的同 ID 提交要确定地落在那个微秒级窗口里,得把它们卡住——存储装饰器让 N 个请求全部过完查重再一起放行(`barrierStore`);同一个办法用在 cron 规则(接缝 `beforeCronRuleSaved`)和更新仓库(接缝 `beforeCreateBinary`,只靠「先查后建」的变异体 N21 要靠它才确定地死)。并发的「创建不覆盖」没有这种卡点,用例过了也只是没撞上。
+- ★**变异体「编译不过」不算杀**:N22 / N29 删掉一段代码后 `errors` / `fs` 成了未使用的 import,跑器报 BROKEN——改成保留 import 的写法重跑才是真杀。跑器把 BROKEN 单独计数就是这个用处。
+- ★**「ID 生成器坏了也不覆盖」是另一层,要单独验**:把 `uniqueNano` 钉成不动的时钟,电源操作 / cron / 脚本库 / 更新四条入口撞号时报错而不是覆盖先来的那条——只验「ID 不撞」的时候,这一层是没有用例的。
+- **红测改了文本就在修前代码上重跑红**:快照那条用例从「采两次」扩到「采三次」之后,把修好的文件临时换回「只有时钟缝」的版本重跑一遍红,再放回去(逐字节核对)。
+- **改 Go 文件之前先停门禁**:第一遍门禁跑了一分钟,收尾扫描又找出要改的地方——停掉、改完、在最终代码上重跑;在旧代码上跑绿的门禁不算数。
+- ★**自己的修复也要从头审读(又一次)**:修完、全绿、变异杀光之后把 diff 再读一遍,发现同步批量端点里落盘失败的目标被跳过了,「已提交」计数却在落盘之前就加了、审计也照记一笔——任务其实没建出来(更早之前 `SaveTask` 的错误被整个丢掉)。补红用例(存储装饰器让一台落盘失败)再修,变异 2 处。
+- ★**自己新写的用例也会偶发,门禁会逮到**:第二遍门禁的 Windows 步骤红了一条本批新用例(`TestPostTaskSameIDConcurrentOnlyOneWins`):POST 返回时任务帧还在路上,用例立刻去数假 Agent 收到的帧(本机连跑 40 遍才碰上一回)。数「对方收到什么」之前先等它收到;门禁停掉之后 WSL 里那一半要单独清(`wsl-gate-procs.sh`,按工作目录认,不按进程名)。
+- **真机端到端这一批没有做**:对象都在 Relay / CLI 进程内,用例是真 Relay + 真 WebSocket + 真 bbolt / 真文件系统;真实 Agent 上这一批只改了 Relay 发出的 ID 的取值。
+- ★**门禁在 Linux 上逮到一个既有的崩溃,Windows 全绿不算完**:Windows 947 PASS 之后 Linux 的 relay 普通跑与 `-race` 跑都段错误退出(`fatal error: fault`,调用栈 `json.Unmarshal ← GetTask ← deliverTask ← handlePower`)——`GetTask` / `GetResult` 在 `View` 返回之后才解析 `bucket.Get` 给的字节,而那块字节指向 bbolt 的内存映射,只在事务期间有效;并发写入让库扩容、旧地址被解除映射,读到就是段错误。撞上它的是「同时提交 40 个电源操作」(读任务与写入撞在一起的概率最高),同一个缺陷从 7-22 引入 bbolt 持久化起就在。修法是把解析挪进事务;按「同类写法」扫过全仓——bbolt 的读事务全仓只有 `store.go` 里 9 处,其余 7 处本来就在事务里解析或拷贝。
+- ★**复现这个崩溃要先懂 bbolt 的内联桶**:第一版用例在接缝(读事务刚结束)里把库写大,修前代码却不崩——太小的桶(值 < 1/4 页)被内联在父节点里,只读事务打开时会拷一份到堆上,`Get` 给的字节是堆上的副本,事务结束之后照样能读;把桶写到几 KB 才复现(仓库外的探针逐字节看 `/proc/self/maps` 定的)。
+- ★**「写大」的用例对 `GetResult` 不确定**:扩容之后新映射可能盖回旧地址,失效的那块内存里数据还是对的——把 `GetResult` 改回去的变异体 N44 拿它去杀、活了下来;改成在接缝里关库(映射一定被解除)的两条用例(任务 / 结果各一条)才确定地死。用例杀不死变异体时先问「这条用例的杀法是不是概率性的」。
+- ★**wsl.exe 的参数里带 `|` 会变成管道**:`wsl.exe … bash x.sh pkg 'A|B' 3` 到了 WSL 里被拆成三条命令(退出码 127、`$3: unbound variable`),第一遍还以为跑过了——正则写进文件、参数传 `@/mnt/d/…/x.txt`;看退出码,别只看最后一行有没有 `ok`。
+
+**第五轮第四批(2026-12-23,任务存储关闭)**:3 测(都在 internal/taskstore),963 → 966;对象是 `Store` 的关闭路径,账目在 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节。这一批的方法教训:
+- ★**并发用例把所有操作混在一起轮着调,杀不死「某一个方法没持锁」**:第一版用例 12 个协程轮着调 24 个操作、中途关库——修前代码上必红(20 份数据竞争报告),但变异守护里「只去掉一个方法的锁」的 4 个变异体全部存活:没持锁的那一次读 `s.db` 被别的访问挤出竞态检测的窗口。改成每个操作单独一轮(8 个协程只调它)才全杀、连跑两遍都是。并发用例的「修前红」和「守得住每一个变异体」是两回事。
+- ★**Windows 全绿不算完(又一次)**:这条缺陷在 Windows 上不带竞态检测完全看不出来(用例修前修后都绿)。给「关库要等正在进行的读取返回」补了一条靠接缝的用例(`afterReadView` 把一次读卡在「事务已结束、还没返回」上),修前在 Windows 与 Linux 上都红——并发语义里能靠卡点确定地验的那部分,不要只交给竞态检测。
+- ★**改并发语义会波及既有用例**:上一批两条「读事务刚结束 store 被关」的用例在接缝里调 `Store.Close`——`Close` 一旦要等读方法返回,就成了自己等自己(读方法持读锁、`Close` 等写锁、读方法在等接缝返回)。改成关底层的 bbolt 库(验的仍是「解析在读事务里做完」),变异体 N43 / N44 在改过的用例上仍然杀死。改锁之前先把「谁会在持锁期间回调出去」过一遍。
+- **变异体清单的三种「编译不过」**(这次三个都踩了):清单里重复声明跑器已有的常量、清单末尾多写一个 `];`、单个替换对套了两层方括号——跑器报 BROKEN 或语法错误。清单的结构约定照着上一份能跑的抄,别凭记忆写。
+
+**第五轮第五批(2026-12-23,传输与隧道的通道登记表)**:24 测(Relay 20 / Agent 3 / CLI 1),966 → 990;账目在 CHANGELOG `[未发布] — 2026-12-23 传输与隧道的通道登记表` 节。这一批的方法教训:
+- ★**从外面打不到的分支,变异体会替你指出来**:Agent 侧「登记时不存在才登记」是并发两次 open 的兜底,前一道拨号前的检查已经把顺序的重复挡住——变异实验去掉它,只走 `HandleOpen` 的用例照样绿。这个窗口中间隔着一次真拨号,从外面没法确定地卡住,只能直接调 `add` 验。兜底逻辑要么有一条直接调它的用例,要么就承认它没被守着。Relay 侧到期检查的「到点时发现有人在读就不关」同理(计时器在轮询流接上时停掉,从外面没法让它正好在那一毫秒点火)。
+- ★**「修了」之后顺着同一条线再问一句「还有没有下一个窗口」**:这一批头一版加了「没人在读时丢帧」,看着把「隧道帧挡住 Agent 连接」修完了;再把「轮询流在读、Agent 正按背压等着,这时轮询流断了」想过一遍,才发现处理函数只在进等待之前看一次「有没有人在读」——等进去之后消费者走了它不知道,还要等到 60 秒到期。★这条从 HTTP 外面写成的用例修前修后都绿(轮询处理函数走了之前还会顺手取走一两帧,生产者多数时候正好趁空隙重新看到「没人读」),换成直接对会话验才确定地红。时序上撞运气的缺陷,端到端用例绿了不算证伪。
+
+**第五轮第六批(2026-12-23,Agent 控制面)**:11 测(Agent 11),990 → 1001;账目在 CHANGELOG `[未发布] — 2026-12-23 Agent 控制面` 节。这一批的方法教训:
+- ★**「会不会带崩进程」放到子进程里考**:panic 带崩的是整个测试进程,测试进程里没法既带崩又断言。用例的场景在子进程里跑(`exec.Command(os.Args[0], "-test.run=^名字$")` 加一个环境变量),父进程只看退出码和输出——修前子进程退出码 2、输出里有 panic 与协程栈(两条栈分别证实了「`TrySubmit` 协程 → `runTask` → `Dispatch`」和「`recvLoop` → `connectAndServe` → `Run`」两条路径)。
+- ★**数协程要按协程块数,不能数栈里的函数名**:同一个协程的栈里写协程的函数名出现两次(帧本身 + 「created by …」)——按字符串数,3 个泄漏数成 6 个。第一次量出来的数和预期对不上时先把数法验证一遍(这次是写了个一次性的诊断用例把栈打出来看)。
+- ★**时序缺陷用「把回调压住」卡成确定的**:「Wait 一返回就发 Exit、不等读协程」是个赛跑,直接跑多半看不出来。让输出帧的回调阻塞在一个通道上(= 网络写还没完成),进程这时已经退出——Exit 先发就确定地暴露;修前那一遍还顺带看到尾部输出整个丢了。先保证红是确定的红,再修。
+- ★**同一个缺陷在相邻代码里还有没有**:读数据连接的重连循环时去对照主连接怎么做的(主连接早有「稳定 60 秒后复位退避」),数据连接没有;读会话的退出路径时对着 `cmd.Wait()` 的文档核了一遍读写顺序。同一类处理在两处各写一份时,拿修过的那处当检查表去读另一处。
+- **修前红取在「基线 + 只供用例用的挂点」上,要在证据里写明**:新用例引用了还不存在的挂点(退避等待函数、登记方法),纯基线编译不过——先加挂点(行为未改)再取红。挂点本身不改行为,但要靠变异体和读 diff 确认这一点。
+- **每条红都要对得上预期的原因**:这一批用例自己写错过两处(「缺 ID」的票据给了 ID、按最新序号判断是哪一段结束)——红的原因和预期不一样时先怀疑用例。
+
+**第五轮第七批(2026-12-23,PowerShell 反馈面)**:32 测(executors 21、client 4、cmd/reins-mcp 5、cmd/reins 1〔CLIXML 的 2 条挪去 internal/clixml,那一行净 -1〕、internal/cmdpolicy 1;改写的 5 条既有用例不计数),1001 → 1033;账目在 CHANGELOG `[未发布] — 2026-12-23 PowerShell 反馈面` 节。这一批的方法教训:
+- ★**先量「调用方实际拿到什么」,再谈解法**:问题问的是「模型对 PowerShell 不熟」,量下来一大半是工具没把实话交给模型——stderr 丢了、位置算错了、语法错误没有行列号。58 个探针脚本 + 把四种调用方式放在同一批脚本上对拍,才定的方案;凭印象会先去做提示词。
+- ★**「藏得住」要实测**:`Get-Variable` 不带 `-Scope` 会连父作用域的变量一起列——把包装脚本的变量挪到全局作用域之后,列出来还是 6 个;改成「记 `$?` 的那句直接 `exit 1`、不借全局变量,用完的变量在用户脚本开跑前删掉」才降到 1 个。第一版的断言写的是 0,实际做到的是 1(脚本块自己躲不掉),断言跟着实测改成 1。
+- ★**补量补出来的问题,红用例要取在新实现上**:BOM、包装脚本的变量、`<` 的提示三条是实现做完之后才量出来的,各自先写了红用例再改——不是在老调用方式上红过一次就算数。
+- ★**变异体存活只说明「手头的用例杀不死它」**:第一轮 10 个存活里有真缺口(不带括号的 `switch $x { … }` 里的顶层 `return` 认不出来,「失败后 return」的退出码会从 1 变成 0)、有断言太弱的用例(两条)、也有多余的代码(三处)——同一个「存活」三种处置:补实现、补断言、删代码;「等价」要说得出为什么等价,说不出的不算。也有判错的:「点源之后按 `$?` 退出」被对拍表判成多余删掉了,全量测试跑出 Defender 那条红才找回来(对拍表里没有「调用脚本块这一句自己出错」的情形)——变异体存活只说明「手头的用例杀不死它」,删不删代码要再看一眼它防的是什么。跑器的判定规则把测试输出里的「syntax error」字样当成了编译错误(5 个被杀的被记成「编译不过」),改成「测试自己红了就算被杀」。
+- ★**验「前面有东西拦着」的用例,后面那一步不能有副作用**:既有五条用例登记的是真 PowerShell 执行器、只断言「不成功」——`Stop-Service -Name WinDefend -Force` 默认策略里没有规则,每次测试都真的执行,是测试机上的 Defender 在拦(老调用方式下进程起不来:`fork/exec … Access is denied`;新调用方式下 AMSI 报「此脚本包含恶意内容」);`Format-Volume -DriveLetter C` 也真的跑过。在提权的终端里跑 `go test` 就是另一回事。现在登记的是只记录的执行器,并断言它 0 次被调用。
+- **门禁的每一步都要有「本机跑不了时拿什么顶」的答案**:WSL 卡死之后 lint / vet / 交叉编译改在 Windows 上对着 LF 副本跑(golangci-lint 从源码构建 CI 同版本),Linux 测试与竞态以 CI 为准,文档里写明哪些数是推算的。
+- **写进 Go 源码注释里的「看不见的字符」会让整个包编译不过**:注释里原样贴了 BOM(为了说明报错长什么样),`illegal byte order mark`——描述不可见字符时写 `U+FEFF`。
+- **命令行 / heredoc 里写带转义的 JS 会被吃掉一层**:修正变异体锚点的脚本用 heredoc 写,`\\t` 到了 JS 里成了真制表符,锚点全对不上——带转义的内容一律用写文件工具落盘。
+
+**文档更正(2026-12-24,只改文档)**:所有者问「规模化面建设得如何」,对着代码核了一遍——README 中英文、DEPLOYMENT.md、站点首页和这份 AGENTS.md 都写着「多 Relay 通过 Redis 共享 TaskStore + Pub/Sub 事件联邦,已实现并有测试」,而 go.mod 里从来没有 Redis 客户端,两份草稿(redis_store.go / event_federation.go)在 v4.2 就删掉了。全部改成实情(单 Relay 是目前唯一的形态;Agent 的 relay_urls 只是连不上就换一个,各 Relay 状态不共享;单 Relay 的上限没有压测数据)。教训:**「已实现」要拿 go.mod 的依赖、文件在不在、测试在不在三样对着看**;同一份文档里相隔几十行就有一句「实测仍待环境」,前后矛盾本身就是信号。账目在 CHANGELOG `[未发布] — 2026-12-24 文档更正` 节。
+
+**第五轮第八批(2026-12-24,Agent 配置与服务控制)**:16 测(agent 106 → 117;删 5 条只测了测试辅助方法的),1033 → 1044;账目在 CHANGELOG `[未发布] — 2026-12-24 Agent 配置与服务控制` 节。这一批的方法教训:
+- ★**子代理的候选清单只能当线索**:两条是读代码就坐实的(`attempt++` 加在副本上、服务管理命令写死名字),一条读了代码才知道要改主意(「服务模式不校验配置」没照 install / run 的办法拒绝启动——无人值守的 Agent 因为一处笔误失联更糟,改成修正并告警),还有几条读下来是要留所有者的取舍。每条都先写红用例。
+- ★**本机开不了竞态检测器时,拿 CI 当取红的运行器**:带一条还没修的用例开草稿 PR,CI 报了 `WARNING: DATA RACE`(tunnel.go:190 读、回调被换掉那一行写),修后同一条 CI 变绿。代价是多跑一遍 CI(约 3 分钟);确定性断言(配置被改写)本地就能红,不必等 CI。
+- ★**「只转发」的入口先落地,用例打在它上面**:新函数还不存在时红用例编译不过。先加一个行为不变的薄入口(`setupAgentCertsWithRetry` 只调一次原函数、`loadServiceConfig` 只读文件),用例打在它上面——红的只能是行为。
+- ★**「验证 flush 失败时放回队列」的用例根本没调 flush**:`TestResultQueueFlushFailureRequeues` 只做了 drain → requeue 的往返,而这两个方法生产代码里一次都没调过——连同三条只测辅助方法的用例一起删掉,换成真的对着关闭的连接反复 flush。用例的名字说了什么,得对着它调的东西看一眼。
+- **修完之后才补的用例,用一次性变异体反证**:Relay 拒绝不重试 / 续签 / 注册失败不落盘 / 超时的接线——5 个变异体(不看 CA 解析结果、503 也重试、拒绝了也重试、不带超时、地址非法不报错)全部被杀。
+- **直接拿结构体构造的对象,加字段时要留退路**:用例里有 `&Agent{cfg: …}` 不经 `NewAgent`;给 Agent 加「当前 Relay」字段后,这些用例以「连不上」的形式红——取值要能退回配置里的值。
+
+**第五轮第九批(2026-12-24,自更新与看门狗)**:20 测(agent 117 → 134、relay 397 → 400),1044 → 1064;变异守护 22 处(全杀);账目在 CHANGELOG `[未发布] — 2026-12-24 自更新与看门狗` 节。这一批的方法教训:
+- ★**同一条链两头各自取红、各自修**:「操作员改 Host → Relay 把地址写进任务 → Agent 带凭证去取」先在 Relay 侧取红(`download_url` 里出现了 `attacker.example`),再在 Agent 侧取红(别的主机收到了 `Authorization: Bearer …`),两头都修——先升哪一头都挡得住,旧 Agent 配新 Relay、新 Agent 配旧 Relay 都安全。
+- ★**变异体存活先问「用例漏了什么」,别急着定性成等价**:「不按实际字节数拦」的变异体首轮存活——用例只断言了「报错、不留文件」,而删掉限读之后事后检查照样报错;要钉的性质是「读够上限就停」(不然防不住磁盘被写满),补上「对方没能把 256MB 倒完」才杀掉。
+- ★**拿旧测试对变异体跑一遍,「空过」要说准**:审计「新的在前」的第一条断言外层条件永远不成立;可把排序反过来拿 HEAD 上的测试跑,整条用例是红的——后面分页那段还有一条断言拦着。空过的是那一条断言,不是「排序反了也没人管」;照子代理报告的口径写就是夸大。
+- ★**接缝没铺到的地方,测试会去动真的东西**:验「落位失败时旧版本要回去」的第一版用例报的是「落位失败却报成功」——`execUpdate` 里取当前可执行文件的还是 `os.Executable()`,用例真的把测试程序自己的二进制挪成 `.old-running`、换成了一个 13 字节的假文件(进程还在跑,没炸)。幸好断言是「必须失败」;接缝(`currentExePath` / `updateMarkerPath`)要先于用例铺满整条路径。
+- **坏掉的变异体不算数**:三个变异体首轮是编译不过(删了一段代码留下没用的变量 / 引用了不存在的 `err`)、一个锚点撞了三处,重写后才各归各位——汇总里的 `BUILD-FAILED` / `ANCHOR-MISS` 一律当成「没测」,不能记进「杀死」。
+- **三处「换不进去怎么办」抽成同一个函数**:看门狗 `rollbackSlave`、健康自检 `RollbackUpdate`、`execUpdate` 落位失败各写了一遍,两处是错的、一处不看结果;现在是同一个 `putBackInPlace`(改名,不行就按字节拷回去,两样都不行返回错误),三条路径的用例都对着它验。
+
+**第五轮第十批(2026-12-24,文件传输会话与对负载敏感的断言)**:3 测(agent 134 → 137),1064 → 1067;账目在 CHANGELOG `[未发布] — 2026-12-24 文件传输会话` 节。这一批的方法教训:
+- ★**「对负载敏感」先在负载下跑,再决定改不改**:`GOMAXPROCS=1` / `=2`(协程抢同一两个 P,不动别人的机器)把子代理点名的 10 条各跑 15 ~ 200 遍,合计约 1000 遍,没有一条红——假红没复现,不改。这类写法真正的问题是空过(负载下「还没发生」被当成「不会发生」),而空过是跑不出来的,只能读代码:十处里两处是「结果一到就睡固定时间」,改成先等结果处理完;一处本来就先等状态;三处的睡眠只管送达。
+- ★**变异体要打在真正的防线上**:`pumpIfRefused` 里的 `isRefused` 只是省事,真正的闸是 `pumpPending` 里的 `backlog.take`(没凭据不投)——只把前者改成「一律补投」,用例照绿,看着像「用例空过」,其实是等价变异体;两处一起改(补投 + 不要凭据)才红。改测试前后各对同一个变异体跑一遍。
+- **占位要在一开始就放进表里,而不是最后再查一遍**:`HandleInit` 中间有十来个提前返回,「先查有没有、最后再登记」的两步写法在并发下会漏(直连路径的 init 是多个协程同时进来的);先放一个占位会话(查与占在同一段锁里),建成的会话覆盖它,没建成的收尾时撤掉。
+- ★**同一种写法要按「哪条会被关的通道被谁消费」扫一遍,不要只修撞上的那一处**:撞上的是「等 ready 的通道被关 → 空指针」,同一个处理函数往下 30 行还有「等校验结果的通道被关 → 空指针」,上传 / 下载 / 开隧道三处等 ready 里只有两处判了空、开隧道那处回的是 504「agent 返回空 ready」。按通道的关闭点(`takeXferLocked` 关了哪些)把消费点逐个过一遍才补全。
+- ★**核对锚点用的副本要确认是新的**:变异体清单的锚点是对着「LF 副本」核的,而刷新副本的命令把文件名写成了 `xxx.go.go`——读的一直是开工时的旧副本,「核对过」的行号是旧代码的,三处变异体锚点对不上(方向还反了:旧副本里下载那段超时行没有注释,现行代码里有)。副本脚本打印「副本校验和 = 源校验和」,对不上就停;跑整份清单之前先过一遍只核对锚点的空跑(`MUT_DRY=1`)。
+- **变异体自己死锁不算杀死**:把「轮询不存在的隧道时现登记通道」写成在持着 `xferMu` 时调会去拿同一把锁的登记函数——用例挂到 200 秒被超时判死,看着是 KILLED,实际考的不是想考的东西。变异体要忠实还原修前的行为(锁内直接登记),被断言杀死才算数。顺带把测试服务器的收尾加固(`httptest.Server.Close` 卡住就记一行,不再让整包测试跟着挂到 go test 的超时)。
+- ★**「修前会怎样」别从推理写进账目——把修好的文件换回去跑一遍**:收尾时 CHANGELOG 里已经写了「修前轮询流断开后通道还留着、帧会挡住 Agent 连接」,对着修前代码跑那条端到端用例却是绿的:修前的轮询处理函数退出时会清通道,帧是静默丢的;「挡住连接」是这一批把会话改成留到隧道关闭之后才有的风险。每一条「修前 …」要么有修前红的用例对着,要么标明是读代码的推断。
+
 ---
 
 ## 下一步(Next Steps)
 
 按优先级排序的演进方向:
 
-> **2026-11-18 欠条复核(债务收口战役)**:未划掉的三项——①水平扩展 Redis 联邦实测(待环境:本机无 Docker/Redis)、②Linux 执行器补齐(systemd/包管理/journalctl,大特性)、③控制台租户/组织管理 UI+审计回放(大特性)——均需 owner 决策或环境,维持原状。仓内文档承诺扫描:审计 tail 注释承诺已由 `/api/audit/query` 接棒收口(2026-11-13,CHANGELOG 有账)、三份 web 拷贝(web//console/web//relay/web/)实测逐位同步、OpenAPI 含全部审计端点、非测试 Go 代码 TODO/FIXME 零标记。
+> **2026-11-18 欠条复核(债务收口战役)**:未划掉的三项——①水平扩展 Redis 联邦(2026-12-24 更正:不是「待实测」——草稿已在 v4.2 删除、没有实现,对外文档同日改成实情)、②Linux 执行器补齐(systemd/包管理/journalctl,大特性)、③控制台租户/组织管理 UI+审计回放(大特性)——均需 owner 决策或环境,维持原状。仓内文档承诺扫描:审计 tail 注释承诺已由 `/api/audit/query` 接棒收口(2026-11-13,CHANGELOG 有账)、三份 web 拷贝(web//console/web//relay/web/)实测逐位同步、OpenAPI 含全部审计端点、非测试 Go 代码 TODO/FIXME 零标记。
 
 ### P0 — 生产硬化
+
+**第三轮加固已做(2026-12-17 ~ 18,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-18`)**:控制台注入一类(图片字段 / 能力名 / 进度 / 批量报错原文 / 取消按钮)+ SSE 重连丢监听 + 重复卡片 + 刷新后结果显示成 JSON;Agent 注册自报字段收敛(能力白名单集中在 `proto.Cap*` / `IsKnownCapability`);`/install.ps1` 与 `/api/bootstrap` 单引号烘焙 + Host / 参数校验;传输完整性(畸形摘要不 panic、过大 `.part` 丢弃、Relay 入口校验 `?sha256=`);路径策略解析上级链接目录;cron 规则(省略 enabled = 启用、重复 ID 409、ID / 表达式落库前校验、帮助文案改 5 字段);CLI(`-h` 退出码、`events` 短 task_id / `--filter` / `--json`、deploy retry 与 validate、`config set` 假成功 / 正则 / 编码 / 缺失文件、`task stream` 退出码);流式端点审计 / 离线排队 / 订阅时序与 SDK `StreamExec` 的 EOF 空转 / 256KB 截断 / 60 秒超时;`deploy/openapi.yaml` 修掉 `/api/tasks` 重复定义,补齐 6 个缺失的端点与 `DELETE /api/crons/{id}` 的路径形态。门禁新增四道:控制台核对脚本、三份拷贝逐字节一致、能力标记过 proto、OpenAPI 契约与路由对账。
+
+**这一轮没做、留给下一批或所有者**:
+- **第四轮已做(2026-12-21,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-21 实时输出`)**:stdout 实时外送(Agent → Relay → SSE / 控制事件流)、CLI `task stream` 原样打印与 `logs tail` 真流式、控制台实时输出框;超时如实报告、CLIXML 解码(失败原因可见)、Ctrl+C 取消远端任务、事件总线丢弃日志限速、审计日志关闭的数据竞争。
+- **第四轮第二批已做(2026-12-21 ~ 22,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-21 运维命令`)**:运维命令的参数解析(`parseArgs`)、任务 ID(`uniqueNano()`)、service / proc / logs / sync / snapshot / watch / tag 双方言与失败如实报告、服务名 / 进程名按字面量匹配(PowerShell `-Name` 通配符 / systemctl 通配符 / pkill 正则)、`watch check`、Linux 快照的进程列表、Agent 路径黑名单的边界匹配;Windows 与 Linux(WSL2)两个真实 Agent 的端到端(46 / 62 项)。
+- **第四轮第三批已做(2026-12-22,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-22 net / find / config`)**:`net` / `find` / `config get · backup · diff` 的目标校验(主机名 / 端口 / `--state` 白名单 / 控制字符)、路径按字面量(`-LiteralPath` + `psQuote` / `shQuote`)、按目标平台双方言、不存在就失败;`net check` 的 IPv6(Windows 按地址族建 `TcpClient`、Linux `/dev/tcp/::1/端口`);Windows PowerShell 5.1 带方括号的缺失路径不报错的四个 cmdlet(`Get-Item` / `Resolve-Path` / `Get-FileHash` / `Copy-Item`)→ 存在性一律 `Test-Path -LiteralPath`,已上线的 `config backup` 假成功一并修;Windows 与 Linux(WSL2)两个真实 Agent 的端到端(35 / 37 项)。
+- **第四轮第四批已做(2026-12-22,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-22 分片传输`)**:分片传输的四件远端操作(查已传分片 / 合并 / 查大小 / 查哈希)按目标平台双方言、路径按字面量 + `Test-Path -LiteralPath`、查大小 / 查哈希对绝对路径不再 `Join-Path $ws`、合并失败分三类(`MERGE_FAIL` / Relay 拒收不重试)、合并先写 `.merging` 再改名、平台查不到时分片上传一开始就停、sh 版 SHA256 工具回退;Windows 与 Linux(WSL2)两个真实 Agent 上 60MB 的分片上传 / 断点续传 / 分片下载(15 / 18 项)。
+- **Agent 的 `allow_all_roots` 默认值不生效**(2026-12-22 实测,没动):配置注释 / `config.example.json` / `docs/AGENT-SETUP.md` / Agent 的日志都写「未配置 allowed_roots 默认放开整盘」,实际 `ensureWorkspace` 先把 workspace 与 exe 目录追加进 `AllowedRoots`,`resolveAllowedRoots` 的「整盘兜底」分支走不到——真实默认 = 只允许 workspace 与 exe 目录。把文档改成实际行为,还是让这个开关重新有意义——所有者定。
+- **分片下载的大小自检**(2026-12-22 没动):分片下载的总大小以 CLI 在目标机上探测到的为准;PowerShell 侧的 workspace 探测按进程名列出所有 Agent 的 workspace,同一台机器跑着多个 Agent 且各自的 workspace 里有同名文件时可能认错(探到的大 → 最后一片大小不符、下载失败;探到的小 → 下载到的是被截短的真实文件,靠整文件 SHA256 校验拦住,目标机上算不了哈希时拦不住)。sh 版沿父进程链找,先找到的就是执行这次任务的 Agent,不会认错。根治是让 Agent 在传输协议里报告文件大小(协议改动);便宜的缓解是下载完再向 Agent 要「偏移 = 总大小的 1 个字节」确认文件到头了。
+- **`deploy_init` 模板里的示例步骤是 PowerShell 命令**(`Move-Item app.exe.new app.exe -Force` 等;`rescue` 的两处已在第四轮第五批改成 `-LiteralPath` 并核对结果):模板给的是 Windows 的写法,Linux 的 Agent 上 `deploy run` 的 exec 步骤也只会发 powershell 任务——批量部署与 Linux 上的 playbook 一起看。
+- **★ Relay 不知道 Agent 的工作池有多大**(2026-12-22,第五轮第二批之后剩下的;协议变更,所有者定):补投现在全靠信号——Agent 每结束一个任务补投一个、没有信号按退避探测、重连时全量补投;重连那一下超出的会被拒一轮(之后按位置补)。让 Agent 在注册 / 心跳里带上池大小,才能从一开始就按位置投。
+- **`POST /api/tasks` 写帧失败时回 502,但任务留在 pending**(2026-12-22 没动):补投要等 Agent 重连;要么回 202「已排队」,要么把任务判失败——所有者定。
+- **第五轮第四批已做(2026-12-23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 任务存储关闭` 节)**:任务存储关闭与并发读写的数据竞争、关库不等正在进行的读写(`Store` 换读写锁:`Close` 持写锁,其余方法持读锁)。
+- **显式版本号同名覆盖、上传进行中的版本可被下载到半个文件**(2026-12-22 查自动版本号时看到的,没动):`POST /api/updates/upload?version=vX` 再传一次会截断重写,上传中途断开时二进制已被删掉(同名覆盖的场景下只剩旧的 `.sha256`);下载端点边写边读,靠 Agent 的 SHA256 校验拦住。先写临时文件、传完再改名可以做;同名覆盖是保留还是拒绝——所有者定。
+- **第五轮第五批已做(2026-12-23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 传输与隧道的通道登记表` 节)**:传输与隧道的通道登记表(进行中的 `transfer_id` / `tunnel_id` 回 409、隧道开头的数据不丢、轮询接已有会话、Agent 断线后请求立即结束 / 回 502、没人在读时丢帧、隧道 60 秒没人轮询自动关)。
+- **下载在 Agent 断线后「正常结束」**(2026-12-23 第五批看到,没动):响应头已经是 200,处理函数发完缓冲里的数据就返回——客户端看到的是一个干净结束的短文件,分不清是传完了还是断了(隧道轮询流同理)。可以让 Relay 这时掐断连接(`http.ErrAbortHandler`)让客户端看到意外 EOF,是行为变化,留所有者定。
+- **控制台的 `transfer_id` 是 `"xfer-" + Date.now()`**(2026-12-23 第五批看到,没动):同一毫秒发起两次会撞 ID;以前撞了是顶掉通道(第五批修的那条),现在是后到的回 409——不再静默出错,但报错本身还在。三份相同的 `app.js`(`relay/web` / `console/web` / `web`)要一起改。
+- **第五轮第三批已做(2026-12-22 ~ 23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 任务 ID`)**:同 ID 并发提交只有一个成功(`CreateTask`,bbolt / 内存)、Relay 与 CLI 自己生成的 ID 不撞号(`internal/uniq` 严格递增的纳秒戳;任务 / cron 规则 / `task run` / 批量 / DAG / shell 会话 / 兜底 `transfer_id`)、cron 规则新建的查重与落盘并进一个写事务(`CreateCronRule`)、自动版本号 / 自动快照名撞名不覆盖。
+- **第五轮第二批已做(2026-12-22,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-22 Relay 调度`)**:工作池满之后 pending 的任务按空位补投 / 退避探测 / 重连全量补投、一次投递只记一次 Attempt、下发后的回写不再盖掉先到的回帧、拒收不烧投递次数(`NackToPending`)、在途计数在结果 / 拒收 / 取消三条路径上都减且只减一次、并发投递后到的视为已投递、补投的三处细节(过不了闸的不挡后面的 / 输掉竞争不白扔凭据 / 帧写不出去就停并退避再探);Windows 与 Linux(WSL2)两个真实 Agent 的端到端(12 / 12 项)。
+- **第五轮第一批已做(2026-12-22,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-22 Go SDK 与 MCP 服务器`)**:SDK 的 `RunCommand` / `StreamCommand` / `Sysinfo` 按 Agent 平台选任务类型、任务 / 上传 / 下载的 ID 不再撞号、错误带 Relay 的原因、`Secrets().Delete` 看状态、任务被取消立刻返回、上传 / 下载走流式连接并带大小与 SHA256、SSE 单行上限 64MB、`SubscribeTaskResult` 流结束就返回;MCP 的参数校验、panic 隔离、stdin 超长行退出码 1;Windows 与 Linux(WSL2)两个真实 Agent 的端到端(36 / 34 项)。
+- **SDK 的 `UploadCompressed` / `DownloadDecompressed` 名不副实**(2026-12-22 没动):前者发送前 gzip——Agent 落盘的就是 gzip 数据(注释里写着「Agent 需在写入前解压」,没有实现),后者假设对端发的是 gzip。要么在 Agent 侧实现解压,要么把这两个方法改成如实的名字 / 删掉——所有者定。
+- **MCP 一次 `tools/call` 是同步的、`reins_power` 没有二次确认**(2026-12-22 没动):调用方在它返回之前发来的其它请求要排队,`notifications/cancelled` 不打断正在执行的工具;电源操作经 MCP 调用没有 CLI 那样的 `--yes`——受标签白名单与审计约束,是设计如此,要不要加确认由所有者定。
+- **macOS Agent 没有实测**(没有机器):SDK 的方言选择放宽到了 macOS,sh 版体检在没有 `/proc` 的平台上 `cpu` 是 `null`。
+- **第四轮第五批已做(2026-12-22,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-22 其余命令的旧参数解析`)**:其余命令的参数解析(exec / power / monitor / sysinfo / update / diagnose / compare / inventory / health-check / history / tag / rescue / deploy / alert / file 的参数入口)、`exec -c` 按平台选任务类型、`exec -s` 的 `.sh` 脚本语言(标的是 bash、执行器不认,从来没有成功过)、exec / rescue 按结果给退出码、Relay 403 → 退出码 5、`net ping / dns / trace` 的 `[IPv6]`、`update rollback` 如实报错、`update push -f` 用上传响应里的版本、rescue 脚本核对服务状态、`deploy batch` 与 `target_tag` 如实报「尚未实现」;Windows 与 Linux(WSL2)两个真实 Agent 的端到端(55 / 51 项)。
+- **按标签批量部署**(2026-12-22 没做):`deploy batch` 与 playbook 的 `target_tag` 此前只是文档与半成品,现在如实报「尚未实现」。要做的话得按 `deploy run` 的步骤语义(upload / exec / script / retry / 规则 ack)对每个 Agent 各跑一遍——是个功能,不是补丁;所有者定要不要。
+- **`update rollback` 没有可用的实现路径**(2026-12-22):Agent 只在自更新后 60 秒健康检查失败时自动回滚,没有「回滚」任务类型;手动回滚是 `update push --version <旧版本> --force`。要不要加回滚任务类型,所有者定。
+- **`health-check`(一次性)与 `diagnose` 在 Agent 有告警 / 诊断失败时退出码仍是 0**(2026-12-22 没动):诊断是报告不是检查;要让 `health-check` 按健康状况给退出码是语义决定(定时巡检 `--schedule` 创建失败已是 2)。
+- **`task run` / `task batch` 仍用标准库 `flag`**(写错会报错,只是 `task batch -tag` 与 `exec --tag` 是两种拼法)。要统一的话连同 `--json` 之类的全局 flag 一起看。
+- **Relay 侧维护标签**:`tag add / remove` 现在如实报「改不了」;要真正可用需要 Relay 侧持久化 + 注册时合并 + 审计 + 角色门——产品决策,留所有者。
+- **控制台 CSP**:`index.html` 仍有静态内联事件处理器,加 CSP 要先把它们挪出去(改加载方式)——所有者定。
+- **Agent 子进程的 `CREATE_NO_WINDOW`**:Agent 给子进程只设 `CREATE_NEW_PROCESS_GROUP`;Agent 自己没有控制台时(被平台 `detached` 拉起、计划任务、wscript 启动器),任务的 PowerShell 会新开可见窗口。所有者定(服务安装形态在会话 0 里不受影响)。
+- **第五轮第六批已做(2026-12-23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 Agent 控制面` 节)**:Agent 控制面(执行器 panic 转失败结果、票据信令的校验与隔离、shell 会话的输出顺序 / 重复 ID / ID 校验、数据面连接的写协程与重连退避、任务取消句柄、`lastInput` 的锁)。
+- **第五轮第七批已做(2026-12-23,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-23 PowerShell 反馈面` 节)**:PowerShell 反馈面(Agent 内联命令改走 stdin + 包装脚本、语法预检与提示、受约束语言模式回落、SDK `RunCommandFull` / `CommandFailureError`、MCP `reins_run_command` 带 stderr 与退出码、`internal/clixml` 共用解码、速查表 `docs/powershell-notes.md`)。
+- **第五轮第十批已做(2026-12-24,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-24 文件传输会话` 节)**:文件传输会话拒绝重复的 transferID;对负载敏感的断言在负载下核了一遍(没复现的不改,两处先等结果处理完再断言)。
+- **建议出补丁版(2026-12-24;发版归所有者)**:v4.8.0 ~ v5.0.0 都有「持有 update 权限的操作员可把 Agent 凭证引到别的主机」这条链路(见 CHANGELOG `[未发布] — 2026-12-24 自更新与看门狗` 节);两头升级最好,只升一头也能挡住。
+- **第五轮第九批已做(2026-12-24,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-24 自更新与看门狗` 节)**:自更新与看门狗(下载地址按 Agent 自己的连接拼、Agent 凭证只发自己的 Relay、下载大小上限、自动更新占锁、看门狗查不到不动手、回滚 / 落位失败还原、状态文件计数累加、`.bak` 原子写、`atomicWriteFile` 落盘、四条测试断言)。
+- **第五轮第八批已做(2026-12-24,未随版发布;逐条账目在 CHANGELOG `[未发布] — 2026-12-24 Agent 配置与服务控制` 节)**:Agent 配置与服务控制(时长写法、服务模式修正危险配置、服务管理命令按配置找服务、mTLS 注册的 panic / 超时 / CA 校验 / 失败重试、`saveConfig` 原子写、结果队列「10 次放弃」生效、故障切换不改写配置、TunnelReady 回调加锁)。
+- **子代理清单里还剩的(2026-12-24;都是留所有者的取舍,不是待办)**:`sha256` 为空时跳过校验、健康自检 60 秒写死、`rescueSlaveViaRelay` 没有调用方、看门狗找从服务用的名字写死 `reins-slave`。
+- **受约束语言模式的回落没在真机上验过**(2026-12-23;本机模拟不了,只验了注入的语言模式):建议在真有限制的机器上跑一次 `reins task run -t powershell -c "Write-Output ok"`。
+- **CI 没有 Windows 任务**(2026-12-23 提出,没动):要真 `powershell.exe` 的用例全在本地门禁跑,CI 的 job 都是 `ubuntu-latest`;加不加 `windows-latest` 留所有者。加之前先确认测试里没有真执行的高危命令——Windows runner 上 `go test` 是提权运行的,这一批清掉了最后两条。
+- **TypeScript 版 `reins-mcp`(另一个仓)没跟着改**:它的 `reins_submit_task` / `reins_get_task` 交回去的还是原样的 stderr(新 Agent 是纯文本,没升级的 Agent 是 CLIXML)。
+- **关闭 shell 会话 / `monitor` / 电源操作只结束直接子进程**(2026-12-23 第六批读代码看到,没动):任务进程走 `executors.runManaged`(整棵树收掉),这三处没走——交互会话里起的长驻命令在关掉终端后留着。改不改留所有者。
+- **没有深审的面**:proto 其余消息、Agent 的直连监听等其余面、win32、TypeScript 版 `reins-mcp`。
+- **没量的**:`config set` 在非 CJK 代码页机器上的 ANSI 配置(本机代码页 936 实测后外推);控制台在非 Chromium 内核的表现。
 
 **已完成(2026-11-24,租户隔离加固——外部只读审查 `d739e85` 的结论「共享 Relay 的租户隔离没有贯穿实际接口」;信任模型权威表述见 SECURITY.md)**:
 - ✅ **凭据绑定身份(P0)**:`authorize` 原只比 secret、tenant/role 取请求方**自称**的前缀(旧代码上裸 secret 调 `secret.put` = 201)。现 `authenticate` 维护「凭据→固定身份」索引(`rbac.go`),身份一律取服务端配置条目;`identityFromAuth`(无头默认 admin → cookie 路径恒 admin)已删除,Bearer 与 cookie 同一道闸(`credentialFromRequest` 补 URL 解码)。**多凭据语法无歧义**:不含逗号 = 单凭据(旧格式纯 secret 行为不变);含逗号 = 列表,**每条必须写全** `[:tenant:]role:secret`(全局 admin 写 `:admin:secret`)——列表里出现裸条目/角色非法/secret 复用/租户 ID 非法 → `NewRelay` Fatal。
@@ -267,7 +497,7 @@ reins/
 - ✅ **部署会话痛点四连修**:①cmdpolicy hints 补齐——`schtasks /create` 指引 Register-ScheduledTask(-LogonType Interactive 落桌面会话)、`Stop-Computer`/`Restart-Computer -Force` 指引 `reins power shutdown/restart`(平台原生通道+标签白名单+审计),全部是会话里被拦后手工摸索出的正解;②`-s` 路径防呆——参数是路径形态(盘符/根/点斜杠前缀+单行)但 os.Stat 失败时硬错误,不再把整条路径字符串当脚本文本发远端吃 ParserError(Temp 被清理场景);③deploy PlayStep `timeout` 字段(exec 默认 60s/script 120s 可覆盖——npm install 常超 60s 被中途杀树);④`deploy init <name> [--template basic|zip-node]` 模板生成——zip-node 固化会话验证 5 轮的部署模式(robocopy 退出码 0-7 归一化/npmmirror/排除表/Restart-ScheduledTask/健康检查 retry),`reorderInitArgs` 处理 Go flag 在位置参数后停止解析的坑(`deploy init myapp --force` 的 --force 会被静默吞)。
 - 测试 +18(rulesgate 7/CLI rules 9/hints 1/roots 1,含规则变更失效闭环与 httptest E2E),全量 `go test ./...` 12 包全绿,linux/darwin 跨平台编译门禁通过。
 
-1. **水平扩展验证**:Agent 故障切换 E2E ✅(2026-08-19)——TestAgentFailoverBetweenRelays(双 fakeRelay:主注册→宕机→1s 退避切备用→稳定无抖动)+ TestBuildRelayCandidates(W1 候选去重/主优先);顺带修 Heartbeat 零值 NewTicker panic 兜底。Redis 三层联邦(Store/EventBus)实测仍待环境(本机无 Docker/Redis)。
+1. **水平扩展验证**:Agent 故障切换 E2E ✅(2026-08-19)——TestAgentFailoverBetweenRelays(双 fakeRelay:主注册→宕机→1s 退避切备用→稳定无抖动)+ TestBuildRelayCandidates(W1 候选去重/主优先);顺带修 Heartbeat 零值 NewTicker panic 兜底。Redis 联邦(Store/EventBus)的草稿已在 v4.2 删除,没有实现(2026-12-24 核对:go.mod 里从来没有 Redis 客户端)。
 
 **已完成(rounds 9-10,工作区深度推进)**:
 - ✅ **脚本库路径穿越修复**:`GET/DELETE/POST /api/scripts/{name}` 原 `filepath.Join` 清理 `..` 后逃逸脚本目录,可读删目录外任意文件。现已 handler + 库方法(Save/Read/Delete)双层 `validateScriptName` 校验(字符黑名单 + 解析后路径必须位于脚本目录内)。
@@ -308,10 +538,84 @@ reins/
 - **Windows 下 Git Bash 直跑 reins.exe 偶发 0xC0000142 崩溃(2026-08-31,sess_610cef8e)**:症状为进程零输出直接退出,退出码 3221225794(=0xC0000142 STATUS_DLL_INIT_FAILED),`agent list`/`task run` 全崩,sleep 8 重试无效,次日自愈。**非代码缺陷**——该 exe 静态导入仅 kernel32.dll,崩溃发生在 loader 阶段(Go runtime 尚未启动),同一二进制(8/19 构建)前后均正常;定位为系统环境瞬态故障(desktop heap/会话资源耗尽或 AV 注入 DLL 初始化失败一类,当日机器同时出现文件被其他进程锁定、`rm: Device or resource busy` 等高负载征兆)。**规避**:`powershell -NoProfile -Command "& 'D:\...\reins.exe' <args>"` 包装调用(换了一条进程创建路径,当日实证恢复;注意时间自愈与包装效果的混杂,下次复现时先做三方对照再下结论)。**复现时的三步定位法**:① 同一 bash 里试 `cmd //c reins.exe version` 和 powershell 包装——隔离"Git Bash 创建进程特有"vs"系统级";② 试 `cmd //c ver`/`ping -n 1 127.0.0.1`——若同样 0xC0000142 则是系统级(desktop heap/AV),与 reins 无关;③ 查事件查看器 Application 日志 0xC0000142 记录与 Defender 操作日志。**连带坑**:`-s` 参数语义是"本地文件路径,os.Stat 失败则原样当脚本内容发远端"(`cmd/reins/main.go` uniqueNano 附近),PowerShell 里路径须用反斜杠;Temp 日期切换会清脚本,用前先 `ls` 确认存在。
 - **退出码 1 ≠ CLI 崩溃**:输出含「任务结果 成功: false / 退出码: 1 / 耗时」+ `reins: 任务执行失败` → 是远端脚本失败(常见为内嵌 JS 双引号/`$` 未转义的 ParserError,stderr 可能 GBK 乱码"锟斤拷"),reins 进程本身正常;无结果块且本地零输出退出才是 CLI 自身问题。远端脚本含引号/`$` 用 here-string `@'...'@` 或 base64;中文关键词用 `[char]0x8D37` 构造防编码损坏。
 
-## 已知坑位(踩坑实录)
-
 - **Windows Defender 拦"未签名新文件 rename 顶替运行中服务 exe"**(2026-09-17,4060 生产更新实证):`os.Rename(新文件 → 服务exe名)` 确定性 Access denied(4 次复现,与账户/ACL 无关——LocalSystem+全控+写测试通过),但同操作回滚(rename 原文件归位)与改名到其它名字、CopyItem 到同目录全部畅通。**绕法(生产验证过的 copy 舞步)**:脚本任务里 `Copy-Item exe→.bak` → `Rename exe→.exe.old-running` → `Copy-Item 新→exe` → 写 `.update-pending` 标记 → `Register-ScheduledTask+Start-ScheduledTask` 延迟重启(分离 powershell 子进程在服务会话内不执行,schtasks /create 又被命令策略拦——按拦截提示走原生 cmdlet)。根治=构建签名。dev 机(已脱敏)无此拦截,标准 push --path 直接过——**同构机器行为不同,更新失败先做 rename/copy 差分测试再选路径**。
 - **线上 relay 的 unit 文件与运行参数漂移**:`-install-token` 在运行进程有、unit 文件没有,systemctl restart 会静默丢参数——替换二进制前 diff `ps` 与 unit 的 ExecStart,以运行态为准补齐再重启(2026-09-17 实操踩到)。
+- **桌面会话里别经 e2e-fusion 平台跑控制台套件(2026-12-18)**:平台的进程驱动器用 `detached: true` 起 relay / agent(子进程没有控制台),而 Agent 给自己的子进程只设 `CREATE_NEW_PROCESS_GROUP`——UI 提交的 powershell 任务会新开可见窗口。按标志位推断、没有实测(实测就得弹一次窗)。要跑同样的步骤就让 relay / agent 继承当前(隐藏的)控制台:verify 技能的 `launch`,或自写脚本里 `spawn` 不设 `windowsHide` / `detached`。
+- **`git archive` 在本机会输出 CRLF**(`core.autocrlf=true`;原始 blob 0 个 CR、默认导出 492 个):做与 CI 等价的 LF 导出要 `git -c core.autocrlf=false -c core.eol=lf archive`。WSL 的 git 认不了这个工作树(`.git` 文件指向 `D:/…`,报 not a git repository)——文件清单在 Git Bash 侧生成再交给 WSL。golangci-lint 在 CRLF 工作树上格式化器全量报红(256 条),同样要先 LF 导出。★本机 Git Bash 的 `sed -i`(GNU sed 4.8)会把整个文件的 CRLF 变成 LF(探针实测:2 行 CRLF → 0)——仓库里存的就是 LF,提交内容不受影响,只是工作树行尾会混;批量替换后 `git ls-files --eol <文件>` 看一眼,别被「LF will be replaced by CRLF」的警告带偏去怀疑内容。
+- **WSL 里 `wsl.exe … bash -c '…'` 带引号 / 重定向会被改写**:一律写成脚本文件再 `bash /mnt/d/…/x.sh`;多行 `node -e` 不出结果,同样走脚本文件;内联 `node -e "…"` 代码里的 `>` / `|` 还会被当成重定向 / 管道(2026-12-21 实测:箭头函数的 `=>` 被吃掉,在仓库根误建了一个叫 `l.slice(0` 的空文件)——带箭头函数 / 正则的代码一律写成 `.js` 再跑;`cut -c` 截中文会乱码(文件本身是合法 UTF-8),截断放在 JS 里按字符做。
+- **gofmt 会把 doc 注释里的 `''` 变成智能引号**:注释里要写 `'\''` 这类字面量,放缩进代码块。Windows 的 `gofmt -l` 对 CRLF 检出没有区分力(每个文件都报)——用 `tr -d '\r' | gofmt -d`,或 LF 导出后跑。
+- **用脚本给源码打补丁会损坏文件**:Python heredoc 打补丁三次弄坏测试文件(代理转义把文件截断、`\a` / `\\n` 被吃、sed 留下半行)。改文件只用编辑工具,写盘后 `go vet` 一遍。
+- **PowerShell 5.1 的四个坑**(都真机踩过):无 BOM 的 `.ps1` 里的中文被按 ANSI 误读并吃掉下一行(一次性核对脚本存 UTF-8 BOM);`` `u{…} `` 转义不支持;`Set-Content` 默认按 ANSI 回写;双引号串里 `$…` / `$(…)` 会展开——烘焙 / 拼接进脚本的值一律单引号字面量。
+- **PowerShell 把报错序列化成 CLIXML**(2026-12-21):stderr / stdout 被重定向时报错与进度记录写成 `#< CLIXML` 块,每行报错一个 `<S S="Error">` 元素、行尾是 `_x000D__x000A_`、进度是 `<Obj>`。消费 PowerShell 输出的地方要解码而不是整块删掉(CLI `filterCLIXML` / 控制台 `cleanPS`,两份规则必须一致);块会切在几块输出中间,实时打印要攒到收尾。长报错行被 PowerShell 按控制台宽度硬折行(`ItemNotFoundEx` / `ception`),还原后原样保留。
+- **`task_progress` 不都是进度文案**(2026-12-21):`step=stdout`(`proto.StepStdout`)是 stdout 的一块原样字节。自己消费 `/api/tasks/stream` 或 `/api/events` 的程序要按 step 分流。
+- **流式端点单条流最长 600 秒**(任务超时 + 10 秒,封顶 600);Relay 在 `task.Timeout + 10` 秒时回 `timeout` 事件,客户端断开**不会**取消任务(要取消走 `POST /api/tasks/cancel`)。`logs tail --timeout` 因此压在 590 以内。
+- **控制台改了要三份同步**:`relay/web/`(Relay 内嵌、实际生效)、`web/`、`console/web/`;`TestConsoleAppCopiesIdentical` 逐字节比对,核对脚本 `relay/testdata/console_harness.js`(`go test ./relay -run TestConsole` 调起,CI 装了 node)。
+- **e2e 截图与量尺寸前先确认停在看得见的页面**(2026-12-21):控制台的结果流在「概览」页;停在「任务执行」页时 `querySelector` 查得到 DOM、`clientHeight` 却是 0。`getClientRects` 把一行里的空白段单独给一个矩形,数视觉行按 `top` 坐标数。
+- **CLI 子命令的参数解析一律用 `parseArgs`**(2026-12-21):声明带值的 flag,位置参数不含 flag 的值,不认识的参数报错。旧写法 `extractArg` + `posArg` 把 flag 的值数成位置参数(`service start -a agent name` 的服务名是 agent id),只剩 exec / deploy / diagnose / multi_agent / rescue / update / power / monitor / file / sysinfo / workflow 几处没迁,新代码别再手写。
+- **任务 / 传输 ID 一律走 `uniqueNano()`**(2026-12-21):裸的 `time.Now().UnixNano()` 在 Windows 上背靠背会撞(本机 200 个里 56 个),Relay 对重复 `task_id` 回 409。
+- **运维任务的失败要带原因、退出码按约定**(`runOps` / `runOpsDialect`,2026-12-21):任务失败 2、等待超时 3;错误里带远端 stderr(CLIXML 解码后)。`main` 用 `exitCodeFor`(`errors.As`)取退出码,`fmt.Errorf("…: %w", err)` 包过一层也认得——别再用类型断言。
+- **交给会解释值的程序之前先问它怎么解释**(2026-12-22):PowerShell 的 `-Name` 认通配符(`Get-Service / Stop-Service / Get-Process / Stop-Process`)→ `psLiteralName`;systemctl 把 `* ? [` 当模式 → Linux 服务名含这些字符直接拒;`pgrep / pkill -x` 按正则 → `regexp.QuoteMeta`;Linux 进程名超过 15 个字符按名字永远查不到。
+- **PowerShell 按 `$?` 给进程退出码**(2026-12-21):最后一条语句报了错(即使 `-ErrorAction SilentlyContinue`)退出码就是 1;「找不到也是正常答案」的命令末尾要显式 `exit 0`(`$ErrorActionPreference = 'Stop'` 的真错误照样非零)。stderr 上还有模块首次加载的进度记录(CLIXML),与 stdout 合并着读会把输出冲散——Agent 本来就分开收,测试也要分开(`runPS`)。
+- **测试里跑远端脚本,调用方式要与 Agent 的执行器一致**(2026-12-21):sh 是写临时文件 + `sh <文件>`(`runShell`;Linux 上是 dash,`bash -c` 过了不代表 dash 过);PowerShell 是 UTF-8 前缀 + `-EncodedCommand` + stdout / stderr 分开收(`runPS`)。
+- **Agent 的文件路径策略默认只允许 workspace(`<exe 目录>/workspace`)与 exe 目录**(2026-12-22 实测):`allow_all_roots: true` 这个默认值不会生效(启动时先把这两个目录追加进了 `AllowedRoots`,后面的「整盘兜底」分支走不到)——与配置注释 / 示例配置 / 文档不符,口径留所有者。端到端里的远端目录要放在 workspace 之内;往别处 upload / sync push 会被逐文件拒绝(`路径策略拒绝`),不是 CLI 的 bug。黑名单里的系统目录条目在路径边界上匹配(`~/bin`、`/opt/etc-tools` 放行)。
+- **PowerShell 的报错原文随系统界面语言**(本机中文):真实执行测试的断言只认「失败 + 输出里带目标名」;状态名(`Running` / `Stopped`)与 CLIXML 的结构不随语言变。
+- **Git Bash 传参的四个坑**(2026-12-21):`//` 开头的参数被吃掉一个斜杠(节标记错位一个字符,而子串匹配照样成功);`MSYS_NO_PATHCONV=1` 之后 `/c/…` 路径不再转成 `C:\…`(给 node 的路径要写成 `C:/…`);命令行里的正则 / 参数一带 `|` 就被当成管道(传给 `wsl.exe … bash s.sh 'A|B'` 也一样,关键字写进脚本文件);给 wsl.exe 的输出里中文经控制台代码页回来是乱码(文件本身是合法 UTF-8,落盘后再读)。
+- **Bash 工具里两百多行的 heredoc 会在半行处被截断**(2026-12-21):写盘的源码少了后半截,`go build` 才报语法错。大段内容用写文件工具落盘。
+- **Windows PowerShell 5.1:路径带方括号时,`Get-Item` / `Resolve-Path` / `Get-FileHash` / `Copy-Item` 对不存在的目标不报错**(2026-12-22 实测,24 种组合;`Get-Content` / `Get-ChildItem` / `Select-String` / `Get-Acl` / `Move-Item` 照常报错,`Test-Path -LiteralPath` / `[IO.File]::Exists` 判断正确):PowerShell 脚本里「文件 / 目录不存在就失败」一律显式 `Test-Path -LiteralPath`(`psDirCheck`、`findStatPS`、`configBackupPS`、`syncListRelPS`),别指望 `$ErrorActionPreference = 'Stop'`——这类 cmdlet 的「不存在」不触发它。另外 `Test-Path $f`(位置参数)是 `-Path`:路径带方括号的**真实**文件也返回 False(实测 5.1 与 7.6.11 都如此;`chunked_download.go` 的现有写法 `if (Test-Path $f) { (Get-Item $f).Length }` 对这种文件输出 NOTFOUND),必须写 `-LiteralPath`(分片传输的查大小 / 合并原来也是位置参数,第四轮第四批收掉)。四个 cmdlet 不报错这条只在 Windows PowerShell 5.1(5.1.26100)上有,PowerShell 7.6.11 上照常报错——Agent 的 PowerShell 执行器调的正是 5.1 的 `powershell`。
+- **`TcpClient` 的构造函数决定地址族**(2026-12-22 实测):无参构造只走 IPv4、`InterNetworkV6` 只走 IPv6,`DualMode` 都是 False;`$c.Connect('::1', 端口)` 是把地址当主机名去解析、必然报错。IP 字面量用 `[System.Net.IPAddress]::Parse()` + 对应地址族的构造函数,主机名两种各试一次。bash 的 `/dev/tcp/` 在 Ubuntu 24.04(bash 5.2)上只认不带括号的 `::1`(`/dev/tcp/[::1]/端口` 报 Invalid argument),Git Bash 里两种写法都通——Windows 上过不了这一关的验收。
+- **量具要先在已知答案上自证**(2026-12-22 踩到三次):(a) 量报错原文时把 stdout / stderr 合并再滤 CLIXML,正常输出被一起删掉,看着像「脚本没输出」——两路分开收,探针里放一条必然有输出的对照;(b) 端到端里「powershell 任务 0 个」配上「任务总数 ≥ 20」才发现任务列表的字段在 `request` 下面、解析不到就数出 0;(c) PowerShell 的中文报错经控制台代码页出来是 GBK 字节,落盘的探针文件不是合法 UTF-8(读文件工具打不开)——落盘时把非 ASCII 换掉再看。
+- **CLIXML 里被折行的报错,每一段是一个独立的 `<S>` 元素**(2026-12-22):长路径按控制台宽度折开后,按整串在输出里找不到;断言「报错里提到路径」先把 `</S><S S="Error">` 与 `_x000D__x000A_` 去掉再找(`mustFailPSUnwrapped`)。
+- **别拿会自己停的系统服务当测试前提**(2026-12-22):`w32time` 是触发启动的,「它在运行」会随机器状态失效(#20 合并第二天本机就 Stopped,`TestWatchRulePSRealExecution` 红)。要「一个在运行的服务」就现找一个不会自己停的。
+- **macOS 默认没有 `sha256sum`**(2026-12-22 写分片传输的 sh 版时想到):sh 脚本里算哈希要有回退(`sha256sum` → `shasum -a 256` → `openssl dgst -sha256`),见 `cmd/reins/chunked_remote.go` 的 `sha256()` 函数;一个都没有时如实失败、不动分片。给目标机写脚本之前先问「这个命令一定有吗」。
+- **带构建标签的测试文件里的辅助函数,别的文件引用不了**:`chunked_remote_windows_test.go` 里写的 `writeChunkParts` / `trickyChunkDir` 被无标签的 sh 用例引用,Linux 上编译不过——两边共用的辅助函数放无标签的文件里。`sha256Hex` 这类常见名字先 grep 一遍(已有一个在 `chunk_sha_test.go`)。
+- **Git Bash 里 `$PWD` 是 `/c/…` 形态**,与 Go 给的 `C:\…` 不同:sh 脚本输出的路径别拿 Go 的路径去逐字比(要比就用脚本拿到的同一个写法,或者只认形状)。
+- **bash 脚本里写 `//` 注释是语法错**(`syntax error near unexpected token '('`):从 JS / Go 切过来时最容易带。
+- **变异体「存活」先看那条用例在这台机器上跑没跑**:只在 Linux 上跑的用例(要 `/proc`)在 Windows 上是 SKIP,变异体当然「存活」——看 `--- SKIP` 行,再拿到 WSL 里跑。
+- **Windows PowerShell 5.1:`$ErrorActionPreference = 'Stop'` 下把原生命令的 stderr 合流(`2>&1 | Out-Null`)是终止性错误**(2026-12-22 实测;进程退出码 1、后面的语句不执行);`2>$null` 丢弃则不会(`sc.exe stop <不存在的服务> 2>$null | Out-Null` 之后照常往下走)。rescue 的脚本靠 `2>$null`,先探针确认过才敢留在 `Stop` 下面。
+- **标准库 `flag` 遇到第一个非 flag 参数就停,别用手写重排去兜**:`deploy init` 此前靠一个手写的 `reorderInitArgs` 把 flag 挪到名称前面(所以「flag 写在名称后面」碰巧能用),但名称后面多出来的位置参数仍被悄悄丢掉。子命令的参数一律用 `parseArgs` / `parseArgsSpec`。★写这一条时我先把话说反了(以为修前 `--template` 写在后面不生效)——拿修前的代码跑了一遍用例才看清:重排函数在,红的是多出来的名称那一条。结论写进文档之前,先在修前的代码上跑一遍。
+- **同一个判断被多处调用时,改语义之前把调用点都看一遍**:`isLinuxAgent` → `usesShDialect` 改名时顺手放宽了语义,可调用点里一半是只有 Linux 才有的东西(`/proc`、systemctl)。现在是两个判断:通用的 sh(`usesShDialect`)与 Linux 专属(`isLinuxAgent`)。
+- **端到端里的破坏性命令先让被测系统拒绝**(2026-12-22):电源操作的 Agent 不带 `power_allowed` 标签 → Relay 一律 403;会真的执行 `sc.exe` 的脚本先确认本机没有那个服务与安装目录。要验证的量换个出口读(二次确认的提示里回显延迟)。
+- **临时工作树里跑测试会留下产物**:`deploy init` 修前对多出来的名称不报错、在当前目录生成 `node.playbook.json`——基线工作树里跑完红证据记得看 `git status`。
+- **heredoc 里的 `\\t` / `\\n` 会被转成真的制表符和换行**(2026-12-22 踩了三次):用 `cat <<'EOF'` 写出来的脚本 / 源码里,本该留在字符串字面量里的转义序列变成了真字符——Go 报 `string literal not terminated`、JS 报 `Invalid or unexpected token`。要写带转义的源码,用编辑器 / Write 工具直接落文件,或者用 `String.raw`。
+- **命令行参数里的 `|` 会被当成管道**(后台执行器里引号也护不住):`wsl.exe … bash -c "a | b"`、`node x.js "M05|M21"` 都会被从 `|` 处切开—— 含 `|` 的参数走脚本文件,或者一次传一个。
+- **MSYS(Git Bash)的 `/proc` 是模拟的**:`/proc/stat` 全 0(算出来的 cpu 是 null)、起进程又慢(sh 体检脚本一遍十几秒,WSL 里 1 秒)——依赖真实 `/proc` 的用例只在 Linux 上跑,Windows 上 SKIP。
+- **PowerShell / sh 执行器的失败结果是 `exit exit status 127`**(Agent 包装的原话,不是谁写错):排错的信息在 stderr 里,错误文案要自己把 stderr 带上。
+- **`http.Client.Timeout` 连读 body 也算**:拿带 60 秒总超时的客户端去拿一个流(`resp.Body` 交给调用方慢慢读),读到 60 秒就被掐断——流式请求要走没有总超时的那个客户端,期限用 ctx 给。
+- **SDK 探针要自己的 go.sum**:仓库外的程序 `replace` 到工作树之后,被测模块自己的依赖(`google/uuid` 等)还是要 `go mod tidy` 一遍才编得过。
+- **Git Bash 里 `grep -c $'\r'` 数不出 CRLF 文件**(模式只剩一个 CR 时被当成空模式,每一行都匹配:纯 LF 的样本也报满):判断行尾用 `cat -A`、`od -c` 或按字节数。照着这个数写的「CRLF 完好」是错的结论——工作树里几个 Go 文件是 LF、几个是 CRLF(提交时 git 统一成 LF,不影响仓库),脚本按每个文件原有的行尾写回即可。
+- **`bodyclose` 只认调用点上的 `resp.Body.Close()`**:「读完剩下的 body 再关」包成 `defer drainAndClose(resp.Body)` 就报 6 条「没关」——拆成只负责读的 `drainBody`,关流留在调用点上的延迟闭包里。
+- ★**bash 脚本是边读边执行的**(2026-12-22):Linux 基线那遍还在跑,我原地改了脚本(给并发阶段换慢一点的命令),它后半段读到错位的内容、报语法错误退出,那一遍作废重跑。跑着的脚本要改,先等它跑完,或者复制一份改。
+- **`httptest.Server.Close` 不等被劫持的 WebSocket 上的处理函数**:假 Agent 断开之后 Relay 侧的 goroutine 还在处理迟到的一帧,测试的清理已经把 store 关了——竞态检测报的是真的(读 `s.db` 与 `Close` 写它并发)。关 store 之前先等注册表清空(处理 goroutine 退出时会注销)。
+- **日志里的中文关键字不能写在命令行上**:Git Bash 里 `grep "收到 NACK" relay.log` 什么都匹配不到(转码了);关键字放进 node / bash 脚本文件里,结果再落文件用 Read 看。
+- **`for (const x of s.matchAll(...)` 少一个右括号**报的是 `Unexpected identifier`,报错位置指向循环体——先数括号,别去怀疑中文和正则。
+- **inline 的多行 `node -e` 不可靠**(引号、反斜杠、`|` 都会被 shell 吃掉):改成脚本文件;要改脚本里的一个锚点,用编辑器改,别再用 `node -e` 去替换。
+- ★**工作树是 CRLF 的**(2026-12-22):`core.autocrlf=true`,索引 LF、工作树 CRLF(个别被按 LF 写的补丁脚本改过的文件是 LF)。补丁脚本要「读时转 LF、写回还原」;`gofmt -l` 直接对工作树跑每个文件都报——先 `tr -d '\r'` 到临时文件再查。
+- **单引号里的 `|` 也会被当成管道**(2026-12-22):`node mutate.js … 'N22|N29'` 被拆成两条命令,前一条的输出进了不存在的 `N29'`,只看到「'N29' 不是内部或外部命令」。只跑子集时正则别带 `|`(写 `N2[29]`)。
+- **中文正则不能放在 `node -e` 里**(2026-12-22 又犯):`node -e "…"` 里的中文模式被转码,静默地一行都不匹配、也不报错——模式放进脚本文件,结果落文件再用 Read 看。
+- **`POST /api/tasks` 回 202 时任务帧可能还没到假 Agent**(2026-12-23 门禁上偶发一次):响应写在 WS 写入返回之后,假 Agent 的读循环是另一个 goroutine——数「Agent 收到几条」之前要等它收到(`waitBacklog`),不能在请求返回后立刻数。
+- **取「修前红」时把修好的文件换回修前的版本,跑完再打回补丁要逐字节核对**(2026-12-23):`git checkout HEAD -- <文件>` 之后跑红,再跑补丁脚本——对着事先留的副本 `cmp`,相同才算数(这次留的是 `store.fixed.go`)。补丁脚本自己也要先修到能跑(这次第一版把 `once` 的参数顺序写反了,报出来的锚点是一串空白)。
+- **核对用的副本悄悄是旧的**(2026-12-23):给变异体清单核锚点的 LF 副本,刷新命令把文件名写成了 `xxx.go.go`——之后每次「刷新」写的都是另一个文件,读的是开工时的旧副本。表现是「对着副本核过的锚点」在跑器里报 0 次。副本脚本要打印「副本校验和 = 源校验和」并对不上就停;别只看命令没报错。
+- **包在模板字符串里的清单,注释里不能有反引号**(2026-12-23):变异体清单生成器把清单包在 `String.raw` 模板里,清单的一行注释里写了个反引号——整份脚本语法错误,而报错位置指向几行之外的一个 `${…}`。清单里只放代码,说明写在外面。
+
+- **后台执行器把正则里的「|」当成管道(第二次踩)**(2026-12-23):给变异跑器传筛选正则 `^R(0[1-9]|[12][0-9]|3[0-4])\b`,后台任务里被 cmd 拆成几条命令、立刻退出;工作树没留下变异(跑器逐个恢复,校验和核过)。筛选用例的正则改成在脚本里按编号区间拼(`tools/mut-run.js`),命令行里不放「|」。
+- **变异体自己「编译不过」的三种写法**(2026-12-23):`if` 的一侧连同左花括号一起删掉(后面多出一个右花括号)、`%w` 换掉之后多出来的参数(`go test` 自带 vet 的 printf 检查)、替换后变量没用上。报 BROKEN 时开 `MUT_DEBUG=1` 看输出末尾的错误行。
+- **测试输出里带 NUL 的字符,Read 工具读不了**(2026-12-23):不安全的会话 ID 里有 `\x00`,修前它被原样打进日志——测试输出先用 `tr -d '\000'` 洗一遍再读。
+
+- **WSL 卡死:`wsl.exe -d Ubuntu-24.04 -- …` 一律 `Wsl/Service/ERROR_TIMEOUT`**(2026-12-23;`wsl -l -v` 显示 Running、`vmmemWSL` 工作集只剩 15 MB、主机当天没睡过;6 次重试全部超时)。里面跑着所有者的 cloudflared 与定时任务,没重启。替代门禁 `D:/Temp/reins-r3/tools/lint-win.sh`:把工作树按仓库原始字节导出成 LF 副本(`git archive`,与 CI 检出等价),在 Windows 上跑 gofmt / `go vet`(Windows + 交叉 linux、darwin)/ 6 个平台交叉编译(`-o <目录>/`,Windows 上没有 `/dev/null` 可写)/ golangci-lint v2.12.2(在独立的临时模块里 `go build -mod=mod github.com/golangci/golangci-lint/v2/cmd/golangci-lint`;只 `go get` 不 tidy 会缺 go.sum,先 tidy 又会把这个没人 import 的依赖整个剪掉)。Linux 原生的测试与竞态检测替代不了,以 CI 为准。
+- **数行尾别用 `grep -l $'\r'`**:在 Git Bash 里批量传文件时模式里的 CR 被吃成空串,空模式匹配所有行——360 个文件全报「有 CR」,而 gofmt 报 0 处不干净。按字节数(`node tools/eolcount.js`)。
+- **WSL 的报错是 UTF-16LE 输出**:按 UTF-8 读是一行乱码,Read 工具还会把整个文件判成二进制;要看内容得按 `utf16le` 再解一遍,而且只打印末尾几行(整份按另一种编码解出来的是乱码,会把上下文刷掉)。
+- **「脚本看自己」的写法在两种调用方式下不一样**:脚本自己读 stdin,新老方式下都是空(脚本就是从 stdin 进去的);`$MyInvocation.Line` 老方式是空串、新方式是包装脚本那一行;顶层 `param` 块老方式下被当成命令名(报一条非终止错误、退出码 0)。29 个边角脚本的对拍探针留在 `D:/Temp/reins-r3/b10-probe_test.go.txt`(不入库)。
+- **命令行里带竖线的参数会被外层当成管道**:这一批撞了两次——`-run 'A|B|C'` 接在一个带括号的参数后面、以及给脚本传 `"文件|子串"` 的参数,都被拆成了几条命令(一次凭空多出一个叫 `l.slice(0` 的空文件——内联 `node -e` 里的 `l=>l.slice(…)` 被当成了重定向)。参数里有中文 / 竖线 / 括号 / 反斜杠的,一律走 JSON 或脚本文件。
+- **`git checkout -- 文件` 之前先看这个文件有没有别的没提交的改动**:为了重放文档脚本还原 README.zh-CN.md,把更早改的「黑名单 32 → 34 条」一并冲掉了,核对锚点时才发现、补回。要还原就只还原自己刚写的那一部分。
+- **Read 与创建文件的命令放在同一个并行块里会抢跑**:读到的是「文件不存在」。先跑命令、再读。
+- **`t.TempDir()` 写在闭包里,每次调用都是一个新目录**:把 `slaveStatePath = func() string { return filepath.Join(t.TempDir(), …) }` 当接缝,写与读落到了两个不同的文件,用例报的是「文件不存在」而不是它要验的东西——目录取一次存进变量。
+- **命令行里的竖线这一批又撞了两次**,第二次是 `-run 'A|B'` 和 `grep -E 'a|b'` 同时被外层拆开:命令变成几截,一行输出都没有,看着像「都过了」——先看退出码,正则一律走文件(`tools/gotest.js`)。
+- **`Write` 整文件时把 `package main` 写了两遍**:报的是 `non-declaration statement outside function body` / `imports must appear before other declarations`——文件头原本就有一行 `package main`,别在注释块后面再补一行。
+- **入账脚本取数字的键名写错,文档里就是 JS 表示「未定义」的那个词**:这一批有四处(agent 行尾的用例数、relay 行头的两个数、两处「relay 397 → …」),`--check` 只核对锚点、不看值,check-docs 也不扫这个——对着 diff 肉眼读了一遍也没读出来。脚本开头断言每个用到的数都是整数,入账后再扫一遍新加的行里有没有那个词、不是数的值、没换掉的占位符(`tools/docscan.js`;扫到自己的坑位说明这条写的也是它,换个说法)。
+- **测试里改连接对象的字段,要在注册表的锁里改**:「测试协程先写 `conn.origin`、再发请求,处理协程后读」这条先后只靠网络保证,CI 的竞态检测器不认,会报数据竞争;放进同一把锁的临界段它才认。空临界段(`Lock(); Unlock()`)staticcheck 又不认(SA2001)——把写操作本身放进锁里。
+- **起工具文件名之前先看一眼同目录有没有同名的旧工具**:`rowtail.js`、`push-retry.sh` 都是早先批次留下的、参数不一样——直接拿新参数去跑,一个读错了文件、一个打了一行用法就退出,都没报「名字撞了」。
+- ★**任务的结果先于工作池的位置还回去**(2026-12-23):`runTask` 先发结果、协程退出时池才还位置——收到结果立刻重投,位置可能还没还,第二次投递被 NACK。本机(Windows / WSL,含 2 核 `-race` 30 遍)重复不出来,PR 的 CI(2 核 runner、`-race` 加覆盖率)一次就中。用例改成等位置还回来再投;本机重复不出来的时序窗口,把它人为拉长(那一行日志慢 30 毫秒)确定性地复现机制,再改。
+- ★**跑门禁的这台机器上,WSL 的系统时钟比宿主快约 10%,靠每 30 秒一次的回拨(每次约 2.5 秒)纠正**(2026-12-23):门禁的竞态那一步在 WSL 里跑,一条与当批无关的用例(`TestAuditQueryFilterAndPaging`,拿「最近 2.5 秒」做精确断言)红过一次——实得条数比期望多,只有处理器取的墙钟比用例开头取的还早才解释得通;拿单调时钟做参照的探针(`tools/clockprobe.py`,宿主侧再对了一遍 `date`)9 分钟记到 17 次回拨。journald 的「Time jumped backwards」只在大跳时才记,没记到不等于没跳。三条:相对时间的精确断言改成绝对时间戳;WSL 重启之前在 WSL 里量时间不可信(休眠 / 超时都偏快);在 WSL 里跑的门禁红了先看是不是时钟跳了。
 
 ## 进入子项目前先读
 

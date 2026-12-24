@@ -1,25 +1,28 @@
-// CLI tag 命令 — Agent 标签管理(F12 扩展)。
+// CLI tag 命令 — Agent 标签查看(F12 扩展)。
 //
-// 用途:批量给 Agent 打标签(如 env=prod/role=db),用于批量下发/过滤。
-// 标签存在 Agent 侧 config.json 的 Tags map,经 Register 上报到 Relay。
+// 标签存在 Agent 侧 config.json 的 Tags map,注册时上报到 Relay,用于批量下发的目标筛选
+// (reins batch / dag 的 -tag)与展示。CLI 改不了它。
 //
 // 用法:
 //
-//	reins tag add -a <agent> <key=value> [key2=value2 ...]
-//	reins tag remove -a <agent> <key> [key2 ...]
 //	reins tag list -a <agent>
 //	reins tag list --tag env=prod       (按标签过滤 Agent)
+//
+// tag add / tag remove 目前是空实现:标签在 Agent 自己的配置里,要由 Relay 侧维护标签才能
+// 远程修改(未实现)。这两个子命令如实报错,不再假装成功。
+
 package main
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
 // cmdTag tag 子命令入口。
 func cmdTag(cfg config, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("用法: reins tag <add|remove|list> -a <agent> [key=value]")
+		return fmt.Errorf("用法: reins tag <list> -a <agent>(add / remove 尚未实现,见 reins tag add 的说明)")
 	}
 	switch args[0] {
 	case "add", "set":
@@ -29,83 +32,82 @@ func cmdTag(cfg config, args []string) error {
 	case "list", "ls":
 		return tagList(cfg, args[1:])
 	default:
-		return fmt.Errorf("未知 tag 子命令: %s (可用: add remove list)", args[0])
+		return fmt.Errorf("未知 tag 子命令: %s (可用: list)", args[0])
 	}
 }
 
-// tagAdd 给 Agent 打标签(通过下发命令修改 config.json + 重启)。
-func tagAdd(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	if agentID == "" {
-		return fmt.Errorf("-a <agent> 必填")
-	}
-	kvs := extractPosAll(args, "-a", agentID)
-	if len(kvs) == 0 {
-		return fmt.Errorf("需要至少一个 key=value")
-	}
-	// 构造 PowerShell 命令修改 config.json 的 Tags
-	// 注:实际生产应通过 API 直接修改 Registry 的 Tags(而非 Agent 端改文件)
-	// 这里用 Agent 端 config.json + 下次重启生效的方式
-	var parts []string
-	for _, kv := range kvs {
-		if !strings.Contains(kv, "=") {
-			return fmt.Errorf("标签格式错误(需 key=value): %s", kv)
-		}
-		parts = append(parts, kv)
-	}
-	// 下发命令(简化:打印当前标签 + 提示需重启;双方言仅 echo)
-	msg := fmt.Sprintf("标签已更新: %s", strings.Join(parts, ", "))
-	var stdout string
-	var err error
-	if isLinuxAgent(cfg, agentID) {
-		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("echo '%s'; echo '注:需重启 Agent 服务生效'", msg), 10)
-	} else {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Write-Output '%s'; Write-Output '注:需重启 Agent 服务生效'", msg), 10)
-	}
+// errTagNotImplemented 是 tag add / remove 的如实答复。此前的版本让 Agent 回显一句
+// 「标签已更新: …」并提示「需重启 Agent 生效」——远端什么都没改,却显示成功。
+var errTagNotImplemented = fmt.Errorf("标签存在 Agent 自己的配置里(config.json 的 tags 字段,注册时上报),reins 目前改不了它——此前版本只是让 Agent 回显一句「标签已更新」,实际没有修改任何东西。" +
+	"要改标签:在 Agent 上修改 config.json 的 tags 后重启 Agent;要由 Relay 侧统一维护标签,目前尚未实现")
+
+// tagArgs 校验 add / remove 的参数(-a 与至少一个 key[=value]),返回 agent 与键列表。
+// 修前是 extractArg + extractPosAll:不认识的参数悄悄丢掉。
+func tagArgs(args []string, wantValue bool) (string, []string, error) {
+	a, err := parseArgs(nil, args, "-a")
 	if err != nil {
-		return err
+		return "", nil, err
 	}
-	fmt.Println(stdout)
-	fmt.Printf("💡 提示:标签存在 Agent 的 config.json Tags 字段,需重启 Agent 生效\n")
-	fmt.Printf("   或用 -tag 参数批量过滤: reins agent list %s\n", parts[0])
-	return nil
-}
-
-// tagRemove 删除标签。
-func tagRemove(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
+	agentID := a.Get("-a")
 	if agentID == "" {
-		return fmt.Errorf("-a <agent> 必填")
+		return "", nil, fmt.Errorf("-a <agent> 必填")
 	}
-	keys := extractPosAll(args, "-a", agentID)
+	var keys []string
+	for _, kv := range a.pos {
+		if wantValue {
+			if !strings.Contains(kv, "=") {
+				return "", nil, fmt.Errorf("标签格式错误(需 key=value): %s", kv)
+			}
+			keys = append(keys, strings.SplitN(kv, "=", 2)[0])
+			continue
+		}
+		if strings.ContainsAny(kv, "=\x00\r\n") {
+			return "", nil, fmt.Errorf("标签名里不能有 = 或换行: %q", kv)
+		}
+		keys = append(keys, kv)
+	}
 	if len(keys) == 0 {
-		return fmt.Errorf("需要至少一个 key")
+		if wantValue {
+			return "", nil, fmt.Errorf("需要至少一个 key=value")
+		}
+		return "", nil, fmt.Errorf("需要至少一个 key")
 	}
-	msg := fmt.Sprintf("标签已删除: %s", strings.Join(keys, ", "))
-	var stdout string
-	var err error
-	if isLinuxAgent(cfg, agentID) {
-		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("echo '%s'", msg), 10)
-	} else {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Write-Output '%s'", msg), 10)
+	return agentID, keys, nil
+}
+
+// tagAdd 尚未实现:如实报错(不发任务)。
+func tagAdd(cfg config, args []string) error {
+	if _, _, err := tagArgs(args, true); err != nil {
+		return err
 	}
+	return errTagNotImplemented
+}
+
+// tagRemove 尚未实现:如实报错(不发任务)。
+func tagRemove(cfg config, args []string) error {
+	if _, _, err := tagArgs(args, false); err != nil {
+		return err
+	}
+	return errTagNotImplemented
+}
+
+// tagList 列出标签(按标签名排序,输出稳定)。-a 只看一个 Agent;--tag k=v(或直接给一个
+// key=value)按标签过滤。
+func tagList(cfg config, args []string) error {
+	a, err := parseArgs(&cfg, args, "-a", "--tag")
 	if err != nil {
 		return err
 	}
-	fmt.Println(stdout)
-	return nil
-}
-
-// tagList 列出标签。
-func tagList(cfg config, args []string) error {
-	tagFilter := ""
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") && strings.Contains(a, "=") {
-			tagFilter = a
-			break
+	agentID := a.Get("-a")
+	tagFilter := a.Get("--tag")
+	for _, p := range a.pos {
+		if !strings.Contains(p, "=") {
+			return fmt.Errorf("tag list 不接位置参数(要按标签过滤写成 --tag key=value): %s", p)
+		}
+		if tagFilter == "" {
+			tagFilter = p
 		}
 	}
-	// 列出所有 Agent 的标签
 	var resp struct {
 		Agents []struct {
 			AgentID string            `json:"agent_id"`
@@ -115,56 +117,41 @@ func tagList(cfg config, args []string) error {
 	if err := apiGet(cfg, "/api/agents", &resp); err != nil {
 		return err
 	}
+
 	if tagFilter != "" {
-		// 按标签过滤
 		fmt.Printf("匹配 tag=%s 的 Agent:\n", tagFilter)
 		for _, a := range resp.Agents {
 			if matchTag(a.Tags, tagFilter) {
-				var parts []string
-				for k, v := range a.Tags {
-					parts = append(parts, k+"="+v)
-				}
-				fmt.Printf("  %s  [%s]\n", a.AgentID, strings.Join(parts, ","))
+				fmt.Printf("  %s  [%s]\n", a.AgentID, formatTags(a.Tags))
 			}
 		}
-	} else {
-		// 列出所有
-		fmt.Printf("%-30s %s\n", "AGENT ID", "TAGS")
-		fmt.Println(strings.Repeat("-", 70))
-		for _, a := range resp.Agents {
-			var parts []string
-			for k, v := range a.Tags {
-				parts = append(parts, k+"="+v)
-			}
-			tagsStr := strings.Join(parts, ",")
-			if tagsStr == "" {
-				tagsStr = "(无)"
-			}
-			fmt.Printf("%-30s %s\n", a.AgentID, tagsStr)
+		return nil
+	}
+	fmt.Printf("%-30s %s\n", "AGENT ID", "TAGS")
+	fmt.Println(strings.Repeat("-", 70))
+	for _, a := range resp.Agents {
+		if agentID != "" && a.AgentID != agentID {
+			continue
 		}
+		tagsStr := formatTags(a.Tags)
+		if tagsStr == "" {
+			tagsStr = "(无)"
+		}
+		fmt.Printf("%-30s %s\n", a.AgentID, tagsStr)
 	}
 	return nil
 }
 
-// extractPosAll 提取所有位置参数(跳过 flag 及其值)。
-func extractPosAll(args []string, skipFlag string, skipVal string) []string {
-	var pos []string
-	skipNext := false
-	for _, a := range args {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if a == skipFlag || (skipVal != "" && a == skipVal) {
-			skipNext = true
-			continue
-		}
-		if strings.HasPrefix(a, skipFlag+"=") || (skipVal != "" && strings.HasPrefix(a, skipVal+"=")) {
-			continue
-		}
-		if a != "-" && !strings.HasPrefix(a, "-") {
-			pos = append(pos, a)
-		}
+// formatTags 把标签按名字排序拼成 k=v,k=v。
+func formatTags(tags map[string]string) string {
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
 	}
-	return pos
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+tags[k])
+	}
+	return strings.Join(parts, ",")
 }

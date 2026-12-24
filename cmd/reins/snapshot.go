@@ -1,18 +1,28 @@
+package main
+
 // CLI snapshot 命令 — 远端系统状态快照(F9 扩展)。
 //
-// 用途:采集远端系统的完整状态快照(已安装软件/服务/端口/进程/用户/网络配置),
-// 用于变更检测、合规审计、故障排查的"时间点"对比。
+// 采集远端系统的状态(已安装软件/服务/端口/进程/用户),存到本地,用于变更检测、合规审计、
+// 故障排查的「时间点」对比。
 //
 // 用法:
 //
-//	reins snapshot take -a <agent> [--name baseline]   采集快照
-//	reins snapshot list -a <agent>                      列出历史快照
-//	reins snapshot diff -a <agent> <snap1> <snap2>     比较两个快照
-package main
+//	reins snapshot take -a <agent> [--name baseline]   采集并保存快照
+//	reins snapshot list -a <agent>                      列出已保存的快照
+//	reins snapshot diff <snap1> <snap2>                比较两个快照(已保存的名字或 JSON 文件)
+//
+// 修前:take 只打印不保存(「已安装软件」从没采集过、恒为 0),list 指着一个永远为空的目录,
+//	diff 不带 -a 时取不到第二个文件名、坏 JSON 当成空快照全报「无变化」、端口整串算一条差异。
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -33,124 +43,300 @@ func cmdSnapshot(cfg config, args []string) error {
 	}
 }
 
-// snapshotTake 采集系统快照。
-func snapshotTake(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	name := extractArg(args, "--name")
-	if agentID == "" {
-		return fmt.Errorf("用法: reins snapshot take -a <agent> [--name baseline]")
-	}
-	if name == "" {
-		name = "snap-" + time.Now().Format("20060102-150405")
-	}
+// snapshotTakePS 采集 Windows 的状态,输出同构 JSON(列表用换行分隔,端口和用户用逗号)。
+// installed 来自卸载注册表(三个位置),此前根本没有采集、展示时却报「0 个」。
+func snapshotTakePS() string {
+	nl := "`n"
+	return "$ErrorActionPreference='SilentlyContinue';" +
+		"$r=@{};" +
+		"$r.services=(Get-Service | Where-Object StartType -eq 'Automatic' | Select-Object -ExpandProperty Name | Sort-Object -Unique) -join \"" + nl + "\";" +
+		"$r.ports=(Get-NetTCPConnection -State Listen | Select-Object -ExpandProperty LocalPort | Sort-Object -Unique) -join ',';" +
+		"$r.processes=(Get-Process | Select-Object -ExpandProperty Name | Sort-Object -Unique) -join \"" + nl + "\";" +
+		"$r.users=(Get-LocalUser | Select-Object -ExpandProperty Name | Sort-Object -Unique) -join ',';" +
+		"$r.installed=(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object { $_.DisplayName } | Select-Object -ExpandProperty DisplayName | Sort-Object -Unique) -join \"" + nl + "\";" +
+		"$r.hostname=$env:COMPUTERNAME;" +
+		"$r.os=(Get-CimInstance Win32_OperatingSystem).Caption;" +
+		"$r.ts=Get-Date -Format 'o';" +
+		"$r|ConvertTo-Json -Compress"
+}
 
-	// 采集关键状态(双方言,输出同构 JSON:services/ports/processes/users/…)
-	var stdout string
-	var err error
-	if isLinuxAgent(cfg, agentID) {
-		sh := `SVCS=$(systemctl list-unit-files --type=service --state=enabled 2>/dev/null | awk '{print $1}' | sort | paste -sd' ' -)
-PORTS=$(ss -tln 2>/dev/null | tail -n +2 | awk '{print $4}' | awk -F: '{print $NF}' | sort -nu | paste -sd, -)
-PROCS=$(ps -eo comm= | sort -u | paste -sd' ' -)
-USERS=$(awk -F: '$3>=1000 || $3==0 {print $1}' /etc/passwd | paste -sd, -)
-TS=$(date -Iseconds)
-printf '{"services":"%s","ports":"%s","processes":"%s","users":"%s","hostname":"%s","os":"%s","ts":"%s"}' \
-  "$SVCS" "$PORTS" "$PROCS" "$USERS" "$(hostname)" "$(uname -s) $(uname -r)" "$TS"`
-		stdout, err = runOpsScript(cfg, agentID, sh, 30)
-	} else {
-		nl := "`n"
-		cmd := "$ErrorActionPreference='SilentlyContinue';" +
-			"$r=@{};" +
-			"$r.services=(Get-Service | Where StartType -eq Automatic | Select -ExpandProperty Name | Sort) -join \"" + nl + "\";" +
-			"$r.ports=(Get-NetTCPConnection -State Listen | Select -ExpandProperty LocalPort | Sort -Unique) -join ',';" +
-			"$r.processes=(Get-Process | Select -ExpandProperty Name | Sort -Unique) -join \"" + nl + "\";" +
-			"$r.users=(Get-LocalUser | Select -ExpandProperty Name) -join ',';" +
-			"$r.hostname=$env:COMPUTERNAME;" +
-			"$r.os=(Get-CimInstance Win32_OperatingSystem).Caption;" +
-			"$r.ts=Get-Date -Format 'o';" +
-			"$r|ConvertTo-Json -Compress"
-		stdout, err = runOpsTask(cfg, agentID, cmd, 30)
+// snapshotTakeSh 采集 Linux 的状态,输出同构 JSON(列表用空格分隔,端口和用户用逗号)。
+// 包管理器哪个有就用哪个;systemctl 的表头与脚注用 --no-legend 去掉(此前表头的 UNIT FILE
+// 和脚注的「N unit files listed.」都被算成了服务)。
+//
+// 进程列表要把自己所在的进程组排除掉:ps 在管道里取样,总把自己数进去,sort / paste 时有时无——
+// 真实 Linux Agent 上相隔两秒的两份快照 diff 出「+ paste + sort」。Agent 给任务进程单独设了
+// 进程组,所以按进程组过滤只会去掉采集脚本自己的管道。
+func snapshotTakeSh() string {
+	return "SVCS=$(systemctl list-unit-files --type=service --state=enabled --no-legend --no-pager 2>/dev/null | awk '{print $1}' | sort -u | paste -sd' ' -)\n" +
+		"PORTS=$(ss -tln 2>/dev/null | tail -n +2 | awk '{print $4}' | awk -F: '{print $NF}' | sort -nu | paste -sd, -)\n" +
+		"PROCS=$( { ps -eo pgid=,comm= 2>/dev/null || ps -axo pgid=,comm= 2>/dev/null; } | " +
+		"awk -v g=\"$(ps -o pgid= -p \"$$\" 2>/dev/null | tr -d ' \\t')\" '$1 != g { sub(/^[ \\t]*[0-9]+[ \\t]+/, \"\"); print }' | sort -u | paste -sd' ' -)\n" +
+		"USERS=$(awk -F: '$3>=1000 || $3==0 {print $1}' /etc/passwd 2>/dev/null | paste -sd, -)\n" +
+		"INSTALLED=$( { dpkg-query -W -f='${Package}\\n' 2>/dev/null; rpm -qa --qf '%{NAME}\\n' 2>/dev/null; apk info 2>/dev/null; pacman -Qq 2>/dev/null; } | sort -u | paste -sd' ' -)\n" +
+		"TS=$(date -Iseconds)\n" +
+		"printf '{\"services\":\"%s\",\"ports\":\"%s\",\"processes\":\"%s\",\"users\":\"%s\",\"installed\":\"%s\",\"hostname\":\"%s\",\"os\":\"%s\",\"ts\":\"%s\"}' " +
+		"\"$SVCS\" \"$PORTS\" \"$PROCS\" \"$USERS\" \"$INSTALLED\" \"$(hostname)\" \"$(uname -s) $(uname -r)\" \"$TS\""
+}
+
+// snapshotNameRune 快照名里允许的字符:字母数字和 . _ -。
+func snapshotNameRune(c rune) bool {
+	return isASCIILetter(c) || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+}
+
+// validSnapshotName 快照名拼进本地文件名:只许字母数字和 . _ -。
+func validSnapshotName(name string) error {
+	if name == "" {
+		return fmt.Errorf("快照名不能为空")
 	}
+	for _, c := range name {
+		if !snapshotNameRune(c) {
+			return fmt.Errorf("--name 只能含字母、数字和 . _ -,实际 %q", name)
+		}
+	}
+	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("快照名不能以 . 或 - 开头: %q", name)
+	}
+	return nil
+}
+
+// snapshotDir 是某个 Agent 的快照目录(用户缓存目录下的 reins/snapshots/<agent>/)。
+func snapshotDir(agentID string) (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("找不到用户缓存目录: %w", err)
+	}
+	safe := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(agentID)
+	return filepath.Join(base, "reins", "snapshots", safe), nil
+}
+
+// snapshotClock 是自动快照名取时间的地方(测试里钉住)。
+var snapshotClock = time.Now
+
+// snapshotTake 采集并保存快照。
+func snapshotTake(cfg config, args []string) error {
+	a, err := parseArgs(&cfg, args, "-a", "--name")
 	if err != nil {
 		return err
 	}
+	agentID := a.Get("-a")
+	if agentID == "" {
+		return fmt.Errorf("用法: reins snapshot take -a <agent> [--name baseline]")
+	}
+	name := a.Get("--name")
+	fresh := name == "" // 自动名字:不覆盖已有的快照
+	if fresh {
+		name = "snap-" + snapshotClock().Format("20060102-150405")
+	}
+	if err := validSnapshotName(name); err != nil {
+		return err
+	}
 
-	// 存储快照(写到本地文件)
+	stdout, err := runOpsDialect(cfg, agentID, snapshotTakePS(), snapshotTakeSh(), 60)
+	if err != nil {
+		return fmt.Errorf("采集快照失败: %w", err)
+	}
 	if jsonMode {
 		fmt.Println(stdout)
 		return nil
 	}
 
-	// 解析展示
-	var snap map[string]interface{}
+	var snap map[string]any
 	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
-		fmt.Println(stdout)
-		return nil
+		return fmt.Errorf("远端返回的不是快照 JSON: %v\n%s", err, stdout)
+	}
+	// 自动名字撞上已有快照时会换下一个(…-2、-3 …):下面打印的与之后比较用的都是最终落盘的名字
+	name, path, err := saveSnapshot(agentID, name, stdout, fresh)
+	if err != nil {
+		return err
 	}
 
 	fmt.Printf("📸 系统快照: %s\n", name)
-	fmt.Printf("   主机: %s\n", snap["hostname"])
-	fmt.Printf("   系统: %s\n", snap["os"])
-	fmt.Printf("   时间: %s\n", snap["ts"])
-	fmt.Printf("   已安装软件: %d 个\n", countLines(snap["installed"]))
-	fmt.Printf("   自动启动服务: %d 个\n", countLines(snap["services"]))
-	fmt.Printf("   监听端口: %d 个\n", countPorts(snap["ports"]))
-	fmt.Printf("   运行进程: %d 个\n", countLines(snap["processes"]))
-	fmt.Printf("   本地用户: %s\n", snap["users"])
-
-	// JSON 输出(供 diff 使用)
-	fmt.Printf("\n(快照 JSON 已输出,可用 --output json 保存)\n")
+	fmt.Printf("   主机: %v\n", snap["hostname"])
+	fmt.Printf("   系统: %v\n", snap["os"])
+	fmt.Printf("   时间: %v\n", snap["ts"])
+	fmt.Printf("   已安装软件: %d 个\n", countItems(snap["installed"]))
+	fmt.Printf("   自动启动服务: %d 个\n", countItems(snap["services"]))
+	fmt.Printf("   监听端口: %d 个\n", countItems(snap["ports"]))
+	fmt.Printf("   运行进程: %d 个\n", countItems(snap["processes"]))
+	fmt.Printf("   本地用户: %v\n", snap["users"])
+	fmt.Printf("   已保存: %s\n", path)
+	fmt.Printf("   比较: reins snapshot diff %s <另一个快照>\n", name)
 	return nil
 }
 
-// snapshotList 列出快照(简化:本地存储目录)。
+// saveSnapshot 把快照 JSON 写进 Agent 的快照目录,返回最终用的名字与路径。
+// 显式指定的名字同名覆盖(「重新采一份覆盖旧的」);自动名字(fresh)不覆盖已有的快照——同一秒里再采一次
+// 得到 snap-…-2、-3 …,落盘用「不存在才创建」,两个 CLI 进程同时采也不会落到同一个文件。
+// 此前自动名字精确到秒,同一秒里的第二次采集把前一份盖掉,命令照常回「已保存」。
+func saveSnapshot(agentID, name, data string, fresh bool) (string, string, error) {
+	dir, err := snapshotDir(agentID)
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", fmt.Errorf("创建快照目录失败: %w", err)
+	}
+	body := []byte(strings.TrimSpace(data) + "\n")
+	for n := 1; ; n++ {
+		candidate := name
+		if n > 1 {
+			if n > snapshotNameTries {
+				return "", "", fmt.Errorf("快照名 %s 撞名的太多(%d 个)", name, snapshotNameTries)
+			}
+			candidate = fmt.Sprintf("%s-%d", name, n)
+		}
+		path := filepath.Join(dir, candidate+".json")
+		if !fresh {
+			if err := os.WriteFile(path, body, 0o644); err != nil {
+				return "", "", fmt.Errorf("写快照失败: %w", err)
+			}
+			return candidate, path, nil
+		}
+		err := writeNewFile(path, body)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("写快照失败: %w", err)
+		}
+		return candidate, path, nil
+	}
+}
+
+// snapshotNameTries 是自动快照名撞名后最多试多少个序号。
+const snapshotNameTries = 10000
+
+// writeNewFile 写一个新文件:已经存在就回 fs.ErrExist、不动它。
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// snapshotList 列出某个 Agent 已保存的快照。
 func snapshotList(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
 	if agentID == "" {
 		return fmt.Errorf("用法: reins snapshot list -a <agent>")
 	}
-	fmt.Println("快照存储在本地 ~/.reins/snapshots/ 目录")
-	fmt.Println("(用 snapshot take --output json > snap.json 保存)")
+	dir, err := snapshotDir(agentID)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("读取快照目录失败: %w", err)
+	}
+	type saved struct{ name, meta string }
+	var list []saved
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		snap, err := loadSnapshotFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		list = append(list, saved{strings.TrimSuffix(e.Name(), ".json"), fmt.Sprintf("主机=%v 时间=%v", snap["hostname"], snap["ts"])})
+	}
+	if len(list) == 0 {
+		fmt.Printf("Agent %s 还没有快照(用 snapshot take 采集)\n", agentID)
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].name < list[j].name })
+	fmt.Printf("Agent %s 的快照(%d):\n", agentID, len(list))
+	for _, s := range list {
+		fmt.Printf("   %-40s %s\n", s.name, s.meta)
+	}
 	return nil
 }
 
-// snapshotDiff 比较两个快照(需要两个 JSON 文件)。
+// snapshotDiff 比较两个快照:参数是 JSON 文件,或已保存的快照名(按名找要带 -a <agent>)。
 func snapshotDiff(cfg config, args []string) error {
-	snap1 := posArg(args, 1)
-	snap2 := posArg(args, 2)
-	if snap1 == "" || snap2 == "" {
-		return fmt.Errorf("用法: reins snapshot diff <snap1.json> <snap2.json>")
-	}
-	// 读取两个快照文件做 diff
-	data1, err := readFileContent(snap1)
+	a, err := parseArgs(&cfg, args, "-a")
 	if err != nil {
-		return fmt.Errorf("读取 %s 失败: %w", snap1, err)
+		return err
 	}
-	data2, err := readFileContent(snap2)
+	if len(a.pos) != 2 {
+		return fmt.Errorf("用法: reins snapshot diff <snap1> <snap2>(已保存的快照名要带 -a <agent>)")
+	}
+	s1, err := loadSnapshotArg(a.Get("-a"), a.pos[0])
 	if err != nil {
-		return fmt.Errorf("读取 %s 失败: %w", snap2, err)
+		return err
 	}
-
-	var s1, s2 map[string]interface{}
-	json.Unmarshal([]byte(data1), &s1)
-	json.Unmarshal([]byte(data2), &s2)
+	s2, err := loadSnapshotArg(a.Get("-a"), a.pos[1])
+	if err != nil {
+		return err
+	}
 
 	fmt.Println("=== 快照差异 ===")
-	compareSnapshotField(s1, s2, "installed", "已安装软件")
-	compareSnapshotField(s1, s2, "services", "服务")
-	compareSnapshotField(s1, s2, "ports", "端口")
-	compareSnapshotField(s1, s2, "processes", "进程")
+	fmt.Printf("A: %v @ %v\nB: %v @ %v\n", s1["hostname"], s1["ts"], s2["hostname"], s2["ts"])
+	for _, f := range []struct{ field, label string }{
+		{"installed", "已安装软件"}, {"services", "自动启动服务"}, {"ports", "监听端口"}, {"processes", "运行进程"}, {"users", "本地用户"},
+	} {
+		compareSnapshotField(s1, s2, f.field, f.label)
+	}
 	return nil
 }
 
-// compareSnapshotField 比较快照的某字段(行列表 diff)。
-func compareSnapshotField(s1, s2 map[string]interface{}, field, label string) {
+// loadSnapshotArg 先按文件读;文件不存在再当已保存的快照名,到 Agent 的快照目录里找。
+func loadSnapshotArg(agentID, arg string) (map[string]any, error) {
+	data, err := os.ReadFile(arg)
+	switch {
+	case err == nil:
+		return parseSnapshot(arg, string(data))
+	case agentID == "":
+		return nil, fmt.Errorf("读取快照 %s 失败: 文件不存在(要按已保存的快照名找,请带 -a <agent>)", arg)
+	case validSnapshotName(arg) != nil:
+		return nil, fmt.Errorf("读取快照 %s 失败: 文件不存在", arg)
+	}
+	dir, err := snapshotDir(agentID)
+	if err != nil {
+		return nil, err
+	}
+	if data, err = os.ReadFile(filepath.Join(dir, arg+".json")); err != nil {
+		return nil, fmt.Errorf("读取快照 %s 失败: 文件不存在,Agent %s 已保存的快照里也没有(snapshot list 查看)", arg, agentID)
+	}
+	return parseSnapshot(arg, string(data))
+}
+
+func loadSnapshotFile(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseSnapshot(path, string(data))
+}
+
+// parseSnapshot 解析快照 JSON;不是 JSON 对象就报错并指明是哪个文件。
+func parseSnapshot(name, data string) (map[string]any, error) {
+	var snap map[string]any
+	if err := json.Unmarshal([]byte(data), &snap); err != nil || snap == nil {
+		return nil, fmt.Errorf("解析快照 %s 失败: 不是合法的快照 JSON", name)
+	}
+	return snap, nil
+}
+
+// compareSnapshotField 比较快照的某字段,输出按名字排序。
+func compareSnapshotField(s1, s2 map[string]any, field, label string) {
 	v1, _ := s1[field].(string)
 	v2, _ := s2[field].(string)
 	set1 := stringToSet(v1)
 	set2 := stringToSet(v2)
 
-	added := []string{}
-	removed := []string{}
+	var added, removed []string
 	for k := range set2 {
 		if !set1[k] {
 			added = append(added, k)
@@ -161,6 +347,8 @@ func compareSnapshotField(s1, s2 map[string]interface{}, field, label string) {
 			removed = append(removed, k)
 		}
 	}
+	sort.Strings(added)
+	sort.Strings(removed)
 
 	if len(added) == 0 && len(removed) == 0 {
 		fmt.Printf("✅ %s: 无变化\n", label)
@@ -175,59 +363,39 @@ func compareSnapshotField(s1, s2 map[string]interface{}, field, label string) {
 	}
 }
 
-// 辅助函数。
-func countLines(v interface{}) int {
-	s, ok := v.(string)
-	if !ok || s == "" {
-		return 0
+// splitItems 把快照的一个列表字段拆成条目:有换行就按行(Windows 侧的写法;进程名可以带空格),
+// 否则按逗号和空格(Linux 侧端口 / 用户用逗号、其余用空格)。
+func splitItems(s string) []string {
+	var items []string
+	if strings.Contains(s, "\n") {
+		for _, line := range strings.Split(s, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				items = append(items, line)
+			}
+		}
+		return items
 	}
-	return len(splitNewlines(s))
+	for _, part := range strings.FieldsFunc(s, func(c rune) bool { return c == ',' || c == ' ' || c == '\t' }) {
+		if part = strings.TrimSpace(part); part != "" {
+			items = append(items, part)
+		}
+	}
+	return items
 }
 
-func countPorts(v interface{}) int {
+// countItems 快照列表字段里的条目数。
+func countItems(v any) int {
 	s, ok := v.(string)
-	if !ok || s == "" {
+	if !ok {
 		return 0
 	}
-	return len(splitComma(s))
+	return len(splitItems(s))
 }
 
 func stringToSet(s string) map[string]bool {
 	set := make(map[string]bool)
-	for _, line := range splitNewlines(s) {
-		line = trimSpace(line)
-		if line != "" {
-			set[line] = true
-		}
+	for _, item := range splitItems(s) {
+		set[item] = true
 	}
 	return set
-}
-
-func splitComma(s string) []string {
-	result := []string{}
-	current := ""
-	for _, c := range s {
-		if c == ',' {
-			result = append(result, current)
-			current = ""
-		} else {
-			current += string(c)
-		}
-	}
-	if current != "" {
-		result = append(result, current)
-	}
-	return result
-}
-
-func trimSpace(s string) string {
-	start := 0
-	end := len(s)
-	for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r') {
-		start++
-	}
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r') {
-		end--
-	}
-	return s[start:end]
 }

@@ -56,6 +56,12 @@ th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--dim);font-weight:600}
 td:first-child{font-weight:600}
 .yes{color:var(--accent)}.no{color:var(--dim)}.warn{color:var(--y)}
+.shot{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:0 0 18px}
+.shot a{display:block}
+.shot img{display:block;width:100%;height:auto}
+.shot.narrow{max-width:800px;margin:0 auto 18px}
+.shot figcaption{padding:11px 16px;color:var(--dim);font-size:13.5px;border-top:1px solid var(--line);line-height:1.6}
+@media(max-width:679px){.nav-console{display:none}}
 footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid var(--line)}
 .badges{margin-top:16px}
 .badges img{margin:0 3px}
@@ -69,6 +75,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
       <a href="https://github.com/V-T-V/reins">GitHub</a>
       <a href="https://github.com/V-T-V/reins/releases">Download</a>
       <a href="https://github.com/V-T-V/reins/blob/main/README.md">Docs</a>
+      <a class="nav-console" href="#console">Console</a>
       <a href="#ai-agent">AI Agent</a>
       <a href="#quickstart">Quickstart</a>
       <a href="/zh/">中文</a>
@@ -88,7 +95,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
   <div class="badges">
     <a href="https://github.com/V-T-V/reins/stargazers"><img src="https://img.shields.io/github/stars/V-T-V/reins?style=social" alt="stars"></a>
     <a href="https://github.com/V-T-V/reins/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/V-T-V/reins/ci.yml" alt="CI"></a>
-    <img src="https://img.shields.io/badge/tests-641-brightgreen" alt="tests">
+    <img src="https://img.shields.io/badge/tests-1067-brightgreen" alt="tests">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   </div>
   <div class="terminal">
@@ -107,6 +114,49 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
 <span class="g">✅ ok (1.4s)</span> WS-KIOSK-01</pre>
   </div>
 </div>
+
+<section id="console">
+  <div class="wrap">
+    <h2>Every machine your credential can reach, with its info<span class="en">Embedded web console · server-bound identity</span></h2>
+    <p class="lead">The Relay ships with an embedded web console — no separate frontend to deploy. Sign in, and the sidebar lists exactly the machines that credential is allowed to manage: each card carries the agent ID, hostname, OS, agent version, time online, executor capabilities and tags. What you can do with them next depends on the role the Relay binds to that credential.</p>
+    <figure class="shot">
+      <a href="console-demo.gif" target="_blank" rel="noopener"><img src="console-demo.gif" width="960" height="600" loading="lazy" alt="Recording of the Reins web console: an admin sign-in lists three machines, a PowerShell task runs on one of them, a batch goes to every machine tagged env=prod, the audit log shows who did what, and an acme tenant operator sees only two machines"></a>
+      <figcaption>A 35-second recording of a local demo: admin sign-in → a read-only PowerShell command on one machine → a batch to every machine tagged <code>env=prod</code> → the audit log → sign-in as the <code>acme</code> tenant's operator. Real v5.0.0 binaries, three agents on one host; captions added, IDs and hostnames are sample values. The console UI is currently Chinese-language only.</figcaption>
+    </figure>
+    <p class="lead" style="margin-top:34px">Sign in with a tenant's operator credential instead, and the same console shows — and accepts tasks for — only that tenant's machines. The Relay keeps the binding itself: a machine belongs to whichever tenant's credential registered it, and of the <code>tenant:role:</code> prefix a client sends, only the secret is ever matched.</p>
+    <figure class="shot narrow">
+      <a href="console-scope.png" target="_blank" rel="noopener"><img src="console-scope.png" width="728" height="596" loading="lazy" alt="Two screenshots of the console sidebar side by side: the admin credential lists three machines, the acme tenant operator credential lists two"></a>
+      <figcaption>Two screenshots of the same console side by side: the admin credential lists all three machines; the <code>acme</code> tenant's operator credential lists only the two registered under <code>acme</code>.</figcaption>
+    </figure>
+    <div class="grid" style="margin-top:26px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))">
+      <div class="card"><div class="icon">📊</div><h3>Overview</h3><p>Runtime metrics plus a live result stream: task results arrive over Server-Sent Events the moment an agent finishes.</p></div>
+      <div class="card"><div class="icon">⚡</div><h3>Task execution</h3><p>Pick a machine and run PowerShell, a script, a file up- or download, a screenshot or browser automation. Fan one command out to every machine carrying a tag, with per-target progress. Open an interactive terminal; move large files.</p></div>
+      <div class="card"><div class="icon">🗂️</div><h3>Task history</h3><p>Every submitted task with time, ID, type, target, status and parameters. Filter by status, type or agent; click a row to load its result.</p></div>
+      <div class="card"><div class="icon">📜</div><h3>Audit log</h3><p>Who did what, to which machine, when — as an append-only hash chain. Click a row for the full record with its <code>prev_hash</code> and <code>this_hash</code>; export to CEF or Syslog for your SIEM.</p></div>
+    </div>
+    <div class="tbl" style="margin-top:26px"><table>
+      <tr><th>Capability</th><th>admin</th><th>operator</th><th>viewer</th></tr>
+      <tr><td>See machines · task history · audit log <span style="font-weight:400;color:var(--dim)">(own tenant)</span></td><td class="yes">✅ all tenants</td><td class="yes">✅</td><td class="yes">✅</td></tr>
+      <tr><td>Run tasks · scripts · transfers · batch / DAG</td><td class="yes">✅</td><td class="yes">✅</td><td class="no">✖</td></tr>
+      <tr><td>Power actions · agent updates · update uploads</td><td class="yes">✅</td><td class="no">✖</td><td class="no">✖</td></tr>
+      <tr><td>Register an agent</td><td class="yes">✅</td><td class="yes">✅</td><td class="no">✖</td></tr>
+    </table></div>
+    <p style="color:var(--dim);font-size:13px;margin-top:10px">A credential's tenant and role come from the Relay's own table — the prefix a client sends is never trusted. Machines registered with the admin credential are visible to admins only.</p>
+    <div class="terminal" style="max-width:none;margin:26px 0 0">
+      <div class="bar">config — one binary, a handful of flags (full reference in DEPLOYMENT.md)</div>
+<pre><span class="c"># one credential — a plain secret is the global admin</span>
+<span class="g">$</span> ./reins-relay -addr :7780 -token <span class="y">"change-me-to-a-long-random-secret"</span>
+<span class="b">║  reins 服务端已启动!  Web UI: http://localhost:7780  ║</span>
+
+<span class="c"># several credentials — every entry is written [:tenant:]role:secret; the global admin as :admin:</span>
+<span class="g">$</span> ./reins-relay -addr :7780 -token <span class="y">":admin:s0,acme:operator:s1,globex:viewer:s2"</span>
+
+<span class="c"># production hardening — client certs, reverse-proxy prefix, allow-only command policy, webhooks</span>
+<span class="g">$</span> ./reins-relay -addr :7780 -token <span class="y">"…"</span> -mtls -tls-cert server.pem -tls-key server.key \
+    -external-url https://ops.example.com/rmm -policy-allow <span class="y">'^Get-'</span> -webhooks https://hooks.example.com/reins</pre>
+    </div>
+  </div>
+</section>
 
 <section id="ai-agent">
   <div class="wrap">
@@ -155,7 +205,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
     <p class="lead">Teleport changed its license, MeshCentral's agent keeps getting flagged by antivirus, TacticalRMM is a ten-piece Python stack — you deserve a truly open-source, single-binary remote operations plane with enterprise-grade security primitives.</p>
     <div class="grid">
       <div class="card"><div class="icon">🔒</div><h3>Zero inbound ports</h3><p>Agents dial out over a reverse WebSocket, so NAT just works and your hosts are unreachable from the internet — NIST 800-207's "eliminate implicit network trust" in practice.</p></div>
-      <div class="card"><div class="icon">🐴</div><h3>One binary</h3><p>The Relay is a static Go binary (bbolt persistence, zero external deps; optional Redis for horizontal scale). Not a ten-piece Docker Compose.</p></div>
+      <div class="card"><div class="icon">🐴</div><h3>One binary</h3><p>The Relay is a static Go binary (bbolt persistence, zero external deps). Not a ten-piece Docker Compose.</p></div>
       <div class="card"><div class="icon">🪪</div><h3>An identity per device</h3><p>mTLS + built-in CA + CRL revocation; multi-tenant RBAC (admin/operator/viewer) + per-org quotas; command deny/allow lists enforced on both Relay and Agent.</p></div>
       <div class="card"><div class="icon">📜</div><h3>Tamper-evident audit chain</h3><p>Hash-chained audit log + CEF/Syslog SIEM export + session recording. What CISA AA23-025A tells enterprises an approved-RMM tool should look like.</p></div>
       <div class="card"><div class="icon">🤖</div><h3>Reins for AI agents</h3><p>Write ops rules in .reins/rules.md at the repo root — AI and automation must rules-read first and carry a content-hash ack; any rule change invalidates old acks instantly. Read the rules, then touch the server.</p></div>

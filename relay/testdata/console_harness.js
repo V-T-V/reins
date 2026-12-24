@@ -1,0 +1,626 @@
+// 控制台脚本检查工具(go test ./relay -run TestConsole 调起)。
+//
+// 把 app.js 载入带桩的 DOM,按真实使用路径喂入恶意数据(Agent 清单、SSE 事件、批量进度、
+// 任务历史、上传响应),记录每一次 innerHTML 赋值,再逐个做属性级解析:标签名、属性名、
+// 属性值是否带引号、img 的 src、style 里有没有 url(——只要有一处动态插值没转义,解析出来
+// 就会多出一个属性或一个多余的标签。
+//
+// 用法: node console_harness.js <app.js 路径>
+// 退出码: 0 = 无违规;1 = 有违规;2 = 工具自身出错。
+"use strict";
+const fs = require("fs");
+const vm = require("vm");
+
+if (!process.argv[2]) {
+  console.error("usage: node console_harness.js <app.js>");
+  process.exit(2);
+}
+const src = fs.readFileSync(process.argv[2], "utf8");
+
+const harnessErrors = [];
+process.on("uncaughtException", (e) => { harnessErrors.push("uncaughtException: " + (e && e.stack || e)); });
+process.on("unhandledRejection", (e) => { harnessErrors.push("unhandledRejection: " + (e && e.stack || e)); });
+
+// ---- 恶意载荷(每个汇点一个独立标记,违规报告能指回具体字段) ----
+const TAG = (m) => "<img src=x onerror=" + m + "()>";       // 未转义的文本插值 → 多出一个 img 标签
+const BRK = (m) => '1" onmouseover="' + m + '()" x="';      // 属性值里闭合引号 → 多出一个事件属性
+const JS = (m) => "javascript:" + m + "()";                  // URL 类属性
+const SVG = (m) => "<svg onload=" + m + "()>";
+
+// ---- 记录 ----
+const records = [];      // 每次 innerHTML 赋值
+const violations = [];
+const calls = [];        // fetch 调用
+const sources = [];      // EventSource 实例
+let phase = "startup";
+const setPhase = (p) => { phase = p; };
+function record(el, html) { records.push({ phase, id: el.id || el.tagName, html }); }
+
+// ---- DOM 桩 ----
+const registry = new Map();
+const ID_RE = /\sid="([^"]*)"/g;
+function decodeEntities(s) {
+  return s.replace(/&(amp|lt|gt|quot|#39);/g, (m, k) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[k]));
+}
+function makeEl(tag, id) {
+  const classes = new Set();
+  const el = {
+    tagName: String(tag).toUpperCase(), _id: id || "", style: {}, dataset: {}, value: "", checked: false,
+    disabled: false, files: [], children: [], parent: null, _html: "", _text: "", _listeners: {},
+    colSpan: 1, scrollHeight: 0, scrollTop: 0, href: "", download: "",
+    classList: {
+      add(...c) { c.forEach((x) => classes.add(x)); },
+      remove(...c) { c.forEach((x) => classes.delete(x)); },
+      contains(c) { return classes.has(c); },
+    },
+    appendChild(c) { el.children.push(c); c.parent = el; return c; },
+    prepend(c) { el.children.unshift(c); c.parent = el; return c; },
+    after(c) {
+      if (!el.parent) return c;
+      const i = el.parent.children.indexOf(el);
+      el.parent.children.splice(i < 0 ? el.parent.children.length : i + 1, 0, c);
+      c.parent = el.parent;
+      return c;
+    },
+    remove() {
+      if (!el.parent) return;
+      const i = el.parent.children.indexOf(el);
+      if (i >= 0) el.parent.children.splice(i, 1);
+      el.parent = null;
+    },
+    querySelector(sel) { return findAll(el, sel)[0] || null; },
+    querySelectorAll(sel) { return findAll(el, sel); },
+    addEventListener(type, fn) { (el._listeners[type] = el._listeners[type] || []).push(fn); },
+    focus() {}, click() {},
+  };
+  Object.defineProperty(el, "id", {
+    get() { return el._id; },
+    set(v) { el._id = String(v); registry.set(el._id, el); },
+  });
+  Object.defineProperty(el, "className", {
+    get() { return Array.from(classes).join(" "); },
+    set(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+  });
+  Object.defineProperty(el, "innerHTML", {
+    get() { return el._html; },
+    set(v) {
+      el._html = String(v);
+      el.children = [];
+      record(el, el._html);
+      // 页面脚本靠 innerHTML 造出来的元素(<pre id="shell-content">、<input id="shell-input">)
+      let m;
+      ID_RE.lastIndex = 0;
+      while ((m = ID_RE.exec(el._html))) {
+        if (registry.has(m[1])) continue;
+        const child = makeEl("div", m[1]);
+        child.parent = el;
+        el.children.push(child);
+      }
+    },
+  });
+  Object.defineProperty(el, "outerHTML", { get() { return el._html; } });
+  Object.defineProperty(el, "textContent", {
+    get() { return el._text; },
+    set(v) { el._text = String(v); },
+  });
+  if (id) el.id = id;
+  return el;
+}
+function findAll(root, sel) {
+  const out = [];
+  const visit = (n) => {
+    n.children.forEach((c) => {
+      if (sel[0] === "." ? c.classList.contains(sel.slice(1)) : sel[0] === "#" ? c.id === sel.slice(1) : c.tagName === sel.toUpperCase()) out.push(c);
+      visit(c);
+    });
+  };
+  visit(root);
+  return out;
+}
+
+const STATIC_IDS = ["setup-overlay", "install-cmd", "relay-ip", "agent-count", "agent-list", "relay-info",
+  "page-overview", "metrics-panel", "result-stream", "page-ops", "task-form-host", "batch-tag", "batch-cmd",
+  "batch-timeout", "batch-retries", "batch-progress", "batch-summary", "batch-eta", "batch-bar", "batch-targets",
+  "shell-open-btn", "shell-panel", "terminal", "xfer-upload-path", "xfer-file-input", "xfer-download-path",
+  "xfer-progress", "page-history", "hist-status", "hist-type", "hist-agent", "hist-agent-list", "hist-table",
+  "hist-tbody", "hist-prev", "hist-pageinfo", "hist-next", "page-audit", "audit-since", "audit-event",
+  "audit-agent", "audit-tbody", "audit-prev", "audit-pageinfo", "audit-next"];
+const byId = (id) => registry.get(id) || null;
+STATIC_IDS.forEach((id) => makeEl("div", id));
+const placeholder = makeEl("div", "");
+placeholder.className = "empty small";
+byId("result-stream").appendChild(placeholder);
+
+// ---- 定时器桩(setTimeout 攒起来由工具按需触发;setInterval 不自动跑) ----
+const timeouts = [];
+const intervals = [];
+function runTimeouts() { timeouts.splice(0).forEach((fn) => { try { fn(); } catch (e) { violations.push({ phase, rule: "exception", detail: String(e && e.stack || e) }); } }); }
+
+// ---- 网络桩 ----
+const routes = new Map();
+function fakeFetch(url, opts) {
+  const u = new URL(String(url), "http://relay.example");
+  const key = u.pathname.replace(/^\/rmm/, "") + u.search;
+  calls.push({ phase, method: (opts && opts.method) || "GET", key, body: opts && opts.body });
+  const h = routes.get(key) || routes.get(u.pathname.replace(/^\/rmm/, ""));
+  const data = typeof h === "function" ? h(u, opts) : h;
+  const status = data && data.__status ? data.__status : 200;
+  const ok = status >= 200 && status < 300;
+  return Promise.resolve({ ok, status, json: async () => (ok ? data : data || {}), text: async () => JSON.stringify(data || {}) });
+}
+let lastXHR = null;
+class FakeXMLHttpRequest {
+  constructor() { this.upload = {}; this.responseText = ""; this.status = 0; this.headers = {}; lastXHR = this; }
+  open(m, u) { this.method = m; this.url = u; }
+  setRequestHeader(k, v) { this.headers[k] = v; }
+  send(body) { this.body = body; }
+}
+class FakeEventSource {
+  constructor(url) { this.url = url; this.listeners = {}; this.closed = false; sources.push(this); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  close() { this.closed = true; }
+  emit(type, data) {
+    const payload = typeof data === "string" ? data : JSON.stringify({ data });
+    (this.listeners[type] || []).forEach((fn) => {
+      try { fn({ data: payload }); } catch (e) { violations.push({ phase, rule: "exception", detail: type + " 监听器抛出: " + String(e && e.stack || e) }); }
+    });
+  }
+}
+
+// ---- 沙箱 ----
+const storage = new Map();
+const sandbox = {
+  console: { log() {}, error(...a) { harnessErrors.push("console.error: " + a.map(String).join(" ")); }, warn() {}, info() {} },
+  setTimeout: (fn) => { timeouts.push(fn); return timeouts.length; },
+  clearTimeout() {},
+  setInterval: (fn) => { intervals.push(fn); return 10000 + intervals.length; },
+  clearInterval() {},
+  fetch: fakeFetch,
+  EventSource: FakeEventSource,
+  XMLHttpRequest: FakeXMLHttpRequest,
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  location: { pathname: "/", search: "", hostname: "relay.example", port: "", hash: "" },
+  history: { replaceState() {} },
+  localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+  navigator: {},
+  alert(msg) { calls.push({ phase, alert: String(msg) }); },
+  prompt() { return null; },
+  confirm() { return true; },
+  open() {},
+};
+sandbox.window = sandbox;
+sandbox.document = {
+  cookie: "",
+  body: makeEl("body", ""),
+  createElement: (tag) => makeEl(tag, ""),
+  getElementById: byId,
+  querySelector: (sel) => findAll(sandbox.document.body, sel)[0] || null,
+  querySelectorAll: (sel) => findAll(sandbox.document.body, sel),
+};
+vm.createContext(sandbox);
+
+const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+const guard = (name, fn) => {
+  try { fn(); } catch (e) { violations.push({ phase, rule: "exception", detail: name + ": " + String(e && e.stack || e) }); }
+};
+
+const NOW = Date.now();
+const EVIL_AGENT = {
+  agent_id: "agent-" + TAG("boomAgentId"),
+  hostname: TAG("boomHost"),
+  os: SVG("boomOs"),
+  version: '1.2.3" onerror="boomVer()',
+  online_since: NOW,
+  capabilities: [TAG("boomCap"), "powershell"],
+  tags: { [TAG("boomTagK")]: TAG("boomTagV") },
+};
+const GOOD_IMG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+async function main() {
+  // ---- 启动:refreshAgents + subscribeSSE + refreshMetrics ----
+  routes.set("/api/agents", { agents: [EVIL_AGENT] });
+  routes.set("/api/metrics", {
+    agents_online: TAG("boomMetricOnline"), tasks_submitted: BRK("boomMetricSub"), uptime_seconds: JS("boomMetricUp"),
+  });
+  routes.set("/api/bootstrap", {});
+  vm.runInContext(src, sandbox, { filename: "app.js" });
+  await flush();
+
+  // ---- SSE:agent_online / agent_offline(坏帧不抛) ----
+  setPhase("sse-agents");
+  sources[0].emit("agent_online", EVIL_AGENT);
+  sources[0].emit("agent_online", "{not json");
+  sources[0].emit("agent_online", { data: { agent_id: null, hostname: TAG("boomNoId") } });
+  sources[0].emit("agent_offline", "garbage[");
+  await flush();
+
+  // ---- hello:重连后补拉近期结果——不是本页提交的任务也要渲染成结果卡片,不能是一串 JSON ----
+  setPhase("hello-refresh");
+  routes.set("/api/tasks", { tasks: [
+    { request: { task_id: "t-old-done", type: "powershell", agent_id: "a" }, status: "completed" },
+    { request: { task_id: "t-old-fail", type: "powershell", agent_id: "a" }, status: "failed" },
+    { status: "completed" },
+  ] });
+  sources[0].emit("hello", {});
+  await flush();
+  expectCard("result-t-old-done", "✓ 成功");
+  expectCard("result-t-old-fail", "✗ 失败");
+
+  // ---- 从控制台自己下发一个任务 → pending(取消按钮)→ 进度 → 结果 ----
+  setPhase("submit");
+  const item = byId("agent-list").children.find((c) => c.innerHTML.includes("agent-"));
+  if (!item || typeof item.onclick !== "function") {
+    violations.push({ phase, rule: "harness", detail: "Agent 列表项不可点击" });
+  } else {
+    guard("点击 Agent 列表项", () => item.onclick());
+    // 真浏览器里 <select> 的 value 默认是第一个 option;桩里要显式给
+    byId("task-type").value = "powershell";
+    guard("__renderFields", () => sandbox.__renderFields());
+    byId("task-timeout").value = "30";
+    byId("f-command").value = "whoami";
+    routes.set("/api/tasks", (u, o) => ({ ok: true }));
+    guard("__submitTask", () => sandbox.__submitTask());
+    // POST 是同步发出的,此刻响应还没回来;让进度事件抢在响应前面到(真实浏览器里量到过
+    // 337ms 对 356ms)——同一任务只能有一张卡片
+    const postedEarly = calls.filter((c) => c.key === "/api/tasks" && c.method === "POST").pop();
+    const ownID = postedEarly && JSON.parse(postedEarly.body).task_id;
+    if (!ownID) violations.push({ phase, rule: "harness", detail: "没有捕获到控制台自己生成的 task_id" });
+    sources[0].emit("task_progress", { task_id: ownID, step: "started", message: "早于提交响应的进度", percent: 10 });
+    await flush();
+    {
+      const dup = byId("result-stream").children.filter((c) => c.id === "result-" + ownID).length;
+      if (dup !== 1) violations.push({ phase, rule: "duplicate-card", detail: "进度先于提交响应到达后,同一任务有 " + dup + " 张卡片(应为 1)" });
+    }
+
+    // 取消按钮:点击后发给 Relay 的 task_id 必须原样往返
+    setPhase("cancel-click");
+    const stream = byId("result-stream");
+    const clickHandlers = (stream._listeners.click || []);
+    if (!clickHandlers.length) {
+      violations.push({ phase, rule: "cancel-not-delegated", detail: "#result-stream 上没有委托的点击监听(取消按钮不可用)" });
+    } else {
+      const card = stream.children.find((c) => c.id === "result-" + ownID);
+      const m = card && /data-cancel="([^"]*)"/.exec(card.innerHTML);
+      if (!m) violations.push({ phase, rule: "cancel-not-delegated", detail: "pending 结果卡片上没有 data-cancel 按钮" });
+      else {
+        clickHandlers.forEach((fn) => guard("点击取消", () => fn({ target: { closest: (sel) => (sel === "button[data-cancel]" ? { getAttribute: () => decodeEntities(m[1]) } : null) } })));
+        const cancel = calls.filter((c) => c.key === "/api/tasks/cancel").pop();
+        if (!cancel || JSON.parse(cancel.body).task_id !== ownID) violations.push({ phase, rule: "cancel-roundtrip", detail: "取消请求的 task_id 与下发时不一致" });
+      }
+    }
+
+    setPhase("sse-progress-result");
+    sources[0].emit("task_progress", { task_id: ownID, step: TAG("boomStep"), message: BRK("boomMsg"), percent: BRK("boomPct") });
+    sources[0].emit("task_result", {
+      task_id: ownID, success: true, duration_ms: TAG("boomDur"), stdout: TAG("boomOut"),
+      data: { image: BRK("boomImgAttr") + '"', screenshot: JS("boomImgJs"), bytes: TAG("boomBytes"), content_b64: b64("hello <b>"), steps: [{ x: TAG("boomStepItem") }] },
+    });
+    await flush();
+  }
+
+  // ---- 别处提交的任务:两条进度事件让任意 task_id 走到带取消按钮的进度分支 ----
+  setPhase("foreign-progress");
+  const forged = "x" + TAG("boomForgedId") + "') ; boomOnclick(); //";
+  sources[0].emit("task_progress", { task_id: forged, step: "s", message: "m", percent: 1 });
+  sources[0].emit("task_progress", { task_id: forged, step: "s2", message: BRK("boomForgedMsg"), percent: 50 });
+  sources[0].emit("task_result", { task_id: forged, success: false, error: TAG("boomForgedErr") });
+  await flush();
+  // 别处提交的任务:进度 → 结果,全程是一张正常的卡片(进度带取消按钮,结果是失败态)
+  expectCard("result-" + forged, "✗ 失败");
+
+  // ---- 实时输出:step=stdout 的进度帧是 stdout 块(不是进度文案),累加进执行中卡片的输出框 ----
+  setPhase("sse-stdout");
+  const liveID = "t-live" + TAG("boomLiveId") + "') ; boomOnclick(); //";
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: "line-1\n" + TAG("boomLiveOut") + "\n" });
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: BRK("boomLiveBrk") + "\nline-3" });
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: { not: "a string" } }); // 形状不对:忽略
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout" }); // 没有 message:忽略
+  sources[0].emit("task_progress", { task_id: liveID, step: "run", message: "安装中", percent: 50 });
+  await flush();
+  {
+    const card = byId("result-" + liveID);
+    if (!card) violations.push({ phase, rule: "card", detail: "实时输出的块没有建出卡片" });
+    else {
+      if (!card.innerHTML.includes("line-1") || !card.innerHTML.includes("line-3")) {
+        violations.push({ phase, rule: "live-output", detail: "实时输出没有累加(后一块把前一块冲掉了): " + card.innerHTML.slice(0, 120) });
+      }
+      if (!card.innerHTML.includes("安装中")) {
+        violations.push({ phase, rule: "live-output", detail: "有实时输出时进度文案不见了" });
+      }
+      if (!/data-cancel="/.test(card.innerHTML)) {
+        violations.push({ phase, rule: "live-output", detail: "有实时输出的执行中卡片没有取消按钮" });
+      }
+    }
+  }
+  // 很长的输出:只留最后一段,并说明截掉了多少;结果到了以后显示完整结果
+  const big = "0123456789abcdef".repeat(5000); // 80000 个字符
+  sources[0].emit("task_progress", { task_id: liveID, step: "stdout", message: big });
+  await flush();
+  {
+    const card = byId("result-" + liveID);
+    if (card) {
+      const live = (card.__data && card.__data.live) || "";
+      if (live.length > 32 * 1024) violations.push({ phase, rule: "live-output", detail: "实时输出缓冲没有上限: " + live.length });
+      if (!card.innerHTML.includes("已省略")) violations.push({ phase, rule: "live-output", detail: "超长实时输出没有说明前面被截掉" });
+      if (!card.innerHTML.includes(big.slice(-40))) violations.push({ phase, rule: "live-output", detail: "截断后留下的不是最后一段" });
+    }
+  }
+  sources[0].emit("task_result", { task_id: liveID, success: true, stdout: "line-1\nline-3\n" + big });
+  await flush();
+  expectCard("result-" + liveID, "✓ 成功");
+  if (byId("result-" + liveID).innerHTML.includes("已省略")) {
+    violations.push({ phase, rule: "live-output", detail: "结果到了之后还在显示截断的实时输出,而不是完整结果" });
+  }
+
+  // ---- CLIXML:PowerShell 把报错 / 进度序列化成 #< CLIXML 块(每行报错一个 <S>,进度是 <Obj>) ----
+  // 结果与实时输出里都要还原成文本:进度丢掉、报错行留下,内容照样转义。此前原样显示整块 XML。
+  // 块里的文本是 XML 转义过的(真实数据如此),所以恶意载荷先按 XML 转义再放进去。
+  setPhase("clixml");
+  const xmlID = "t-clixml";
+  const X = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  sources[0].emit("task_progress", {
+    task_id: xmlID, step: "stdout",
+    message: "out-1\n#< CLIXML\r\n<Objs><Obj S=\"progress\"><AV>" + X(TAG("boomClixmlProgress")) + "</AV></Obj><S S=\"Error\">failed: " + X(BRK("boomClixmlErr") + " <b>") + "</S></Objs>\nafter\n",
+  });
+  await flush();
+  {
+    const card = byId("result-" + xmlID);
+    const html = card ? card.innerHTML : "";
+    if (!html.includes("out-1") || !html.includes("failed: ") || !html.includes("&lt;b&gt;") || !html.includes("after")) {
+      violations.push({ phase, rule: "clixml", detail: "实时输出里的 CLIXML 块没有还原成文本: " + html.slice(0, 160) });
+    }
+    if (html.includes("&lt;Objs") || html.includes("#&lt; CLIXML") || html.includes("boomClixmlProgress")) {
+      violations.push({ phase, rule: "clixml", detail: "进度对象 / XML 壳应被清掉: " + html.slice(0, 160) });
+    }
+  }
+  sources[0].emit("task_result", {
+    task_id: xmlID, success: false, exit_code: 1, error: "exit exit status 1",
+    stdout: "#< CLIXML\r\n<Objs><S S=\"Error\">out " + X(TAG("boomClixmlOut")) + "</S></Objs>",
+    stderr: "#< CLIXML\r\n<Objs><S S=\"Error\">Get-Content : 找不到路径 " + X(SVG("boomClixmlStderr")) + "</S></Objs>",
+  });
+  await flush();
+  {
+    const card = byId("result-" + xmlID);
+    const html = card ? card.innerHTML : "";
+    if (!html.includes("Get-Content : 找不到路径") || !html.includes("out &lt;img") || html.includes("#&lt; CLIXML") || html.includes("&lt;Objs")) {
+      violations.push({ phase, rule: "clixml", detail: "结果里的 CLIXML 块没有还原成文本(失败原因看不到): " + html.slice(0, 160) });
+    }
+  }
+
+  // ---- 选中一个 capabilities 为 null 的 Agent:任务表单照样要出来 ----
+  setPhase("null-caps");
+  routes.set("/api/agents", { agents: [EVIL_AGENT, { agent_id: "agent-nullcaps", hostname: "n", capabilities: null }] });
+  guard("refreshAgents", () => sandbox.__loadTasks && null);
+  sources[0].emit("agent_online", { agent_id: "agent-nullcaps", hostname: "n", capabilities: null });
+  const nullItem = byId("agent-list").children.find((c) => c.innerHTML.includes("agent-nullcaps"));
+  if (!nullItem) violations.push({ phase, rule: "harness", detail: "capabilities 为 null 的 Agent 没进列表" });
+  else {
+    guard("点击 capabilities=null 的 Agent", () => nullItem.onclick());
+    const host = byId("task-form-host");
+    if (!host.innerHTML.includes("task-type")) violations.push({ phase, rule: "null-caps", detail: "capabilities 为 null 时任务表单没有渲染出来" });
+  }
+
+  // ---- 大文件传输进度 / 完成(Agent 上报) ----
+  setPhase("xfer");
+  sources[0].emit("file_xfer_progress", { percent: BRK("boomXferPct"), bytes_done: "x", total: "y", speed_bps: "z" });
+  sources[0].emit("file_xfer_complete", { success: true, sha256_actual: TAG("boomXferSha") });
+  sources[0].emit("file_xfer_complete", { success: false, error: TAG("boomXferErr") });
+  sources[0].emit("file_xfer_progress", "{oops");
+
+  // ---- 交互式终端:打开 + 退出码 ----
+  setPhase("shell");
+  routes.set("/api/shell/open", { session_id: "sess" + TAG("boomSess") });
+  routes.set("/api/shell/input", {});
+  routes.set("/api/shell/close", {});
+  guard("__openShell", () => sandbox.__openShell());
+  await flush();
+  sources[0].emit("shell_output", { exit: true, exit_code: TAG("boomExit") });
+  sources[0].emit("shell_output", { data_b64: b64(TAG("boomShellOut")) });
+  sources[0].emit("shell_close", {});
+  await flush();
+
+  // ---- 上传:进度与成功响应 ----
+  setPhase("upload");
+  byId("xfer-upload-path").value = "C:\\tmp\\f.txt";
+  byId("xfer-file-input").files = [{ name: "f.txt" }];
+  guard("__uploadFile", () => sandbox.__uploadFile());
+  const xhr = lastXHR;
+  if (!xhr) violations.push({ phase, rule: "harness", detail: "上传没有发起 XHR" });
+  else {
+    guard("上传进度", () => xhr.upload.onprogress({ lengthComputable: true, loaded: 1, total: 2 }));
+    xhr.status = 200;
+    xhr.responseText = JSON.stringify({ bytes: TAG("boomUpBytes"), sha256: TAG("boomUpSha") });
+    guard("上传成功响应", () => xhr.onload());
+    xhr.responseText = "<not json";
+    guard("上传成功但响应不是 JSON", () => xhr.onload());
+  }
+
+  // ---- 批量分发进度 ----
+  setPhase("batch");
+  byId("batch-tag").value = "web";
+  byId("batch-cmd").value = "whoami";
+  routes.set("/api/batch", { batch_id: "b-1", total: 2 });
+  routes.set("/api/batch/b-1", {
+    status: "finished", total: 2, done: 2, succeeded: 1, failed: 1, pending: 0, percent: 100, elapsed_ms: 1234,
+    states: [
+      { AgentID: TAG("boomBatchAgent"), Status: TAG("boomBatchStatus"), Error: BRK("boomBatchErr"), Attempt: 2 },
+      { AgentID: null, Status: null, Error: null },
+    ],
+  });
+  guard("__submitBatch", () => sandbox.__submitBatch());
+  await flush();
+
+  // ---- 任务历史 + 行详情 ----
+  setPhase("history");
+  routes.set("/api/tasks", {
+    total: 3, count: 3,
+    tasks: [
+      { created_at: NOW, status: TAG("boomStatus"), request: { task_id: "t-1", type: "powershell", agent_id: "a", payload: { command: TAG("boomPayload") } } },
+      { created_at: NOW, status: "completed", request: {} },
+      {},
+    ],
+  });
+  routes.set("/api/tasks/t-1", {
+    task: {},
+    result: {
+      success: true, duration_ms: TAG("boomDetailDur"), exit_code: TAG("boomDetailExit"),
+      data: { bytes: TAG("boomDetailBytes"), image: BRK("boomDetailImg") + '"', screenshot: JS("boomDetailImgJs") },
+    },
+  });
+  guard("__loadTasks", () => sandbox.__loadTasks(0));
+  await flush();
+  const rows = byId("hist-tbody").children.slice();
+  if (!rows.length) violations.push({ phase, rule: "harness", detail: "任务历史没有渲染出行" });
+  else {
+    // 逐行点开(同时点开多行会互相收起);每次点击后等详情请求落地
+    for (let i = 0; i < rows.length; i++) {
+      const tr = rows[i];
+      if (typeof tr.onclick !== "function") { violations.push({ phase, rule: "harness", detail: "历史行 " + i + " 不可点击" }); continue; }
+      guard("展开历史行 " + i, () => tr.onclick());
+      await flush();
+      const open = byId("hist-detail-row");
+      if (i === 0 && open && open.children.length && open.children[0].innerHTML.includes("加载结果中")) {
+        violations.push({ phase, rule: "harness", detail: "任务详情没有渲染出来(停在「加载结果中」)" });
+      }
+    }
+  }
+
+  // ---- 审计日志 + 行详情 ----
+  setPhase("audit");
+  routes.set("/api/audit/query", {
+    total: 1, count: 1,
+    entries: [{ ts: NOW, event: TAG("boomAuditEvent"), agent_id: TAG("boomAuditAgent"), task_id: "t", operator: BRK("boomAuditOp"), detail: BRK("boomAuditDetail") }],
+  });
+  guard("__loadAudit", () => sandbox.__loadAudit(0));
+  await flush();
+  const arows = byId("audit-tbody").children.slice();
+  if (!arows.length) violations.push({ phase, rule: "harness", detail: "审计日志没有渲染出行" });
+  else guard("展开审计行", () => arows[0].onclick());
+  await flush();
+
+  // ---- SSE 断线重连:新连接必须带着全部监听器 ----
+  setPhase("reconnect");
+  sources[0].onerror();
+  runTimeouts();
+  await flush();
+  if (sources.length < 2 || sources[1] === sources[0]) {
+    violations.push({ phase, rule: "reconnect", detail: "onerror 之后没有建立新的 EventSource" });
+  } else {
+    const want = ["hello", "agent_online", "agent_offline", "task_progress", "task_result",
+      "file_xfer_progress", "file_xfer_complete", "shell_output", "shell_close"];
+    want.forEach((t) => { if (!(sources[1].listeners[t] || []).length) violations.push({ phase, rule: "reconnect", detail: "重连后的连接缺少 " + t + " 监听器(该事件从此不再更新界面)" }); });
+    sources[1].emit("shell_output", { exit: true, exit_code: TAG("boomExitAfterReconnect") });
+    sources[1].emit("file_xfer_progress", { percent: BRK("boomXferAfterReconnect") });
+  }
+
+  await flush();
+  analyze();
+  finish();
+}
+
+function b64(s) { return Buffer.from(s, "utf8").toString("base64"); }
+
+// expectCard:结果流里某张卡片必须是正常渲染(含 needle),且没有落进「整条记录 JSON」的兜底分支。
+function expectCard(id, needle) {
+  const card = byId(id);
+  if (!card) { violations.push({ phase, rule: "card", detail: id + " 没有出现在结果流里" }); return; }
+  if (card.innerHTML.includes("&quot;task_id&quot;")) {
+    violations.push({ phase, rule: "card-fallback", detail: id + " 显示成了一条原始 JSON 而不是结果卡片" });
+  }
+  if (!card.innerHTML.includes(needle)) {
+    violations.push({ phase, rule: "card", detail: id + " 里没有 " + needle + ": " + card.innerHTML.slice(0, 120) });
+  }
+}
+
+// ---- 解析与判定 ----
+const ALLOWED_TAGS = new Set(["div", "span", "img", "strong", "button", "pre", "input", "b", "tr", "td", "option", "label", "textarea", "select", "br"]);
+const ALLOWED_ATTRS = new Set(["class", "id", "style", "src", "title", "colspan", "type", "value", "placeholder", "checked", "disabled",
+  "onclick", "onkeydown", "onchange", "data-cancel", "maxlength", "autocomplete", "min", "max"]);
+const STATIC_HANDLERS = new Set([
+  "window.__closeShell()",
+  "window.__renderFields()",
+  "window.__submitTask()",
+  "if(event.key==='Enter'){window.__sendInput(this.value);this.value='';}",
+  "window.__sendInput(document.getElementById('shell-input').value+'\\n');document.getElementById('shell-input').value=''",
+]);
+const IMAGE_SRC = /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=]+$/;
+
+function inspect(where, html) {
+  const bad = (rule, detail) => violations.push(Object.assign({ rule, detail }, where));
+  let i = 0;
+  const n = html.length;
+  while (i < n) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) break;
+    let j = lt + 1;
+    if (html[j] === "/") { const e = html.indexOf(">", j); i = e < 0 ? n : e + 1; continue; }
+    let k = j;
+    while (k < n && /[a-zA-Z0-9]/.test(html[k])) k++;
+    const tag = html.slice(j, k).toLowerCase();
+    if (!tag) { i = lt + 1; continue; } // 文本里的孤立 '<'
+    if (!ALLOWED_TAGS.has(tag)) bad("tag", "多出标签 <" + tag + ">: " + html.slice(lt, lt + 60));
+    let a = k;
+    while (a < n && html[a] !== ">") {
+      if (/[\s/]/.test(html[a])) { a++; continue; }
+      let s = a;
+      while (a < n && !/[\s=/>]/.test(html[a])) a++;
+      const name = html.slice(s, a).toLowerCase();
+      let value = null, quoted = false;
+      let p = a;
+      while (p < n && /\s/.test(html[p])) p++;
+      if (html[p] === "=") {
+        p++;
+        while (p < n && /\s/.test(html[p])) p++;
+        if (html[p] === '"' || html[p] === "'") {
+          const q = html[p];
+          const e = html.indexOf(q, p + 1);
+          value = html.slice(p + 1, e < 0 ? n : e);
+          quoted = true;
+          a = e < 0 ? n : e + 1;
+        } else {
+          let e = p;
+          while (e < n && !/[\s>]/.test(html[e])) e++;
+          value = html.slice(p, e);
+          a = e;
+        }
+      } else {
+        a = p;
+      }
+      if (!name) continue;
+      if (!ALLOWED_ATTRS.has(name)) bad("attr", "<" + tag + "> 上多出属性 " + name + "=" + JSON.stringify(value) + ": " + html.slice(lt, lt + 80));
+      if (value !== null && !quoted) bad("unquoted", "<" + tag + " " + name + "> 的值没有引号: " + html.slice(lt, lt + 80));
+      if (/^on/.test(name) && !STATIC_HANDLERS.has(value)) bad("handler", "<" + tag + " " + name + "> 不是控制台自己的静态处理代码: " + JSON.stringify(value));
+      if (name === "src" && !IMAGE_SRC.test(value || "")) bad("src", "<" + tag + " src> 不是内嵌位图 data URL: " + JSON.stringify((value || "").slice(0, 60)));
+      if (name === "style" && /url\(|expression\(|javascript:/i.test(value || "")) bad("style", "style 里带 url( / expression( / javascript: : " + JSON.stringify(value));
+      if ((name === "title" || name === "value" || name === "placeholder" || name === "data-cancel") && value === null) bad("attr", name + " 没有值");
+    }
+    i = a + 1;
+  }
+}
+
+function analyze() {
+  records.forEach((r) => inspect({ phase: r.phase, id: r.id }, r.html));
+  // 取消按钮的 data-* 属性只在结果卡片上出现
+  harnessErrors.forEach((e) => violations.push({ phase: "*", rule: "harness-error", detail: e }));
+}
+
+function finish() {
+  const seen = new Set();
+  const uniq = violations.filter((v) => { const k = v.rule + "|" + v.phase + "|" + v.id + "|" + v.detail; if (seen.has(k)) return false; seen.add(k); return true; });
+  const byPhase = {};
+  uniq.forEach((v) => { (byPhase[v.phase] = byPhase[v.phase] || []).push(v.rule + ": " + v.id + " — " + v.detail.slice(0, 150)); });
+  const report = {
+    app: process.argv[2], innerHTMLAssignments: records.length, eventSources: sources.length,
+    violations: uniq.length, detail: byPhase,
+  };
+  // 诊断用: node console_harness.js app.js <阶段名> —— 导出该阶段每次 innerHTML 赋值的原文
+  if (process.argv[3]) report.dump = records.filter((r) => r.phase === process.argv[3]).map((r) => ({ id: r.id, html: r.html.slice(0, 400) }));
+  process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  process.exit(uniq.length ? 1 : 0);
+}
+
+main().catch((e) => {
+  process.stdout.write(JSON.stringify({ harnessFailure: String(e && e.stack || e), violations: violations }, null, 2) + "\n");
+  process.exit(2);
+});

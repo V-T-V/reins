@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -67,8 +68,11 @@ func autoUpdateHTTPClient(a *Agent) *http.Client {
 	}
 }
 
-// autoUpdateRequest 带 Agent 自身凭证请求 Relay API。
+// autoUpdateRequest 带 Agent 自身凭证请求 Relay API。凭证只发给 relay_url 指的那个 Relay(见 checkRelayOrigin)。
 func (a *Agent) autoUpdateRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {
+	if err := a.checkRelayOrigin(rawURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -77,6 +81,78 @@ func (a *Agent) autoUpdateRequest(ctx context.Context, method, rawURL string) (*
 		req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
 	}
 	return req, nil
+}
+
+// maxUpdateBinary 新二进制的大小上限(Agent 二进制十几 MB,留足余量)。变量只为测试能调小。
+var maxUpdateBinary int64 = 512 << 20
+
+// relayBase Agent 自己配置的 Relay 的 HTTP 基地址(relay_url 推导);不知道时为空。
+func (a *Agent) relayBase() string {
+	return deriveRelayHTTPBase(a.relayURL())
+}
+
+// originHostPort 把地址里的 host:port 归一(小写、默认端口补齐),用来判断两个地址是不是同一个来源。
+func originHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https", "wss":
+			port = "443"
+		case "http", "ws":
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// sameOrigin 两个地址是不是同一个来源:协议相同、主机与端口相同(默认端口写不写都一样)。
+func sameOrigin(rawURL, base string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	b, err := url.Parse(base)
+	if err != nil || b.Scheme == "" || b.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, b.Scheme) && originHostPort(u) == originHostPort(b)
+}
+
+// hostOf 日志用:只留 scheme://host(不带路径与参数)。
+func hostOf(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		return u.Scheme + "://" + u.Host
+	}
+	return "(非法地址)"
+}
+
+// checkRelayOrigin 要带凭证去的地址,必须是 Agent 自己配置的 Relay 的来源;没有凭证可发时不限。
+// 任务里的 download_url 来自 Relay,可 Relay 以前是拿操作员请求里的 Host 拼的(2026-12-24 修)——
+// Agent 这一侧也不能只凭任务里写了什么就把 token 发过去。
+func (a *Agent) checkRelayOrigin(rawURL string) error {
+	if a.cfg.Token == "" && a.certs == nil {
+		return nil
+	}
+	base := a.relayBase()
+	if base == "" || !sameOrigin(rawURL, base) {
+		return fmt.Errorf("不发凭证: %s 不是配置的 Relay(%s)自己的地址", hostOf(rawURL), hostOf(base))
+	}
+	return nil
+}
+
+// relayOwnDownloadURL download 模式取包的地址:包永远从 Agent 自己配置的 Relay 取,校验用的 sha256 不变。
+// 任务里的地址与 Relay 同源就原样用;不同源(操作员经别的域名 / 端口访问 Relay,或者有人把地址改到了
+// 别的主机)就按 relay_url 重拼。
+func (a *Agent) relayOwnDownloadURL(taskURL, version string) (string, error) {
+	base := a.relayBase()
+	if base == "" {
+		return "", fmt.Errorf("download 模式需要知道 Relay 的地址(relay_url)")
+	}
+	if sameOrigin(taskURL, base) {
+		return taskURL, nil
+	}
+	return base + "/api/updates/download?version=" + url.QueryEscape(version), nil
 }
 
 // shouldAutoUpdate 升级决策:latest 数值大于 current 才升级。
@@ -119,9 +195,9 @@ func (a *Agent) autoUpdateLoop(ctx context.Context) {
 
 // tryAutoUpdate 执行一轮检查+下载+应用。
 func (a *Agent) tryAutoUpdate(ctx context.Context) error {
-	base := deriveRelayHTTPBase(a.cfg.RelayURL)
+	base := deriveRelayHTTPBase(a.relayURL())
 	if base == "" {
-		return fmt.Errorf("relay_url 无法推导 HTTP 基地址: %s", a.cfg.RelayURL)
+		return fmt.Errorf("relay_url 无法推导 HTTP 基地址: %s", a.relayURL())
 	}
 
 	// 1. 查最新
@@ -155,6 +231,14 @@ func (a *Agent) tryAutoUpdate(ctx context.Context) error {
 	}
 	log.Printf("[auto-update] 发现新版本: %s → %s(%d bytes)", version, lr.Latest.Version, lr.Latest.Size)
 
+	// 2–3. 下载与应用整段占着 updateMu:暂存文件 .auto 只有一个,推送式更新(execUpdate 里也下载)与这里
+	//    不能同时往里写。以前这里的下载在锁外——两边各写各的,轻则摘要校验失败,重则校验完又被截断。
+	updateMu.Lock()
+	defer updateMu.Unlock()
+	if pendingRestart {
+		return nil // 等锁的时候推送式更新已经装好了,不再叠加
+	}
+
 	// 2. 下载(流式 + 边下边算 hash)
 	dlURL := base + "/api/updates/download?version=" + url.QueryEscape(lr.Latest.Version)
 	if err := a.downloadTo(ctx, dlURL, lr.Latest.SHA256); err != nil {
@@ -162,7 +246,7 @@ func (a *Agent) tryAutoUpdate(ctx context.Context) error {
 	}
 
 	// 3. 统一收尾(防降级/.bak/rename/pendingRestart/健康回滚全套复用)
-	result := updateExec.execUpdate([]byte(fmt.Sprintf(
+	result := updateExec.execUpdateLocked([]byte(fmt.Sprintf(
 		`{"download_url":null,"binary_path":%q,"sha256":%q,"version":%q,"min_version":%q}`,
 		autoUpdateBinPath(), lr.Latest.SHA256, lr.Latest.Version, version)))
 	if !result.Success {
@@ -191,13 +275,17 @@ func (a *Agent) downloadTo(ctx context.Context, rawURL, wantSHA string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	if resp.ContentLength > maxUpdateBinary {
+		return fmt.Errorf("新二进制 %d 字节,超过上限 %d 字节", resp.ContentLength, maxUpdateBinary)
+	}
 	dst := autoUpdateBinPath()
 	f, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	// 多读一个字节:读到上限之外还有内容,说明对方给的比上限大(Content-Length 可能没有 / 不可信)
+	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxUpdateBinary+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(dst)
@@ -207,10 +295,14 @@ func (a *Agent) downloadTo(ctx context.Context, rawURL, wantSHA string) error {
 		os.Remove(dst)
 		return closeErr
 	}
+	if n > maxUpdateBinary {
+		os.Remove(dst)
+		return fmt.Errorf("新二进制超过上限 %d 字节", maxUpdateBinary)
+	}
 	got := hex.EncodeToString(h.Sum(nil))
 	if wantSHA != "" && got != wantSHA {
 		os.Remove(dst)
-		return fmt.Errorf("SHA256 不符: 仓库=%s 下载=%s", wantSHA[:16], got[:16])
+		return fmt.Errorf("SHA256 不符: 仓库=%s 下载=%s", shortHash(wantSHA), shortHash(got))
 	}
 	return nil
 }

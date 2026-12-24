@@ -71,10 +71,21 @@ func TestAuditQueryFilterAndPaging(t *testing.T) {
 	if out.Total != 6 || out.Count != 6 {
 		t.Errorf("total=%d count=%d, 期望 6/6", out.Total, out.Count)
 	}
-	if len(out.Entries) > 0 && out.Entries[0].AgentID != "agent-0" && out.Entries[0].TS != now {
-		// 新的在前:第一条应是 ts 最大的那条(事件无要求,但 ts 必为最大)
-		if out.Entries[0].TS != now {
-			t.Errorf("首条 ts=%d, 期望最新 ts=%d", out.Entries[0].TS, now)
+	// 新的在前:第一条应是 ts 最大的那条,最后一条是最早的那条,中间不许倒挂。
+	// (以前这条断言包在「第一条不是 agent-0 且 ts 不是 now」的条件里——永远不成立;排序反了只有后面
+	// 分页那一段的断言拦着。)
+	if len(out.Entries) != 6 {
+		t.Fatalf("entries=%d, 期望 6", len(out.Entries))
+	}
+	if out.Entries[0].TS != now {
+		t.Errorf("首条 ts=%d, 期望最新 ts=%d", out.Entries[0].TS, now)
+	}
+	if last := out.Entries[5]; last.TS != now-5000 || last.Event != "agent_online" {
+		t.Errorf("末条应是最早的那条(agent_online,ts=%d),实际 event=%s ts=%d", now-5000, last.Event, last.TS)
+	}
+	for i := 1; i < len(out.Entries); i++ {
+		if out.Entries[i].TS > out.Entries[i-1].TS {
+			t.Errorf("第 %d 条 ts=%d 比前一条(ts=%d)新:不是「新的在前」", i, out.Entries[i].TS, out.Entries[i-1].TS)
 		}
 	}
 
@@ -118,8 +129,11 @@ func TestAuditQueryFilterAndPaging(t *testing.T) {
 		t.Errorf("页内排序错误: 应新的在前")
 	}
 
-	// 4) since 过滤:只看最近 2.5s(覆盖 ts=now, now-1000, now-2000)
-	resp4, err := http.Get(srv.URL + "/api/audit/query?since=2.5s")
+	// 4) since 过滤:下界写成绝对毫秒时间戳(接口支持),只看 now-2.5s 之后的(覆盖 ts=now, now-1000, now-2000)。
+	// 不拿「2.5s」这种相对值当精确断言:相对值由处理器按当时的墙钟换算——用例跑得慢(种子与查询之间
+	// 超过 0.5s)会少,系统时钟往回跳会多(门禁上撞到过一次:期望 3 实得 5)。
+	// 相对写法单独用「1h」验一次(6 条全在 1 小时内,墙钟差几秒也不影响)。
+	resp4, err := http.Get(srv.URL + "/api/audit/query?since=" + fmt.Sprint(now-2500))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +143,19 @@ func TestAuditQueryFilterAndPaging(t *testing.T) {
 	}
 	json.NewDecoder(resp4.Body).Decode(&out4)
 	if out4.Total != 3 {
-		t.Errorf("since=2.5s total=%d, 期望 3", out4.Total)
+		t.Errorf("since=now-2.5s total=%d, 期望 3", out4.Total)
+	}
+	resp4b, err := http.Get(srv.URL + "/api/audit/query?since=1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp4b.Body.Close()
+	var out4b struct {
+		Total int `json:"total"`
+	}
+	json.NewDecoder(resp4b.Body).Decode(&out4b)
+	if out4b.Total != 6 {
+		t.Errorf("since=1h total=%d, 期望 6", out4b.Total)
 	}
 
 	// 5) hash chain 字段透出(防篡改可验证性)

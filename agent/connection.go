@@ -33,6 +33,11 @@ type Agent struct {
 	pool  *WorkerPool       // C6 并发限流
 	certs *AgentCerts       // C8 mTLS 证书（nil=非 mTLS 模式）
 	xfer  *xferDirectServer // Phase1 直连监听(nil=未开启)
+	// relay 当前连的是哪个 Relay:配置里的主地址,或故障切换后的备用地址。
+	// Run 在切换时写,数据面连接拨号 / 自动更新轮询读(不在同一个协程)——读写都过 relayMu。
+	// cfg 是只读的:此前 Run 直接改写 a.cfg.RelayURL,既是数据竞态,配置也变成了一次故障切换的结果。
+	relayMu sync.Mutex
+	relay   string
 	// Phase2 数据面连接池(与主连接同生命周期:主断全灭,重连重铸)
 	dataMu    sync.Mutex
 	dataConns []*wsConn
@@ -41,9 +46,10 @@ type Agent struct {
 
 func NewAgent(cfg Config, disp *executors.Dispatcher) *Agent {
 	a := &Agent{
-		cfg:  cfg,
-		disp: disp,
-		pool: NewWorkerPool(cfg.MaxConcurrentTasks), // C6
+		cfg:   cfg,
+		disp:  disp,
+		pool:  NewWorkerPool(cfg.MaxConcurrentTasks), // C6
+		relay: cfg.RelayURL,
 	}
 	currentAgent = a
 	return a
@@ -51,6 +57,24 @@ func NewAgent(cfg Config, disp *executors.Dispatcher) *Agent {
 
 // WithCerts 注入 mTLS 证书（C8）。
 func (a *Agent) WithCerts(c *AgentCerts) *Agent { a.certs = c; return a }
+
+// relayURL 当前连的是哪个 Relay(主地址,或故障切换后的备用地址)。
+// 没有经过 Run 的 Agent(直接拿结构体构造的)还没记过,就用配置里的地址——cfg 构造之后不再变。
+func (a *Agent) relayURL() string {
+	a.relayMu.Lock()
+	cur := a.relay
+	a.relayMu.Unlock()
+	if cur != "" {
+		return cur
+	}
+	return a.cfg.RelayURL
+}
+
+func (a *Agent) setRelayURL(url string) {
+	a.relayMu.Lock()
+	a.relay = url
+	a.relayMu.Unlock()
+}
 
 // mtlsHTTPClient 构造用 AgentCerts 的 http.Client（跳过 Relay 证书 ServerName 校验兜底）。
 func mtlsHTTPClient(certs *AgentCerts) *http.Client {
@@ -114,7 +138,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		// W1:轮询候选 = candidates[relayIdx],失败后 relayIdx++ 切下一个(主→备用→…→回主)
 		chosen := candidates[relayIdx%len(candidates)]
-		a.cfg.RelayURL = chosen
+		a.setRelayURL(chosen)
 		connectStart := time.Now()
 		err := a.connectAndServe(ctx)
 		if pendingRestart {
@@ -211,7 +235,8 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	c, _, err := websocket.Dial(dialCtx, a.cfg.RelayURL, dialOpts) //nolint:bodyclose // coder/websocket:成功时 resp.Body 为 nil,无需关闭
+	relay := a.relayURL()
+	c, _, err := websocket.Dial(dialCtx, relay, dialOpts) //nolint:bodyclose // coder/websocket:成功时 resp.Body 为 nil,无需关闭
 	if err != nil {
 		return err
 	}
@@ -219,7 +244,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	c.SetReadLimit(32 << 20) // 32MiB，支持大截图
 
 	wc := newWSConn(c)
-	log.Printf("[agent] 已连接到 Relay %s", a.cfg.RelayURL)
+	log.Printf("[agent] 已连接到 Relay %s", relay)
 
 	// 子 ctx：连接级取消（断线时让心跳 goroutine 退出）
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -231,10 +256,12 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	defer transfers.CloseAll()
 	// 阶段 3.1:连接断开时关闭所有隧道
 	defer tunnelMgr.CloseAll()
-	// 注入隧道 ready 回调(发 TunnelReady 给 Relay)
-	tunnelReadyCb = func(ready proto.TunnelReady) {
+	// 注入隧道 ready 回调(发 TunnelReady 给 Relay)。这条连接收尾时换回原来的——
+	// 换回调的(重连)和读回调的(任务协程发 TunnelReady)不在同一个协程,读写都过锁。
+	oldReady := swapTunnelReadyCb(func(ready proto.TunnelReady) {
 		_ = wc.writeEnvelope(ctx, proto.TypeTunnelReady, "relay", ready)
-	}
+	})
+	defer swapTunnelReadyCb(oldReady)
 
 	// 1. 发送 register
 	if err := a.sendRegister(connCtx, wc); err != nil {
@@ -292,19 +319,27 @@ func sessionsReapLoop(ctx context.Context) {
 	}
 }
 
-// sendRegister 发送注册消息。
-func (a *Agent) sendRegister(ctx context.Context, wc *wsConn) error {
-	caps := a.disp.Types()
+// advertisedCaps 组装注册时上报的能力列表:executor 类型 + 能力标记(新切片,不动 Types 的)。
+// 能力标记在 proto 里集中定义:Relay 注册时只认已知的任务类型与能力标记,这里加的每个
+// 标记都必须登记进 proto.IsKnownCapability,否则会被 Relay 丢掉
+// (TestAdvertisedCapabilitiesAreKnown 守着)。
+func advertisedCaps(execTypes []string, interactiveShell bool) []string {
+	caps := append([]string(nil), execTypes...)
 	// I1：终端能力声明（shell 不是 executor，但 Agent 支持交互式终端）
-	if sessions.available() {
-		caps = append(caps, "shell")
+	if interactiveShell {
+		caps = append(caps, proto.CapShell)
 	}
 	// S4:文件传输能力协商。新版 Agent 支持分片下载(offset/limit),
 	// 注册 xfer_offset 让 Relay/CLI 据此决定是否走分片(旧 Agent 无此能力 → 显式拒绝)。
-	caps = append(caps, "xfer_offset")
+	caps = append(caps, proto.CapXferOffset)
 	// update_dl:update 任务支持 download_url 模式(Agent 自己 HTTP 流式拉取)。
 	// Relay 据此决定 apply 模式:无此能力的旧 Agent 自动降级 base64 内联(legacy)。
-	caps = append(caps, "update_dl")
+	return append(caps, proto.CapUpdateDL)
+}
+
+// sendRegister 发送注册消息。
+func (a *Agent) sendRegister(ctx context.Context, wc *wsConn) error {
+	caps := advertisedCaps(a.disp.Types(), sessions.available())
 	// M1 主从架构:Tags 自动加 role 标识,便于 Relay/CLI 按 role 筛选。
 	// 不修改原 cfg.Tags(避免污染配置),构造副本。
 	tags := make(map[string]string, len(a.cfg.Tags)+1)
@@ -463,29 +498,52 @@ func (a *Agent) recvLoop(ctx context.Context, wc *wsConn) error {
 		case proto.TypeFileTransferInit:
 			safeCall("xfer_init", func() { a.handleTransferInit(ctx, wc, env) })
 		case proto.TypeFileTransferCancel:
-			var cancel proto.FileTransferCancel
-			if err := env.Decode(&cancel); err == nil {
-				transfers.Cancel(cancel.TransferID)
-			}
+			// 这三支都在 recvLoop 的协程里直接跑,和其余各支一样隔住 panic:
+			// 一条信令处理时 panic 不该沿 recvLoop 带崩 Agent。
+			safeCall("xfer_cancel", func() {
+				var cancel proto.FileTransferCancel
+				if err := env.Decode(&cancel); err == nil {
+					transfers.Cancel(cancel.TransferID)
+				}
+			})
 		case proto.TypeXferTicket:
 			// Phase1:Relay 推来的直连票据授权(存内存,一次性消费,60s TTL 懒清理)
-			var grant proto.XferTicketGrant
-			if err := env.Decode(&grant); err == nil {
+			safeCall("xfer_ticket", func() {
+				var grant proto.XferTicketGrant
+				if err := env.Decode(&grant); err != nil {
+					return
+				}
+				// 不带载荷的信封 Decode 直接返回,各字段都是零值:字段不全的票据不入库。
+				if grant.TicketID == "" || grant.SecretHash == "" || grant.Path == "" ||
+					(grant.Direction != "upload" && grant.Direction != "download") || grant.ExpiryUnix <= 0 {
+					log.Printf("[xfer-direct] 票据不完整,忽略(ticket=%q direction=%q)", grant.TicketID, grant.Direction)
+					return
+				}
 				xferTickets.Add(grant)
 				log.Printf("[xfer-direct] 收到票据 %s (%s %s,过期 %d)",
-					grant.TicketID[:8], grant.Direction, grant.Path, grant.ExpiryUnix)
-			}
+					ticketIDForLog(grant.TicketID), grant.Direction, grant.Path, grant.ExpiryUnix)
+			})
 		case proto.TypeTunnelOpen:
 			safeCall("tunnel_open", func() { a.handleTunnelOpen(ctx, wc, env) })
 		case proto.TypeTunnelClose:
-			var tc proto.TunnelClose
-			if err := env.Decode(&tc); err == nil {
-				tunnelMgr.Close(tc.TunnelID, "remote closed: "+tc.Reason)
-			}
+			safeCall("tunnel_close", func() {
+				var tc proto.TunnelClose
+				if err := env.Decode(&tc); err == nil {
+					tunnelMgr.Close(tc.TunnelID, "remote closed: "+tc.Reason)
+				}
+			})
 		default:
 			log.Printf("[agent] 忽略消息类型 %s", env.Type)
 		}
 	}
+}
+
+// ticketIDForLog 票据 ID 在日志里的短形态。ID 来自 Relay、长度不定,不能定长切片(空 ID 一切片就 panic)。
+func ticketIDForLog(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 // runTask 执行单个任务的核心逻辑(C5 增强版:ACK + 幂等 + 队列发送)。
@@ -523,8 +581,8 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
-	activeTasks.store(task.TaskID, cancel)
-	defer activeTasks.delete(task.TaskID)
+	handle := activeTasks.store(task.TaskID, cancel)
+	defer activeTasks.deleteIf(task.TaskID, handle)
 
 	// 4. 进度上报回调
 	progress := func(step, message string, percent int) {
@@ -540,16 +598,30 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	// update 任务特殊处理:不走标准 Executor(强依赖 agent 包的 os.Executable/version)
 	//
 	// 统一经 Dispatcher 分发(update 已作为标准 Executor 注册;master 不注册→fail-closed 拒绝)
-	result := a.disp.Dispatch(ctx, task, progress)
+	//
+	// 执行器里的 panic 转成这条任务的失败结果照常回给 Relay(Dispatcher 自己不 recover):
+	// 此前 panic 一路带崩 Agent——这台机器上全部会话 / 传输 / 隧道一起断,任务没有结果。
+	result, panicked := func() (result proto.TaskResult, panicked bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[agent] 任务 %s 执行 panic(已恢复): %v\n%s", task.TaskID, r, debug.Stack())
+				result = proto.TaskResult{Success: false, Error: fmt.Sprintf("任务执行 panic: %v", r)}
+				panicked = true
+			}
+		}()
+		return a.disp.Dispatch(ctx, task, progress), false
+	}()
 	// 如果是被取消的,标注
-	if ctx.Err() == context.Canceled {
+	if ctx.Err() == context.Canceled && !panicked {
 		result.Error = "任务被取消"
 	}
 	result.Duration = int(time.Since(start) / time.Millisecond)
 	result.TaskID = task.TaskID
 
-	// 6. 存入幂等缓存
-	idempotencyCache.put(idemKey, result)
+	// 6. 存入幂等缓存。panic 出来的失败不存:它多半是偶发的,重投的任务该有机会成功。
+	if !panicked {
+		idempotencyCache.put(idemKey, result)
+	}
 
 	// 7. 发送结果（经队列，失败重投）
 	a.sendResult(parent, wc, result)
@@ -602,7 +674,7 @@ func (a *Agent) handleShellOpen(ctx context.Context, wc *wsConn, env proto.Envel
 		_ = wc.writeEnvelope(wctx, proto.TypeShellOutput, "relay", out)
 	}
 	if err := sessions.OpenSession(open.SessionID, open.Cols, open.Rows, open.Shell, outputCb); err != nil {
-		log.Printf("[shell] 开启会话 %s 失败: %v", open.SessionID, err)
+		log.Printf("[shell] 开启会话 %q 失败: %v", open.SessionID, err)
 		_ = wc.writeEnvelope(ctx, proto.TypeShellOutput, "relay", proto.ShellOutput{
 			SessionID: open.SessionID, Exit: true, ExitCode: -1,
 		})

@@ -14,8 +14,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -158,12 +160,20 @@ func validVersion(v string) bool {
 	return true
 }
 
+// updateClock 是自动版本号取时间的地方(测试里钉住)。
+var updateClock = time.Now
+
 // Save 保存上传的二进制 + 计算 SHA256。
 // 返回 (version, sha256, error)。显式 dev 版本拒收(未版本化构建推上生产
 // = 版本比较/防降级全部失效,线上实测就有 agent 跑在 dev 上)。
+//
+// 显式版本号同名覆盖(既有行为)。自动版本号(没传 version)不许与仓库里已有的版本重名:同一秒里的
+// 第二次上传得到 v<日期>-<时分秒>-2、-3 …——此前拿到同一个名字,os.Create 把上一次的二进制截掉重写,
+// 两次都回「上传成功」,仓库里只剩后传的那份(并发上传时是几份内容交错写进同一个文件)。
 func (r *UpdateRepo) Save(version string, reader io.Reader) (string, string, error) {
-	if version == "" {
-		version = "v" + time.Now().Format("20060102-150405")
+	auto := version == ""
+	if auto {
+		version = "v" + updateClock().Format("20060102-150405")
 	}
 	if !validVersion(version) {
 		return "", "", fmt.Errorf("非法的版本号 %q(仅允许字母数字与 . _ -,且不以 . 开头)", version)
@@ -171,16 +181,15 @@ func (r *UpdateRepo) Save(version string, reader io.Reader) (string, string, err
 	if version == "dev" {
 		return "", "", fmt.Errorf("拒绝 dev 版本(未注入版本号的构建):用 -ldflags -X main.version=vX.Y.Z 构建或显式传有意义版本")
 	}
-	ext := ".exe"
-	binPath := filepath.Join(r.dir, version+ext)
-	shaPath := filepath.Join(r.dir, version+".sha256")
-
-	// 流式写文件 + 算 hash
-	f, err := os.Create(binPath)
+	f, saved, err := r.createBinary(version, auto)
 	if err != nil {
 		return "", "", err
 	}
 	defer f.Close()
+	binPath := filepath.Join(r.dir, saved+".exe")
+	shaPath := filepath.Join(r.dir, saved+".sha256")
+
+	// 流式写文件 + 算 hash
 	h := sha256.New()
 	w := io.MultiWriter(f, h)
 	if _, err := io.Copy(w, reader); err != nil {
@@ -189,7 +198,56 @@ func (r *UpdateRepo) Save(version string, reader io.Reader) (string, string, err
 	}
 	sha := hex.EncodeToString(h.Sum(nil))
 	os.WriteFile(shaPath, []byte(sha), 0644)
-	return version, sha, nil
+	return saved, sha, nil
+}
+
+// autoVersionTries 是自动版本号撞名后最多试多少个序号。
+const autoVersionTries = 10000
+
+// beforeCreateBinary 在打开落盘文件之前调用(测试里把并发的上传卡在「查完重、还没创建」的窗口上);生产里是 nil。
+var beforeCreateBinary func()
+
+// createBinary 打开落盘用的二进制文件,返回文件与最终用的版本号。
+// 显式版本号:同名覆盖(截断重写)。自动版本号:名字已被占用(二进制 / 另一种扩展名 / 只剩 sha256 旁车)
+// 就换下一个——<版本>-2、-3 …;创建用「不存在才创建」,并发的两次上传查重时都查不到对方,也不会落到同一个文件。
+func (r *UpdateRepo) createBinary(version string, auto bool) (*os.File, string, error) {
+	for n := 1; ; n++ {
+		name := version
+		if n > 1 {
+			if n > autoVersionTries {
+				return nil, "", fmt.Errorf("自动版本号 %s 撞名的太多(%d 个),换一个时间再传", version, autoVersionTries)
+			}
+			name = version + "-" + strconv.Itoa(n)
+		}
+		openFlags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+		if auto {
+			if r.versionTaken(name) {
+				continue
+			}
+			openFlags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+		}
+		if beforeCreateBinary != nil {
+			beforeCreateBinary()
+		}
+		f, err := os.OpenFile(filepath.Join(r.dir, name+".exe"), openFlags, 0o644)
+		if auto && errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return f, name, nil
+	}
+}
+
+// versionTaken 仓库里是否已经有这个名字的版本(任一种文件)。
+func (r *UpdateRepo) versionTaken(version string) bool {
+	for _, ext := range []string{".exe", ".agent", ".sha256"} {
+		if _, err := os.Stat(filepath.Join(r.dir, version+ext)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // BinPath 返回指定版本二进制的完整路径。
@@ -264,23 +322,31 @@ type protoUpdateTaskInline struct {
 	Force       bool   `json:"force"`
 }
 
+// requestOrigin 一条连接连进来时用的地址(scheme://host):TLS 直连、或反代声明是 https 的记 https,
+// 其余记 http;host 只取这条连接自己的 Host(X-Forwarded-Host 不取),写法不像主机名 / IP / 端口的回空串。
+func requestOrigin(req *http.Request) string {
+	if !bakeableHost(req.Host) {
+		return ""
+	}
+	scheme := "http"
+	if req.TLS != nil || req.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	return scheme + "://" + req.Host
+}
+
 // relayDownloadURL 推导 /api/updates/download 的外可达地址。
-// ExternalURL 优先(经 nginx 反代/TLS 终端的部署),否则按请求 Host 推导。
-func (r *Relay) relayDownloadURL(req *http.Request, version string) string {
+// ExternalURL 优先(经 nginx 反代/TLS 终端的部署);没配时按 **这个 Agent 自己连进来用的地址** 推导。
+// 2026-12-24 以前这里取的是操作员请求的 Host / X-Forwarded-Host / X-Forwarded-Proto:Agent 拿到地址后
+// 会带着自己的凭证去取包,持有 update 权限的操作员改一下请求头就能把 Agent 的 token 引到别的主机。
+// 两样都没有时回空串,调用方降级成内联。
+func (r *Relay) relayDownloadURL(conn *wsConn, version string) string {
 	base := r.cfg.ExternalURL
 	if base == "" {
-		scheme := "https"
-		if req.TLS == nil {
-			scheme = "http"
+		if conn == nil || conn.origin == "" {
+			return ""
 		}
-		if fp := req.Header.Get("X-Forwarded-Proto"); fp != "" {
-			scheme = fp
-		}
-		host := req.Host
-		if fh := req.Header.Get("X-Forwarded-Host"); fh != "" {
-			host = fh
-		}
-		base = scheme + "://" + host
+		base = conn.origin
 	}
 	return strings.TrimRight(base, "/") + "/api/updates/download?version=" + url.QueryEscape(version)
 }
@@ -379,7 +445,7 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 		// 新 CLI 显式传 mode=download 时也要过 update_dl 能力门)
 		body.Mode = "inline"
 	}
-	if body.Mode == "download" && !r.agents.Supports(body.AgentID, "update_dl") {
+	if body.Mode == "download" && !r.agents.Supports(body.AgentID, proto.CapUpdateDL) {
 		// 能力门:旧 Agent 无 update_dl → 降级 legacy 内联(行为与旧版一致)
 		log.Printf("[update] agent %s 无 update_dl 能力,download 模式降级为 inline", body.AgentID)
 		body.Mode = "inline"
@@ -405,14 +471,20 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 
 	agentVersion := r.getAgentVersion(body.AgentID)
 
+	// download 模式拼不出这个 Agent 连得上的地址(没配 external_url,它的连接也没留下可信的地址)→ 降级内联
+	if body.Mode == "download" && body.BinaryPath == "" && r.relayDownloadURL(conn, body.Version) == "" {
+		log.Printf("[update] agent %s:没有可用的下载地址(没配 external_url,也拿不到它的连接地址),download 模式降级为 inline", body.AgentID)
+		body.Mode = "inline"
+	}
+
 	// 下发 update 任务:优先 BinaryPath 引用模式(零内联),否则回退 base64 内联。
-	taskID := "update-" + body.AgentID + "-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "update-" + body.AgentID + "-" + fmt.Sprint(uniqueNano())
 	var updatePayload []byte
 	binarySize := 0
 	if body.Mode == "download" && body.BinaryPath == "" {
 		// download 模式:任务只带下载地址,Agent 自己 HTTP 流式拉取
 		updatePayload, _ = json.Marshal(protoUpdateTaskInline{
-			DownloadURL: r.relayDownloadURL(req, body.Version),
+			DownloadURL: r.relayDownloadURL(conn, body.Version),
 			SHA256:      sha,
 			Version:     body.Version,
 			MinVersion:  agentVersion, // 防降级
@@ -450,7 +522,11 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 	}
 	if r.store != nil {
 		now := time.Now().UnixMilli()
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
+		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			log.Printf("[update] 更新任务 %s 落盘失败: %v", taskID, err)
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
+			return
+		}
 	}
 	if err := r.dispatchTask(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("下发 update 任务失败: %w", err)))

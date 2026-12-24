@@ -57,7 +57,7 @@ func (p *Policy) AllowlistEnabled() bool {
 	return p != nil && len(p.AllowedPatterns) > 0
 }
 
-// Default 返回默认高危命令拦截策略(32 条)。
+// Default 返回默认高危命令拦截策略(34 条)。
 func Default() *Policy {
 	rules := []struct {
 		pattern string
@@ -102,6 +102,12 @@ func Default() *Policy {
 		// -LogonType Interactive 落到桌面会话,比 schtasks 更可控。
 		{`(?i)schtasks\s+/create`, "schtasks", "如需创建计划任务请用 PowerShell 原生 Register-ScheduledTask cmdlet(可指定 -LogonType Interactive 拉起到桌面会话,更可控)"},
 		{`(?i)\bat\s+\d+(?::\d)?\s+\S+\\`, " at ", ""},
+		// 关掉 Defender(停服务 / 关实时保护):渗透里常见的一步,和 Format-Volume / vssadmin 同列。
+		// 2026-12-23 实测:executors 里有一条用例一直以为 `Stop-Service -Name WinDefend -Force` 被这里拦着——
+		// 此前没有这条规则,那条命令每次测试都真的交给 PowerShell,是测试机上的 Defender 把它拦下的。
+		// 两个关键字(服务名、cmdlet 名)谁先出现都可能,所以不做快速子串预筛(quick 留空)。
+		{`(?i)\b(?:Stop-Service|Set-Service)\b[^|\n]*\b(?:WinDefend|WdNisSvc|WdNisDrv)\b|\b(?:WinDefend|WdNisSvc|WdNisDrv)\b[^|\n]*\|\s*(?:Stop-Service|Set-Service)\b`, "", "停 / 改 Defender 的服务不经过远程通道(默认拦截);确有需要请到目标机本地操作"},
+		{`(?i)\bSet-MpPreference\b.*-Disable(?:RealtimeMonitoring|BehaviorMonitoring|IOAVProtection|ScriptScanning)\s+(?:\$true|1)\b`, "set-mppreference", "关 Defender 的实时 / 行为监控不经过远程通道(默认拦截);确有需要请到目标机本地操作"},
 	}
 	var compiled []*regexp.Regexp
 	var quicks []string

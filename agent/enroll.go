@@ -22,6 +22,9 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
+// enrollHTTPTimeout 一次注册 / 续签请求自己的超时。
+var enrollHTTPTimeout = 30 * time.Second
+
 // AgentCerts 管理 Agent 的 mTLS 客户端证书。
 //
 // C8：Agent 首次启动若无证书，用 enrollment token + CSR 向 Relay 换取证书；
@@ -123,54 +126,97 @@ func (a *AgentCerts) enroll(ctx context.Context, agentID, token string) error {
 	// 3. POST /api/enroll
 	// A3 修复：relayURL 是 WS 端点（wss://host:port/agent），需转成 HTTP（https://host:port/api/enroll）
 	enrollURL := wsToHTTP(a.relayURL) + "/api/enroll"
-	enroll := proto.Enroll{AgentID: agentID, Token: token, CSRPEM: string(csrPEM)}
-	body, _ := json.Marshal(enroll)
-	req, _ := http.NewRequestWithContext(ctx, "POST", enrollURL, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
+	respBody, err := a.postCSR(ctx, "enroll", enrollURL, proto.Enroll{AgentID: agentID, Token: token, CSRPEM: string(csrPEM)}, nil)
 	if err != nil {
-		return fmt.Errorf("enroll 请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("enroll HTTP %d", resp.StatusCode)
-	}
-
-	var respBody proto.EnrollResp
-	if err := json.NewDecoder(resp.Body).Decode(&respBody); err != nil {
-		return fmt.Errorf("enroll 响应解析失败: %w", err)
-	}
-	if !respBody.Success {
-		return fmt.Errorf("enroll 失败: %s", respBody.Error)
-	}
-
-	// 4. 落盘证书 + CA
-	if err := os.WriteFile(a.certPath, []byte(respBody.CertPEM), 0644); err != nil {
 		return err
 	}
-	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
+
+	// 4. 先确认交回的东西都 usable,再落盘(此前先写文件、后加载:CA 解析失败也报成功)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return fmt.Errorf("私钥编码失败: %w", err)
+	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(a.keyPath, keyPEM, 0600); err != nil {
+	cert, pool, err := parseIssued(respBody.CertPEM, string(keyPEM), respBody.CAPEM)
+	if err != nil {
+		return fmt.Errorf("enroll %w", err)
+	}
+	if err := atomicWriteFile(a.certPath, []byte(respBody.CertPEM), 0644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(a.caPath, []byte(respBody.CAPEM), 0644); err != nil {
+	if err := atomicWriteFile(a.keyPath, keyPEM, 0600); err != nil {
+		return err
+	}
+	if err := atomicWriteFile(a.caPath, []byte(respBody.CAPEM), 0644); err != nil {
 		return err
 	}
 
 	// 5. 加载到内存
-	cert, err := tls.X509KeyPair([]byte(respBody.CertPEM), keyPEM)
-	if err != nil {
-		return err
-	}
-	a.cert = &cert
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM([]byte(respBody.CAPEM))
+	a.cert = cert
 	a.caPool = pool
 
 	log.Printf("[enroll] 证书获取成功，有效期至 %s",
 		time.Unix(respBody.ExpiresAt, 0).Format("2006-01-02 15:04:05"))
 	return nil
+}
+
+// httpStatusError Relay 用 4xx / 5xx 明确回答了(不是网络没通)。
+// 调用方据此区分「再试一次可能就好了」和「重试也不会变」。
+type httpStatusError struct {
+	step string // enroll / renew
+	code int
+}
+
+func (e *httpStatusError) Error() string { return fmt.Sprintf("%s HTTP %d", e.step, e.code) }
+
+// postCSR 向 Relay 的注册 / 续签接口发一个 CSR,交回响应体。
+// client 传 nil 时用明文客户端(注册时手里还没有证书)。两次请求都带自己的超时:
+// 调用方给的 ctx 可能没有截止时间,对端收下连接却不回时不能一直等。
+func (a *AgentCerts) postCSR(ctx context.Context, step, url string, payload any, client *http.Client) (*proto.EnrollResp, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		// relay_url 里有空格这类非法字符时 req 是 nil——此前接着就 req.Header.Set,直接 panic
+		return nil, fmt.Errorf("%s 地址无效(%s): %w", step, url, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if client == nil {
+		client = &http.Client{Timeout: enrollHTTPTimeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s 请求失败: %w", step, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &httpStatusError{step: step, code: resp.StatusCode}
+	}
+	var respBody proto.EnrollResp
+	if err := json.NewDecoder(resp.Body).Decode(&respBody); err != nil {
+		return nil, fmt.Errorf("%s 响应解析失败: %w", step, err)
+	}
+	if !respBody.Success {
+		return nil, fmt.Errorf("%s 失败: %s", step, respBody.Error)
+	}
+	return &respBody, nil
+}
+
+// parseIssued 把 Relay 交回的证书、CA 变成能用的 tls.Certificate 与 CA 池。
+// CA 里一张证书都解析不出来时报错:报了成功的话,之后连 Relay 会因为「签发机构未知」一直失败,
+// 而且不会再去注册。
+func parseIssued(certPEM, keyPEM, caPEM string) (*tls.Certificate, *x509.CertPool, error) {
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return nil, nil, fmt.Errorf("交回的证书与私钥配不上: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+		return nil, nil, fmt.Errorf("交回的 CA 证书解析不出任何证书")
+	}
+	return &cert, pool, nil
 }
 
 // TLSConfig 返回用于 mTLS 连接的 TLS 配置。
@@ -214,53 +260,59 @@ func (a *AgentCerts) renew(ctx context.Context, agentID string) error {
 	}
 	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 	renewURL := wsToHTTP(a.relayURL) + "/api/renew"
-	body, _ := json.Marshal(map[string]string{"csr_pem": string(csrPEM)})
-	req, _ := http.NewRequestWithContext(ctx, "POST", renewURL, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: a.TLSConfig()}}
-	resp, err := client.Do(req)
+	client := &http.Client{Timeout: enrollHTTPTimeout, Transport: &http.Transport{TLSClientConfig: a.TLSConfig()}}
+	respBody, err := a.postCSR(ctx, "renew", renewURL, map[string]string{"csr_pem": string(csrPEM)}, client)
 	if err != nil {
-		return fmt.Errorf("renew 请求失败: %w", err)
+		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("renew HTTP %d", resp.StatusCode)
+	// 先确认交回的东西都 usable,再落盘:续签写到一半失败,磁盘上就是「新证书 + 旧 CA」这种配不上的组合,
+	// 下次启动加载失败、只能重新注册(而注册令牌多半已经用掉了)。
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return fmt.Errorf("私钥编码失败: %w", err)
 	}
-	var respBody proto.EnrollResp
-	if err := json.NewDecoder(resp.Body).Decode(&respBody); err != nil {
-		return fmt.Errorf("renew 响应解析失败: %w", err)
-	}
-	if !respBody.Success {
-		return fmt.Errorf("renew 失败: %s", respBody.Error)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	cert, pool, err := parseIssued(respBody.CertPEM, string(keyPEM), respBody.CAPEM)
+	if err != nil {
+		return fmt.Errorf("renew %w", err)
 	}
 	if err := atomicWriteFile(a.certPath, []byte(respBody.CertPEM), 0644); err != nil {
 		return err
 	}
-	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	if err := atomicWriteFile(a.keyPath, keyPEM, 0600); err != nil {
 		return err
 	}
 	if err := atomicWriteFile(a.caPath, []byte(respBody.CAPEM), 0644); err != nil {
 		return err
 	}
-	cert, err := tls.X509KeyPair([]byte(respBody.CertPEM), keyPEM)
-	if err != nil {
-		return err
-	}
-	a.cert = &cert
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM([]byte(respBody.CAPEM))
+	a.cert = cert
 	a.caPool = pool
 	log.Printf("[enroll] 证书续签成功(经 /api/renew),有效期至 %s",
 		time.Unix(respBody.ExpiresAt, 0).Format("2006-01-02 15:04:05"))
 	return nil
 }
 
-// atomicWriteFile 原子写文件(temp+rename,防中途崩溃留截断文件)。
+// atomicWriteFile 原子写文件(先写临时文件、再改名):读到的要么是完整的新内容,要么还是原来的。
+// 改名前先把数据刷到磁盘——只改名不刷,断电后文件可能大小是对的、内容是空的(改名记在文件系统的
+// 日志里,数据不会跟着落盘);配置文件、证书、自更新的 .bak 都走这里。
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)

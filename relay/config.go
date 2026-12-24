@@ -26,7 +26,7 @@ type Config struct {
 	MetricsToken string // /metrics 独立 token(空则回退 Token;都空才真无鉴权,生产不推荐)
 	DebugPprof   bool   // 启用 /debug/pprof 调试端点(默认关,生产关闭防 heap/goroutine 泄露)
 	// P1-6 命令策略白名单(逗号分隔正则)。非空时 Relay 切换 allow-only:
-	// 命令必须命中至少一条白名单规则,且仍受 32 条黑名单兜底(交集语义)。
+	// 命令必须命中至少一条白名单规则,且仍受 34 条黑名单兜底(交集语义)。
 	// 例:-policy-allow '^Get-Service,^Get-Process,^node '
 	PolicyAllow string
 	// F11 webhook 告警(逗号分隔 URL)。触发:task_failed/agent_offline/policy_blocked/

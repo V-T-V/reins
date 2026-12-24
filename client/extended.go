@@ -5,12 +5,15 @@
 package client
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 
+	"github.com/V-T-V/reins/internal/clixml"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -187,20 +190,7 @@ func (s *CronService) Add(agentID, cronExpr, taskType string, payload json.RawMe
 
 // Delete 删除定时规则。
 func (s *CronService) Delete(ruleID string) error {
-	u := s.c.baseURL + "/api/crons/" + url.PathEscape(ruleID)
-	req, _ := http.NewRequest("DELETE", u, nil)
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	resp, err := s.c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("DELETE cron: HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return s.c.delete("/api/crons/" + url.PathEscape(ruleID))
 }
 
 // === Secret 管理 ===
@@ -235,54 +225,134 @@ func (s *SecretService) Get(ref string) (string, error) {
 }
 
 // Delete 删除凭据。
+// 修前不看 HTTP 状态:被拒(403)、凭据不存在(404)都当成功返回。
 func (s *SecretService) Delete(ref string) error {
-	u := s.c.baseURL + "/api/secrets/" + url.PathEscape(ref)
-	req, _ := http.NewRequest("DELETE", u, nil)
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	resp, err := s.c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	return nil
+	return s.c.delete("/api/secrets/" + url.PathEscape(ref))
 }
 
 // === 系统信息(AI Agent 最常用)===
 
-// Sysinfo 获取远端系统体检(结构化 JSON)。
+// Sysinfo 获取远端系统体检(结构化 JSON:hostname / os / cpu / memTotal / memFree,各平台字段相同)。
+// Windows 与平台未知的 Agent 走 PowerShell,其余走 sh——修前一律 PowerShell,Linux / macOS 的 Agent 直接被拒。
+// 体检失败时错误带退出码与 stderr(修前只有一句「sysinfo 失败」)。
 func (c *Client) Sysinfo(agentID string) (map[string]any, error) {
-	cmd := `$ErrorActionPreference='SilentlyContinue';$r=@{hostname=$env:COMPUTERNAME;os=(Get-CimInstance Win32_OperatingSystem).Caption;cpu=[math]::Round((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples.CookedValue,1);memTotal=[int]((Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize/1024);memFree=[int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024)};$r|ConvertTo-Json -Compress`
-	payload, _ := json.Marshal(map[string]string{"command": cmd})
-	result, err := c.Tasks().Run(agentID, "powershell", payload, 15)
-	if err != nil {
-		return nil, err
+	taskType, payload := "powershell", taskPayload(map[string]string{"command": sysinfoPSCommand})
+	if osName, ok := c.agentPlatform(context.Background(), agentID); ok && !strings.HasPrefix(osName, "windows") {
+		taskType, payload = "script", taskPayload(map[string]string{"lang": "sh", "content": sysinfoShScript})
 	}
-	if result == nil || !result.Success || result.Stdout == "" {
-		return nil, fmt.Errorf("sysinfo 失败")
+	result, err := c.Tasks().Run(agentID, taskType, payload, 15)
+	if err != nil {
+		return nil, fmt.Errorf("sysinfo 失败: %w", err)
+	}
+	if result == nil {
+		return nil, fmt.Errorf("sysinfo 失败: 没有结果")
+	}
+	if !result.Success {
+		return nil, fmt.Errorf("sysinfo 失败: exit %d%s", result.ExitCode, remoteDetail(result))
+	}
+	if strings.TrimSpace(result.Stdout) == "" {
+		return nil, fmt.Errorf("sysinfo 失败: 没有输出%s", remoteDetail(result))
 	}
 	var info map[string]any
-	if json.Unmarshal([]byte(result.Stdout), &info) != nil {
+	if json.Unmarshal([]byte(result.Stdout), &info) != nil || info == nil {
 		return map[string]any{"raw": result.Stdout}, nil
 	}
 	return info, nil
 }
 
+// taskPayload 把任务载荷序列化成 JSON。这里的载荷都是普通的结构体 / map,不会失败;真失败了给个空对象,
+// 让 Relay / Agent 去报错,而不是在这里 panic。
+func taskPayload(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return b
+}
+
+// firstLine 取第一行(去掉首尾空白),超过 max 个字符截断加省略号;没有内容返回空串。
+func firstLine(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max]) + "…"
+	}
+	return s
+}
+
+// remoteDetail 把远端的 stderr(没有就取 error)的第一行接在错误后面,给排错的人看;没有就返回空串。
+func remoteDetail(r *proto.TaskResult) string {
+	msg := firstLine(r.Stderr, 200)
+	if msg == "" {
+		msg = firstLine(r.Error, 200)
+	}
+	if msg == "" {
+		return ""
+	}
+	return "; " + msg
+}
+
 // RunCommand 在指定 Agent 上执行命令并返回 stdout(快捷方式)。
+// 任务类型按 Agent 的平台选:Windows 与平台未知的走 PowerShell,其余走 sh——命令要按目标 Agent 的
+// shell 语法写。修前一律 powershell,Linux / macOS 的 Agent 没有 PowerShell 执行器,一律被拒。
+// 失败时返回远端 stderr,错误里带上退出码与 stderr 的第一行(修前只有「exit 127: exit exit status 127」)。
 func (c *Client) RunCommand(agentID, command string, timeout int) (string, error) {
-	payload, _ := json.Marshal(map[string]string{"command": command})
-	result, err := c.Tasks().Run(agentID, "powershell", payload, timeout)
+	result, err := c.RunCommandFull(agentID, command, timeout)
 	if err != nil {
 		return "", err
 	}
-	if result == nil {
-		return "", fmt.Errorf("无结果")
-	}
 	if !result.Success {
-		return result.Stderr, fmt.Errorf("exit %d: %s", result.ExitCode, result.Error)
+		return result.Stderr, CommandFailureError(result)
 	}
 	return result.Stdout, nil
+}
+
+// CommandFailureError 把失败的任务结果变成错误:「exit <退出码>: <error>; <stderr 的第一句报错>」。
+// stderr 先解掉 CLIXML 再取第一行:没升级的 Agent 回的 stderr 第一行是「#< CLIXML」,报错在后面的
+// XML 里——照原样取,错误里只有这一行标记。交回去的结果本身不改(RunCommand 失败时返回的 stderr 还是原样)。
+func CommandFailureError(result *proto.TaskResult) error {
+	if result == nil {
+		return fmt.Errorf("无结果")
+	}
+	msg := strings.TrimSpace(result.Error)
+	if genericExitError.MatchString(msg) {
+		msg = "" // Agent 对非零退出码的通用说明(「exit exit status 1」):和开头的「exit 1:」说的是同一件事
+	}
+	if line := firstLine(clixml.Filter(result.Stderr), 200); line != "" {
+		if msg != "" {
+			msg += "; "
+		}
+		msg += line
+	}
+	if msg == "" {
+		msg = "远端没有输出"
+	}
+	return fmt.Errorf("exit %d: %s", result.ExitCode, msg)
+}
+
+// genericExitError 「exit exit status 1」这种只说了退出码的 error。
+var genericExitError = regexp.MustCompile(`^exit (exit status )?-?\d+$`)
+
+// RunCommandFull 和 RunCommand 是同一次调用,把整份任务结果交回去。
+//
+// RunCommand 成功时只回 stdout,stderr 整个丢掉——而 PowerShell 的非终止错误(写错的命令、找不到的
+// 路径)不改变退出码,这类任务在它那里只剩后面的输出。要看 stderr 与退出码的调用方(MCP)用这个。
+// err 只表示没拿到结果(投递失败、没等到);任务本身成不成看 result.Success。
+func (c *Client) RunCommandFull(agentID, command string, timeout int) (*proto.TaskResult, error) {
+	taskType, payload := c.shellJob(context.Background(), agentID, command)
+	result, err := c.Tasks().Run(agentID, taskType, payload, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, fmt.Errorf("无结果")
+	}
+	return result, nil
 }
 
 // === 工具发现(供 AI Agent 自动生成 tool 定义)===

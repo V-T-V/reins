@@ -11,9 +11,9 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -25,22 +25,27 @@ import (
 type Client struct {
 	baseURL string
 	token   string
-	http    *http.Client
+	// http 控制面(60 秒整体超时);stream 流式请求(SSE 长连接,只受调用方 ctx 约束)。
+	// 两者共用一个连接池。
+	http   *http.Client
+	stream *http.Client
 }
 
 // New 构造客户端。
 func New(baseURL, token string) *Client {
+	transport := &http.Transport{
+		MaxIdleConns:        10,
+		MaxIdleConnsPerHost: 5,
+		IdleConnTimeout:     90 * time.Second,
+	}
 	return &Client{
 		baseURL: baseURL,
 		token:   token,
 		http: &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        10,
-				MaxIdleConnsPerHost: 5,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Timeout:   60 * time.Second,
+			Transport: transport,
 		},
+		stream: &http.Client{Transport: transport},
 	}
 }
 
@@ -54,11 +59,16 @@ func (c *Client) Agents() *AgentsService { return &AgentsService{c: c} }
 
 // List 列出在线 Agent。
 func (s *AgentsService) List() ([]proto.Register, error) {
+	return s.listCtx(context.Background())
+}
+
+// listCtx 同 List,受 ctx 约束。
+func (s *AgentsService) listCtx(ctx context.Context) ([]proto.Register, error) {
 	var resp struct {
 		Agents []proto.Register `json:"agents"`
 		Count  int              `json:"count"`
 	}
-	if err := s.c.get("/api/agents", &resp); err != nil {
+	if err := s.c.getCtx(ctx, "/api/agents", &resp); err != nil {
 		return nil, err
 	}
 	return resp.Agents, nil
@@ -73,8 +83,13 @@ type TasksService struct{ c *Client }
 func (c *Client) Tasks() *TasksService { return &TasksService{c: c} }
 
 // Run 下发任务并等待结果。
+//
+// 到了终态就返回:completed / failed 带结果(failed 的结果 Success 为 false,调用方要看 result.Success);
+// cancelled 是错误「任务已取消」——修前取消不算终态,要等超时窗口走完才报「任务超时」;
+// 终态却没有结果也是错误——修前返回 (nil, nil),调用方拿到的是「成功但没有结果」(MCP 那头显示 null)。
+// 任务 ID 带递增序号:修前只用纳秒戳,Windows 上并发下发会撞号(200 个里只有 12 个不同),Relay 回 409。
 func (s *TasksService) Run(agentID, taskType string, payload json.RawMessage, timeout int) (*proto.TaskResult, error) {
-	taskID := fmt.Sprintf("sdk-%d", time.Now().UnixNano())
+	taskID := newID("sdk")
 	body := proto.TaskRequest{
 		TaskID:  taskID,
 		Type:    taskType,
@@ -99,8 +114,19 @@ func (s *TasksService) Run(agentID, taskType string, payload json.RawMessage, ti
 			Result *proto.TaskResult `json:"result"`
 		}
 		if err := s.c.get("/api/tasks/"+url.PathEscape(taskID), &r); err == nil && r.Task != nil {
-			if r.Task.Status == "completed" || r.Task.Status == "failed" {
+			switch r.Task.Status {
+			case proto.StatusCompleted:
+				if r.Result == nil {
+					return nil, fmt.Errorf("任务已结束但没有结果: %s", taskID)
+				}
 				return r.Result, nil
+			case proto.StatusFailed:
+				if r.Result == nil {
+					return nil, fmt.Errorf("任务失败(Relay 没有返回结果): %s", taskID)
+				}
+				return r.Result, nil
+			case proto.StatusCancelled:
+				return nil, fmt.Errorf("任务已取消: %s", taskID)
 			}
 		}
 		time.Sleep(time.Second)
@@ -116,32 +142,17 @@ type FileService struct{ c *Client }
 // Files 返回 Files 服务。
 func (c *Client) Files() *FileService { return &FileService{c: c} }
 
-// Upload 上传文件(reader → Agent 远端路径)。
-func (s *FileService) Upload(agentID, remotePath string, reader io.Reader) error {
-	q := url.Values{}
-	q.Set("agent_id", agentID)
-	q.Set("path", remotePath)
-	q.Set("transfer_id", fmt.Sprintf("sdk-%d", time.Now().UnixNano()))
-	u := s.c.baseURL + "/api/transfer/upload?" + q.Encode()
-	req, _ := http.NewRequest("POST", u, reader)
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	resp, err := s.c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("上传失败: HTTP %d", resp.StatusCode)
-	}
-	return nil
-}
-
 // === 底层 HTTP ===
 
 func (c *Client) get(path string, v any) error {
-	req, _ := http.NewRequest("GET", c.baseURL+path, nil)
+	return c.getCtx(context.Background(), path, v)
+}
+
+func (c *Client) getCtx(ctx context.Context, path string, v any) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
@@ -149,16 +160,22 @@ func (c *Client) get(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { drainBody(resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("GET %s: HTTP %d", path, resp.StatusCode)
+		return statusError("GET", path, resp)
 	}
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
 func (c *Client) post(path string, body any, v any) error {
-	data, _ := json.Marshal(body)
-	req, _ := http.NewRequest("POST", c.baseURL+path, bytes.NewReader(data))
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", c.baseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
@@ -167,12 +184,32 @@ func (c *Client) post(path string, body any, v any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { drainBody(resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("POST %s: HTTP %d", path, resp.StatusCode)
+		return statusError("POST", path, resp)
 	}
 	if v != nil {
 		return json.NewDecoder(resp.Body).Decode(v)
+	}
+	return nil
+}
+
+// delete 发 DELETE 请求;Relay 拒绝 / 找不到时返回带原因的错误。
+func (c *Client) delete(path string) error {
+	req, err := http.NewRequest("DELETE", c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { drainBody(resp.Body); _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return statusError("DELETE", path, resp)
 	}
 	return nil
 }

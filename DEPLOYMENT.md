@@ -56,8 +56,7 @@
 |----------|------------|----------|
 | 1-50 | 2C4G | 单 Relay + bbolt |
 | 50-200 | 4C8G | 单 Relay + bbolt + Nginx |
-| 200-1000 | 4C8G × 2 | 多 Relay + Redis + Nginx LB |
-| 1000+ | K8s 集群 | Helm + Redis + HPA |
+| 200 以上 | — | 没有压测数据。多 Relay 横向扩展(Redis 共享存储 / 事件联邦)没有实现——每个 Relay 的状态各管各的,不能当一个集群用;Agent 的 `relay_urls` 只做「连不上就换一个」。这个规模请先单 Relay 自测,或按业务 / 客户拆成互不共享的多个 Relay |
 
 ---
 
@@ -246,6 +245,8 @@ Relay 要知道自己的对外地址:`/api/bootstrap` 给出的一行安装命�
 reins-relay -addr 127.0.0.1:7780 -external-url https://your-domain.com/rmm -token "<TOKEN>"
 ```
 
+没配 `-external-url` 时,`update push`(download 模式)下发给 Agent 的下载地址按 **这台 Agent 自己连进来用的地址** 拼;操作员请求里的 `Host` / `X-Forwarded-Host` 不取(2026-12-24 起——以前取,持有 update 权限的操作员可以借此让 Agent 把自己的凭证发到别的主机)。Agent 连进来时的 Host 不像域名 / IP / 端口的,拼不出地址,这次更新降级成内联。Agent 那一头同样只认配置里的 `relay_url`:任务里的地址不是它的来源,就按 `relay_url` 重拼。
+
 ```bash
 # Let's Encrypt
 certbot --nginx -d your-domain.com
@@ -344,7 +345,7 @@ go tool pprof http://relay:7780/debug/pprof/heap  # 内存分析
 | Nginx 404 | `proxy_pass` 尾部必须有 `/` |
 | WSS 连接失败 | HTTPS 下 Agent 必须用 `wss://` 而非 `ws://` |
 | 任务卡 pending | Agent 是否在线 → `reins agent list` |
-| 中文乱码 | 已用 EncodedCommand(UTF16LE)解决 |
+| 中文乱码 | Agent 把输出编码强制成 UTF-8;脚本本身经 stdin 送入(2026-12 第五轮第七批起,不再走 `-EncodedCommand`)。仍乱时先确认 Agent 与 CLI 都是新版,再看 `docs/powershell-notes.md` 的「输出与编码」一节 |
 
 ---
 
@@ -384,7 +385,9 @@ systemctl restart reins-relay
 
 ```bash
 # Relay:换旧二进制重启
-# Agent:reins update rollback -a <agent>
+# Agent:没有单独的「回滚」命令(reins update rollback 尚未实现)。自更新后 60 秒健康检查失败会自动回滚;
+#       手动回滚 = 把旧版本再推一次:reins update push -a <agent> --version <旧版本> --force
+#       (主从部署的从节点用 reins rescue rollback)
 ```
 
 ---

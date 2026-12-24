@@ -20,34 +20,39 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/V-T-V/reins/proto"
 )
 
 // cmdExec exec 子命令入口。
+//
+// 修前用 extractArg / fmt.Sscanf:--parallel -1 是 panic(makechan: size out of range)、--parallel 0 是
+// 死锁(信号量容量 0,所有 goroutine 卡在拿令牌上)、--parallel abc / --timeout abc 悄悄用默认值;
+// -c 的命令一律按 powershell 任务下发,Linux / macOS Agent 被拒;全部 Agent 都失败时退出码也是 0;
+// -s 的 .sh 脚本标成 lang=bash,Agent 的脚本执行器不认(只认 ps1 / bat / sh),从来没有成功过。
 func cmdExec(cfg config, args []string) error {
-	// 解析参数
-	agentList := extractArg(args, "-a")
-	tagFilter := extractArg(args, "--tag")
-	command := extractArg(args, "-c")
-	scriptPath := extractArg(args, "-s")
-	timeoutStr := extractArg(args, "--timeout")
-	parallelStr := extractArg(args, "--parallel")
-
-	timeout := 60
-	if timeoutStr != "" {
-		fmt.Sscanf(timeoutStr, "%d", &timeout)
+	// -s 在这里是脚本路径(本地含义),不是全局 --relay 的简写
+	a, err := parseArgsSpec(&cfg, args, argSpec{value: []string{"-a", "--tag", "-c", "-s", "--timeout", "--parallel"}, local: []string{"-s"}})
+	if err != nil {
+		return err
 	}
-	parallel := 10 // 默认并行 10
-	if parallelStr != "" {
-		fmt.Sscanf(parallelStr, "%d", &parallel)
+	if len(a.pos) > 0 {
+		return fmt.Errorf("exec 不接位置参数(命令用 -c、脚本用 -s): %s", strings.Join(a.pos, " "))
+	}
+	agentList, tagFilter, command, scriptPath := a.Get("-a"), a.Get("--tag"), a.Get("-c"), a.Get("-s")
+	timeout, err := a.posCount("--timeout", 60, 1, 86400)
+	if err != nil {
+		return err
+	}
+	parallel, err := a.posCount("--parallel", 10, 1, 1000)
+	if err != nil {
+		return err
 	}
 	if command == "" && scriptPath == "" {
 		return fmt.Errorf("用法: reins exec -a <agents> [--tag <tag>] -c <cmd> [-s <script>]")
 	}
 
-	// 收集目标 Agent 列表
+	// 收集目标 Agent 列表;顺带记下每个 Agent 的平台(-c 的命令按平台选任务类型)
 	var agentIDs []string
 	if agentList != "" {
 		agentIDs = strings.Split(agentList, ",")
@@ -55,24 +60,21 @@ func cmdExec(cfg config, args []string) error {
 			agentIDs[i] = strings.TrimSpace(agentIDs[i])
 		}
 	}
-	if tagFilter != "" {
-		// 用 agent list + tag 过滤补充
-		var resp struct {
-			Agents []struct {
-				AgentID string            `json:"agent_id"`
-				Tags    map[string]string `json:"tags"`
-			} `json:"agents"`
-		}
-		if err := apiGet(cfg, "/api/agents", &resp); err != nil {
-			return fmt.Errorf("获取 Agent 列表失败: %w", err)
-		}
-		for _, a := range resp.Agents {
-			if matchTag(a.Tags, tagFilter) {
-				// 避免重复
-				if !containsStr(agentIDs, a.AgentID) {
-					agentIDs = append(agentIDs, a.AgentID)
-				}
-			}
+	var resp struct {
+		Agents []struct {
+			AgentID string            `json:"agent_id"`
+			OS      string            `json:"os"`
+			Tags    map[string]string `json:"tags"`
+		} `json:"agents"`
+	}
+	if err := apiGet(cfg, "/api/agents", &resp); err != nil {
+		return fmt.Errorf("获取 Agent 列表失败: %w", err)
+	}
+	agentOSes := make(map[string]string, len(resp.Agents))
+	for _, ag := range resp.Agents {
+		agentOSes[ag.AgentID] = ag.OS
+		if tagFilter != "" && matchTag(ag.Tags, tagFilter) && !containsStr(agentIDs, ag.AgentID) {
+			agentIDs = append(agentIDs, ag.AgentID)
 		}
 	}
 
@@ -80,28 +82,42 @@ func cmdExec(cfg config, args []string) error {
 		return fmt.Errorf("无匹配 Agent")
 	}
 
-	// 构造 payload
-	var payload json.RawMessage
-	var taskType string
+	// 每个目标一组(任务类型 + payload):脚本对所有 Agent 一样;-c 的命令在 Windows(与平台未知的 Agent)
+	// 上是 powershell 任务,其余平台是 sh 脚本任务。
+	type job struct {
+		taskType string
+		payload  json.RawMessage
+	}
+	scriptJob := job{}
 	if scriptPath != "" {
 		content, err := readFileContent(scriptPath)
 		if err != nil {
 			return fmt.Errorf("读取脚本失败: %w", err)
 		}
-		lang := "ps1"
-		if strings.HasSuffix(scriptPath, ".sh") {
-			lang = "bash"
-		}
-		taskType = "script"
-		payload, _ = json.Marshal(struct {
+		scriptJob = job{taskType: "script"}
+		scriptJob.payload, _ = json.Marshal(struct {
 			Lang    string `json:"lang"`
 			Content string `json:"content"`
-		}{Lang: lang, Content: content})
-	} else {
-		taskType = "powershell"
-		payload, _ = json.Marshal(struct {
-			Command string `json:"command"`
-		}{Command: command})
+		}{Lang: scriptLangFor(scriptPath), Content: content})
+	}
+	jobs := make([]job, len(agentIDs))
+	for i, aid := range agentIDs {
+		if scriptPath != "" {
+			jobs[i] = scriptJob
+			continue
+		}
+		if strings.HasPrefix(agentOSes[aid], "windows") || agentOSes[aid] == "" {
+			jobs[i].taskType = "powershell"
+			jobs[i].payload, _ = json.Marshal(struct {
+				Command string `json:"command"`
+			}{Command: command})
+			continue
+		}
+		jobs[i].taskType = "script"
+		jobs[i].payload, _ = json.Marshal(struct {
+			Lang    string `json:"lang"`
+			Content string `json:"content"`
+		}{Lang: "sh", Content: command})
 	}
 
 	fmt.Printf("🚀 批量执行: %d 个 Agent, 并行 %d\n", len(agentIDs), parallel)
@@ -115,27 +131,50 @@ func cmdExec(cfg config, args []string) error {
 	// 并行下发
 	results := make(map[string]*execResult)
 	resultMu := sync.Mutex{}
-	sem := make(chan struct{}, parallel) // 并发限制
+	sem := make(chan struct{}, parallel) // 并发限制(parallel ≥ 1,见上面的校验)
 	var wg sync.WaitGroup
 
-	for _, aid := range agentIDs {
+	for i, aid := range agentIDs {
 		wg.Add(1)
-		go func(agentID string) {
+		go func(agentID string, j job) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			res := execOnAgent(cfg, agentID, taskType, payload, timeout)
+			res := execOnAgent(cfg, agentID, j.taskType, j.payload, timeout)
 			resultMu.Lock()
 			results[agentID] = res
 			resultMu.Unlock()
-		}(aid)
+		}(aid, jobs[i])
 	}
 	wg.Wait()
 
-	// 汇总输出
+	// 汇总输出;有 Agent 失败就是失败(修前全部失败也退出码 0)
 	printExecResults(results)
+	failed := 0
+	for _, res := range results {
+		if !res.Success {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return errTaskFailed(fmt.Sprintf("%d/%d 个 Agent 执行失败", failed, len(agentIDs)))
+	}
 	return nil
+}
+
+// scriptLangFor 按扩展名给 exec -s 的脚本定语言:.sh → sh、.bat / .cmd → bat,其余(.ps1 与没有扩展名的)→ ps1。
+// Agent 的脚本执行器只认 ps1 / bat / sh;修前 .sh 标的是 bash——执行器不认,`exec -s <x>.sh` 从来没有成功过
+// (真实 Linux Agent 上实测:「不支持的 lang: bash」)。
+func scriptLangFor(path string) string {
+	lower := strings.ToLower(path)
+	switch {
+	case strings.HasSuffix(lower, ".sh"):
+		return "sh"
+	case strings.HasSuffix(lower, ".bat"), strings.HasSuffix(lower, ".cmd"):
+		return "bat"
+	}
+	return "ps1"
 }
 
 // execResult 单个 Agent 执行结果。
@@ -150,7 +189,7 @@ type execResult struct {
 
 // execOnAgent 在单个 Agent 上执行任务并等待结果。
 func execOnAgent(cfg config, agentID, taskType string, payload json.RawMessage, timeout int) *execResult {
-	taskID := "exec-" + agentID + "-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "exec-" + agentID + "-" + fmt.Sprint(uniqueNano())
 	body := taskSubmitBody{
 		TaskID: taskID, Type: taskType, AgentID: agentID,
 		Payload: payload, Timeout: timeout,

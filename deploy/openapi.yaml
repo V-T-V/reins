@@ -86,27 +86,8 @@ paths:
                   task_id: { type: string }
                   status: { type: string }
                   agent_id: { type: string }
-
-  /api/tasks/{taskID}:
-    get:
-      summary: 查询任务状态和结果
-      parameters:
-        - name: taskID
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: 任务详情 + 结果
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  task: { $ref: "#/components/schemas/StoredTask" }
-                  result: { $ref: "#/components/schemas/TaskResult" }
-
-  /api/tasks:
+        "409":
+          description: task_id 已存在(重复提交;并发提交同一个 task_id 时恰好一个成功,其余 409)
     get:
       summary: 列出任务历史(过滤+分页)
       parameters:
@@ -128,6 +109,25 @@ paths:
       responses:
         "200":
           description: 任务列表(新的在前;tasks/count=本页,total=匹配总数)
+
+  /api/tasks/{taskID}:
+    get:
+      summary: 查询任务状态和结果
+      parameters:
+        - name: taskID
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 任务详情 + 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task: { $ref: "#/components/schemas/StoredTask" }
+                  result: { $ref: "#/components/schemas/TaskResult" }
 
   /api/tasks/cancel:
     post:
@@ -157,6 +157,75 @@ paths:
                 payload: { type: object }
                 timeout: { type: integer }
 
+  /api/dag:
+    post:
+      summary: 提交 DAG 编排(先校验图与逐节点策略,通过后异步执行;节点成败由 Agent 回流的真实任务结果决定,上游失败时下游级联跳过)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                max_concurrency: { type: integer }
+                nodes:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      deps: { type: array, items: { type: string } }
+                      agent_id: { type: string, description: 直指目标;与 tag 都为空 = 纯占位节点(立即成功) }
+                      tag: { type: string, description: 按标签扇出到本租户可见的 Agent }
+                      type: { type: string, description: 任务类型(9 种之一) }
+                      payload: { type: object }
+                      timeout: { type: integer }
+                      continue_on_error: { type: boolean }
+      responses:
+        "202":
+          description: 已提交
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dag_id: { type: string }
+                  node_count: { type: integer }
+        "400": { description: 请求体解析失败 / nodes 为空 / 节点缺少合法 type / 图校验不过 }
+        "403": { description: 无权访问节点直指的 Agent,或角色不能提交该任务类型 }
+    get:
+      summary: 编排列表(最近 50 条,新的在前;按租户过滤)
+      responses:
+        "200":
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dags:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        dag_id: { type: string }
+                        name: { type: string }
+                        state: { type: string, enum: [running, finished] }
+                  count: { type: integer }
+
+  /api/dag/{id}:
+    get:
+      summary: 单次编排的状态快照(逐节点状态 / 错误 / 已投递的 task_ids;编排注册表在完成后保留 1 小时)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "快照(dag_id / name / created_at / nodes 数组;结束后另带 status / start_order / succeeded / failed / skipped / success)" }
+        "404": { description: 编排不存在或已过期(非本租户的编排同样按不存在处理) }
+
   /api/transfer/upload:
     post:
       summary: 上传文件到 Agent
@@ -169,10 +238,31 @@ paths:
           in: query
           required: true
           schema: { type: string }
+        - name: sha256
+          in: query
+          schema: { type: string, description: 期望摘要,64 位十六进制(大小写均可,按小写下发);非 64 位十六进制返回 400,Agent 收不到 init }
       requestBody:
         content:
           application/octet-stream:
             schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: 上传完成且 Agent 校验通过(transfer_id / bytes / sha256 / status=uploaded)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transfer_id: { type: string }
+                  bytes: { type: integer }
+                  sha256: { type: string }
+                  status: { type: string }
+        "202": { description: 数据已发完,Agent 的收尾校验 5 分钟内没有回传(status=uploaded_pending_verification) }
+        "400": { description: "agent_id / path 缺失,或 sha256 不是 64 位十六进制" }
+        "404": { description: Agent 不在线 }
+        "409": { description: "transfer_id 已在进行中(同一个 ID 的上传 / 下载 / 隧道还没结束;2026-12-23 起,此前照常受理并顶掉先到的通道)" }
+        "500": { description: Agent 校验失败(大小或摘要不符,目标端的 .part 已删除) }
+        "502": { description: "Agent 在回 ready 或校验结果之前断线(数据已全部发出时响应里带已发字节数,是否写入成功未知),或 init / 数据帧发不出去" }
 
   /api/transfer/download:
     post:
@@ -186,12 +276,20 @@ paths:
           in: query
           required: true
           schema: { type: string }
+        - name: transfer_id
+          in: query
+          schema: { type: string, description: 调用方不给时 Relay 生成 }
       responses:
         "200":
           description: 文件流
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        "403": { description: Agent 拒绝(文件不存在 / 路径策略不通过) }
+        "404": { description: Agent 不在线 }
+        "409": { description: "transfer_id 已在进行中(2026-12-23 起,此前照常受理并顶掉先到的通道)" }
+        "502": { description: "Agent 在回 ready 之前断线,或 init 发不出去 / Agent 不支持分片下载" }
+        "504": { description: 等待 Agent ready 超时(30 秒)
 
   /api/updates/latest:
     get:
@@ -286,7 +384,23 @@ paths:
               properties:
                 tunnel_id: { type: string }
                 agent_id: { type: string }
+                network: { type: string, description: "缺省 tcp" }
                 target: { type: string }
+      responses:
+        "200":
+          description: 已向 Agent 发出开隧道请求(accepted=false 表示 Agent 拒绝,原因在 reason)。开成功之后要立刻开始 GET /api/tunnel/poll 轮询
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tunnel_id: { type: string }
+                  accepted: { type: boolean }
+                  reason: { type: string }
+        "404": { description: Agent 不在线 }
+        "409": { description: "tunnel_id 已在使用(2026-12-23 起;此前照常 200,并顶掉原来那条隧道的数据通道)" }
+        "502": { description: "Agent 在回 ready 之前断线,或 TunnelOpen 发不出去" }
+        "504": { description: 等待 Agent ready 超时(10 秒)
 
   /api/power:
     post:
@@ -418,25 +532,65 @@ paths:
       responses:
         "200": { description: 规则列表 }
     post:
-      summary: 新建定时任务规则
+      summary: 新建定时任务规则(规则 ID 已存在返回 409;ID / cron 表达式非法返回 400 且不落库;省略 enabled 即启用)
       requestBody:
         content:
           application/json:
             schema:
               type: object
               properties:
-                cron_expr: { type: string }
+                id: { type: string, description: 字母、数字、. _ -,最长 64 }
+                cron_expr: { type: string, description: 标准 5 字段(分 时 日 月 周) }
                 agent_id: { type: string }
                 task_type: { type: string }
+                enabled: { type: boolean }
+      responses:
+        "201": { description: 已创建,响应体是落库后的规则 }
+        "400": { description: cron_expr / agent_id / task_type 缺失,或规则 ID、cron 表达式非法 }
+        "409": { description: 规则 ID 已存在(更新请先删除再建) }
+
+  /api/crons/{id}:
     delete:
-      summary: 删除定时任务规则
+      summary: 删除定时任务规则(规则 ID 在路径里)
       parameters:
         - name: id
-          in: query
+          in: path
           required: true
           schema: { type: string }
       responses:
         "200": { description: 已删除 }
+
+  /api/agents/bindings:
+    get:
+      summary: 枚举全部 Agent 归属绑定(仅全局 admin)
+      responses:
+        "200":
+          description: 绑定表(agentID → 租户;空租户 = admin 域)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bindings: { type: object, additionalProperties: { type: string } }
+                  count: { type: integer }
+        "403": { description: 非全局 admin }
+
+  /api/agents/unbind:
+    post:
+      summary: 解除某 agentID 的归属绑定(仅全局 admin;该 ID 回到「从未见过」的状态,下一次注册重新落绑定,在线连接不受影响)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                agent_id: { type: string }
+      responses:
+        "200": { description: 已解除 }
+        "400": { description: agent_id 不能为空 }
+        "403": { description: 非全局 admin }
+        "404": { description: 该 agent 没有绑定 }
 
   /api/agents/revoke:
     post:
@@ -459,7 +613,9 @@ paths:
             schema: { $ref: "#/components/schemas/TaskRequest" }
       responses:
         "200":
-          description: text/event-stream(task_submitted/task_dispatched/task_progress/task_result 事件)
+          description: text/event-stream(task_submitted/task_dispatched/task_progress/task_result 事件;task_progress 的 step=stdout 是任务 stdout 的一块原样字节——powershell 与 script 任务在执行期间陆续推送,message 含换行、可能切在行中间,percent 恒为 0,不是进度文案;其它 step 是进度文案。Agent 离线时回 task_queued 事件,任务落盘待投递;提交与策略拦截写审计,与 POST /api/tasks 一致。单条流最长 600 秒;客户端断开不会取消任务)
+        "503": { description: Agent 离线且 Relay 未配置持久化,任务无法排队 }
+        "409": { description: task_id 已存在(并发提交同一个 task_id 时恰好一个成功,其余 409) }
 
   /api/enroll-token:
     post:
@@ -508,14 +664,35 @@ paths:
   /api/tunnel/data:
     post:
       summary: 隧道数据帧(Console→Agent 方向)
+      parameters:
+        - name: tunnel_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: agent_id
+          in: query
+          required: true
+          schema: { type: string }
       responses:
         "200": { description: 已转发 }
+        "404": { description: "隧道不存在或已关闭,或 Agent 不在线(2026-12-23 起;此前不查隧道在不在,照样往下发)" }
+        "502": { description: 帧发不出去 }
 
   /api/tunnel/poll:
     get:
       summary: 隧道数据轮询流(Agent→Console 方向,SSE 式流式拉取)
+      parameters:
+        - name: tunnel_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: agent_id
+          in: query
+          schema: { type: string }
       responses:
-        "200": { description: 隧道数据帧流 }
+        "200": { description: 隧道数据帧流。隧道被关 / Agent 断线时把缓冲里的发完就结束;单条流最长 30 分钟,结束了要重新轮询 }
+        "404": { description: "隧道不存在或已关闭(2026-12-23 起;此前挂成一条空流)" }
+        "409": { description: "这条隧道已有轮询流在读(2026-12-23 起;同一条隧道同时只能有一个轮询)" }
 
   /api/tunnel/close:
     post:
@@ -580,6 +757,29 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: 已删除 }
+
+  /api/scripts/{name}/run:
+    post:
+      summary: 在指定 Agent 上运行库中脚本(下发 script 任务;与 POST /api/tasks 的 script 类型过同一道命令策略)
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                agent_id: { type: string }
+                timeout: { type: integer, description: 秒,默认 60 }
+      responses:
+        "202": { description: 已下发(script / task_id / agent_id) }
+        "400": { description: 路径格式错误 / 脚本名非法或脚本库未启用 / agent_id 不能为空 }
+        "403": { description: 命令策略拦截 }
+        "404": { description: 脚本不存在,或 Agent 不在线 }
 
   /api/audit/export:
     get:

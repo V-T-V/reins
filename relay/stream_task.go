@@ -11,10 +11,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
+	"github.com/V-T-V/reins/internal/taskstore"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -28,6 +31,11 @@ import (
 //
 //	event: task_result
 //	data: {"task_id":"...","success":true,"stdout":"..."}
+//
+// 2026-12-17 复查:鉴权、角色、策略、离线排队、审计的口径与 handlePostTask 逐项对齐——
+// 此前这个端点提交与拦截都不写审计、不计入拦截计数、不发 webhook;Agent 离线时
+// 先被能力校验挡成 400「不支持」(离线即清能力缓存),偶发走进离线分支时任务已落盘
+// 却回 error 事件;订阅又发生在投递之后,结果回来得快就可能错过。
 func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	req, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -47,11 +55,16 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("未知任务类型: %s", task.Type)))
 		return
 	}
-	// 2026 租户加固:目标 Agent 归属校验(与 POST /api/tasks 同一道闸)
-	if !r.requireAgentAccess(w, id, task.AgentID) {
+	// 角色门先于对象校验(与 POST /api/tasks 同):不向 viewer 泄漏 Agent 是否存在
+	if id.Role == RoleViewer && !viewerTaskTypes[task.Type] {
+		writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("角色 viewer 为只读,只能提交 monitor 类型任务")))
 		return
 	}
 	if !r.requireTaskTypeRole(w, id, task.Type) {
+		return
+	}
+	// 2026 租户加固:目标 Agent 归属校验(与 POST /api/tasks 同一道闸)
+	if !r.requireAgentAccess(w, id, task.AgentID) {
 		return
 	}
 	if r.store != nil {
@@ -61,59 +74,129 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	// 策略校验
+	// 策略校验:拦截要进审计、计数与 webhook(与 POST /api/tasks 同)
 	if err := r.policy.CheckCommandPayload(task.Type, task.Payload); err != nil {
+		log.Printf("[policy] 拦截流式任务 task=%s type=%s: %v", task.TaskID, task.Type, err)
+		metrics.Inc("blocked")
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{
+				Event:    "task_blocked",
+				AgentID:  task.AgentID,
+				TaskID:   task.TaskID,
+				Type:     task.Type,
+				Operator: id.auditLabel(),
+				Detail:   err.Error(),
+				Tenant:   id.Tenant,
+			})
+		}
+		notifyPolicyBlocked(task.AgentID, task.Type, err.Error())
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
 	}
 
-	// 能力校验
-	if !r.agentSupports(task.AgentID, task.Type) {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent %s 不支持 %s", task.AgentID, task.Type)))
-		return
-	}
-
-	// SSE 头
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("streaming 不支持")))
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
 
-	// 推 hello
+	// 能力校验 / 离线分支:口径同 handlePostTask
+	conn := r.agents.Conn(task.AgentID)
+	caps := r.agentCapabilities(task.AgentID)
+	if conn == nil {
+		if len(caps) > 0 && !r.agentSupports(task.AgentID, task.Type) {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent %s 不支持任务类型 %s (能力: %v)", task.AgentID, task.Type, caps)))
+			return
+		}
+		if r.store == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errMap(fmt.Errorf("agent 离线,且持久化未启用,无法缓存任务")))
+			return
+		}
+		now := time.Now().UnixMilli()
+		queued := StoredTask{
+			Request: task, Status: StatusPending, Attempt: 0,
+			CreatedAt: now, UpdatedAt: now,
+			Submitted: id.auditLabel(),
+			Tenant:    id.Tenant,
+		}
+		if err := r.store.CreateTask(queued); err != nil { // 新建不覆盖:与 POST /api/tasks 同
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("缓存离线任务失败: %w", err)))
+			return
+		}
+		metrics.Inc("submitted")
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{
+				Event:    "task_submitted",
+				AgentID:  task.AgentID,
+				TaskID:   task.TaskID,
+				Type:     task.Type,
+				Operator: id.auditLabel(),
+				Detail:   "queued(offline) " + summarizePayload(task.Type, task.Payload),
+				Tenant:   id.Tenant,
+			})
+		}
+		// 如实告知:任务已排队,Agent 上线后执行;这条流上不会再有输出
+		startStream(w, flusher)
+		writeSSE(w, flusher, "task_submitted", map[string]any{
+			"task_id": task.TaskID, "agent_id": task.AgentID, "type": task.Type,
+		})
+		writeSSE(w, flusher, "task_queued", map[string]any{
+			"task_id": task.TaskID, "agent_id": task.AgentID, "status": StatusPending,
+			"message": "agent 离线,任务已缓存待投递",
+		})
+		flusher.Flush()
+		return
+	}
+	if !r.agentSupports(task.AgentID, task.Type) {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent %s 不支持任务类型 %s (能力: %v)", task.AgentID, task.Type, caps)))
+		return
+	}
+
+	if r.store != nil {
+		now := time.Now().UnixMilli()
+		// 新建走 CreateTask(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来
+		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
+			log.Printf("[task] 持久化失败(继续投递): %v", err)
+		}
+	}
+	metrics.Inc("submitted")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{
+			Event:    "task_submitted",
+			AgentID:  task.AgentID,
+			TaskID:   task.TaskID,
+			Type:     task.Type,
+			Operator: id.auditLabel(),
+			Detail:   summarizePayload(task.Type, task.Payload),
+			Tenant:   id.Tenant,
+		})
+	}
+
+	// 先订阅再投递:Agent 可能在投递后的几毫秒内就回结果,晚订阅会错过终态事件
+	subID, ch := r.console.Subscribe(128)
+	defer r.console.Unsubscribe(subID)
+
+	startStream(w, flusher)
 	writeSSE(w, flusher, "task_submitted", map[string]any{
 		"task_id": task.TaskID, "agent_id": task.AgentID, "type": task.Type,
 	})
 	flusher.Flush()
 
-	// 持久化
-	now := time.Now().UnixMilli()
-	if r.store != nil {
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
-	}
-
-	// 投递
-	conn := r.agents.Conn(task.AgentID)
-	if conn == nil {
-		writeSSE(w, flusher, "error", map[string]any{"message": "agent 离线"})
-		flusher.Flush()
-		return
-	}
 	if err := r.dispatchTask(conn, task); err != nil {
-		writeSSE(w, flusher, "error", map[string]any{"message": fmt.Sprintf("投递失败: %v", err)})
+		writeSSE(w, flusher, "error", map[string]any{"task_id": task.TaskID, "message": fmt.Sprintf("投递失败: %v", err)})
 		flusher.Flush()
 		return
 	}
 	writeSSE(w, flusher, "task_dispatched", map[string]any{"task_id": task.TaskID})
 	flusher.Flush()
-
-	// 订阅 EventBus 拿 task_progress + task_result
-	subID, ch := r.console.Subscribe(128)
-	defer r.console.Unsubscribe(subID)
 
 	notify := req.Context().Done()
 	timeout := time.Duration(task.Timeout+10) * time.Second
@@ -159,4 +242,10 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// 确保 context 被引用(streamTask 不直接用,但 import 保持一致)。
+// startStream 写出 SSE 响应头(状态码此时已定为 200)。
+func startStream(w http.ResponseWriter, flusher http.Flusher) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+}

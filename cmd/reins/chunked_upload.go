@@ -7,7 +7,7 @@
 //   - 分片文件名: <remotePath>.ftpart<NN>(NN=00,01,...)
 //   - 每片独立上传到 Agent 的 workspace
 //   - 断点续传:上传前查目标机 .ftpart<NN> 是否存在且大小匹配,存在则跳过
-//   - 合并:全部传完后下发 powershell 合并分片 + 算 SHA256
+//   - 合并:全部传完后下发合并任务(按目标 Agent 的平台选 PowerShell / sh,见 chunked_remote.go)+ 算 SHA256
 //
 // O1 优化:并发上传(worker pool + 信号量),把串行的 RTT 等待重叠起来。
 // 跨网络实测从 0.54 MB/s(串行)提升到带宽极限。
@@ -18,12 +18,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,11 +49,16 @@ var (
 // 流程:
 //  1. 本地算整文件 SHA256(一次读)
 //  2. 切分计划:totalChunks = ceil(totalSize / chunkSize)
-//  3. 查已传分片(下发 powershell 列 .ftpart* 文件)→ 跳过已完成的
+//  3. 查已传分片(下发列目录任务)→ 跳过已完成的
 //  4. 逐片上传(每片独立 HTTP POST,失败重试)
-//  5. 全部完成后下发 powershell 合并 + 算 SHA256
+//  5. 全部完成后下发合并任务 + 算 SHA256
 //  6. 比对 SHA256,清理分片
 func fileUploadChunked(cfg config, agentID, localPath, remotePath string, totalSize int64) error {
+	// 远端操作要按平台选方言:平台查不到(Agent 不在线)就别开始了——修前会把 6 片全传上去,
+	// 在合并那一步才失败,这个错还被当成「可重试」而整文件重传。
+	if agentOS(cfg, agentID) == "" {
+		return fmt.Errorf("查不到 Agent %s 的平台(不在线?),分片上传没法选远端命令的方言", agentID)
+	}
 	chunkSz := chunkSizeArg
 	totalChunks := int((totalSize + chunkSz - 1) / chunkSz)
 	conc := concurrencyArg
@@ -144,11 +150,14 @@ func (s *xferStats) print(label string) {
 
 // isRetryableXferErr 判断错误是否值得整文件重试(网络/Relay/SHA 不符)。
 // 用户 Ctrl+C(ctx canceled)不重试。
-// MERGE_FAIL 是结构性失败(远端 PowerShell 合并逻辑确定性报错,重试只会
-// 全量重传后同样失败——绝对路径 Join-Path bug 时代实测 3 轮重传 3×159MB 全废),
-// 不重试,直接把错误暴露给用户。
+// MERGE_FAIL 与 Relay 拒收任务是结构性失败(重试只会全量重传后同样失败——
+// 绝对路径 Join-Path bug 时代实测 3 轮重传 3×159MB 全废;Linux Agent 不支持 powershell 任务时
+// 实测 3 轮各重传 57MB),不重试,直接把错误暴露给用户。
 func isRetryableXferErr(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, errXferStructural) {
 		return false
 	}
 	msg := err.Error()
@@ -157,8 +166,9 @@ func isRetryableXferErr(err error) bool {
 		return false
 	}
 	// 结构性合并失败不重试(2026-09-16 sess_8d55d252 实证:
-	// partsdir=C:\Windows\system32 notfound 重试 3 次逐字相同)
-	if strings.Contains(msg, "MERGE_FAIL") {
+	// partsdir=C:\Windows\system32 notfound 重试 3 次逐字相同)。
+	// Relay 拒收任务(不支持的任务类型)同理。
+	if strings.Contains(msg, "MERGE_FAIL") || strings.Contains(msg, "不支持任务类型") {
 		return false
 	}
 	return true // 其他错误(网络/Relay/SHA/超时)都可重试
@@ -166,14 +176,14 @@ func isRetryableXferErr(err error) bool {
 
 // --- 远端路径辅助(2026-09-16 绝对路径修复) ---
 //
-// 分片链路的 PowerShell 探测/合并脚本自 FT 起假设 remotePath 是相对路径
-// (workspace 内文件名)。remotePath 为绝对路径时,PS 的 Join-Path 遇到
-// 绝对路径子项会拼出 "dir\C:\..." 的非法路径(PS 5.1 实测),导致:
+// 分片链路的远端脚本自 FT 起假设 remotePath 是相对路径(workspace 内文件名)。remotePath 为绝对路径时,
+// PS 的 Join-Path 遇到绝对路径子项会拼出 "dir\C:\..." 的非法路径(PS 5.1 实测),导致:
 //   - checkCompletedChunks 列不到已完成分片 → 断点续传失效,重试全量重传
-//   - workspaceProbePS 全部候选 Test-Path False → 回退 CWD(C:\Windows\system32)
+//   - workspace 探测全部候选 Test-Path False → 回退 CWD(C:\Windows\system32)
 //   - buildMergeCommand 找不到分片 → MERGE_FAIL partsdir=... notfound
-// 现按绝对/相对分流:绝对路径时直接用 Go 侧拼好的完整绝对路径(不在 PS 里
-// Join-Path),相对路径维持原有 workspace 自省流程。
+//   - remoteFileSize / remoteFileSHA256 查不到文件(这一处 2026-09-16 漏了,2026-12-22 补)
+// 现按绝对/相对分流:绝对路径时直接用 Go 侧拼好的完整绝对路径(不在远端 Join-Path),
+// 相对路径维持 workspace 自省流程。脚本本体见 chunked_remote.go。
 //
 // 注意:不能用 filepath.IsAbs/Base/Dir——CLI 可能跑在 Linux 控制 Windows Agent,
 // "C:\reins\x.tar" 在 Linux 的 filepath 下不是绝对路径也不会按 '\' 分割。
@@ -208,20 +218,6 @@ func remoteDirName(p string) string {
 // psQuote 把字符串包成 PS 单引号字面量(内部 ' 翻倍转义)。
 func psQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
-}
-
-// buildChunkListCommand 构造"列远端已完成分片"的 PowerShell 命令。
-// 绝对路径:直接 Get-ChildItem 目标目录(无 workspace 自省)。
-// 相对路径:原 workspaceProbePS 探测流程(向后兼容)。
-func buildChunkListCommand(remotePath string) string {
-	if remoteIsAbs(remotePath) {
-		return fmt.Sprintf(
-			"Get-ChildItem -LiteralPath %s -Filter %s -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + '|' + $_.Length }",
-			psQuote(remoteDirName(remotePath)), psQuote(remoteBaseName(remotePath)+".ftpart*"))
-	}
-	return fmt.Sprintf(`%s
-Get-ChildItem (Join-Path $ws '%s.ftpart*') -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + '|' + $_.Length }
-`, fmt.Sprintf(workspaceProbePS, remotePath), remotePath)
 }
 
 // sameFile 判断两次 os.Stat 是否指向同一文件(mtime+size 一致)。
@@ -438,33 +434,17 @@ outer:
 	default:
 	}
 
-	// 5. 合并分片(下发 powershell)
+	// 5. 合并分片(按目标平台选方言;合并 1GB 需要时间,给 600s)
 	fmt.Printf("   合并分片 + 校验...\n")
-	mergeCmd := buildMergeCommand(remotePath, totalChunks)
-	mergeTaskID := fmt.Sprintf("merge-%d", time.Now().UnixNano())
-	taskBody := map[string]any{
-		"task_id":  mergeTaskID,
-		"agent_id": agentID,
-		"type":     "powershell",
-		"payload":  map[string]string{"command": mergeCmd},
-	}
-	var mergeResp map[string]any
-	if err := apiPost(cfg, "/api/tasks", taskBody, &mergeResp); err != nil {
-		return fmt.Errorf("下发合并命令失败: %w", err)
-	}
-
-	// 等合并结果(合并 1GB 需要时间,给 600s)
-	result, err := waitTaskResult(cfg, mergeTaskID, 600)
+	stdout, err := runOpsDialect(cfg, agentID, buildMergeCommand(remotePath, totalChunks), buildMergeCommandSh(remotePath, totalChunks), 600)
 	if err != nil {
-		return fmt.Errorf("获取合并结果失败: %w", err)
+		return mergeFailure(stdout, err)
 	}
 
 	// 6. 校验 SHA256
-	stdout, _ := result["stdout"].(string)
 	remoteSHA := extractSHAFromOutput(stdout)
 	if remoteSHA == "" {
-		b, _ := json.Marshal(result)
-		return fmt.Errorf("合并完成但未获取到 SHA256, raw result: %s", string(b))
+		return fmt.Errorf("合并任务成功结束,但输出里没有「MERGE_OK <sha256>」: %q", strings.TrimSpace(stdout))
 	}
 
 	// 比对(成功时返回,外层 fileUploadChunked 负责输出统计)
@@ -474,12 +454,29 @@ outer:
 	return nil
 }
 
+// mergeFailure 给合并任务的失败分类。远端脚本自己报的 MERGE_FAIL 与 Relay 拒收任务是结构性的——
+// 包上 errXferStructural,外层不再整文件重试(重传一遍还是同样的结果);其余(网络、超时、脚本的
+// 异常退出)按原样交给外层重试——分片还在目标机上,重试那一轮断点续传,不会重传。
+// 修前这里不看任务成败、也不看 stderr:失败一律报「合并完成但未获取到 SHA256」,还被当成可重试。
+func mergeFailure(stdout string, err error) error {
+	for _, line := range splitLines(stdout) {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "MERGE_FAIL") {
+			return fmt.Errorf("%s: %v(%w)", line, err, errXferStructural)
+		}
+	}
+	var ee *exitError
+	if errors.As(err, &ee) || isRetryableErr(err) {
+		return fmt.Errorf("合并任务失败: %w", err)
+	}
+	return fmt.Errorf("合并任务没发出去: %v(%w)", err, errXferStructural)
+}
+
 // uploadSingleChunk 上传单个分片(复用现有 upload 端点)。
 // R3 流式:body 是分片内容 reader(SectionReader),length 是精确字节数。
 // R4:失败时读取错误 body 前 512 字节拼进错误信息(区分磁盘满/路径拒绝/占用)。
 // P2-11:chunkSHA 非空时随 query 传给 Agent(单片收完立即校验,损坏当场失败)。
 func uploadSingleChunk(cfg config, agentID, chunkName string, body io.Reader, length int64, srcFile string, idx int, chunkSHA string) error {
-	transferID := fmt.Sprintf("xfer-%d-chunk%d", time.Now().UnixNano(), idx)
+	transferID := fmt.Sprintf("xfer-%d-chunk%d", uniqueNano(), idx)
 
 	q := url.Values{}
 	q.Set("agent_id", agentID)
@@ -519,27 +516,16 @@ func uploadSingleChunk(cfg config, agentID, chunkName string, body io.Reader, le
 // checkCompletedChunks 查目标机已完成的分片(断点续传)。
 // 返回 map[int]bool,idx → 是否已完成。
 // O6 修复:严格校验分片名(纯数字序号)+ 大小匹配,拒绝 .ftpartNN.part 临时文件。
+// 查询按目标平台选方言;查询失败时保守返回空(这一轮全量上传),并把原因打出来——
+// 修前发的是 powershell 任务且失败不出声,Linux Agent 上每轮重试都把已传的分片重传一遍。
 func checkCompletedChunks(cfg config, agentID string, remotePath string, totalChunks int, totalSize int64) map[int]bool {
 	completed := make(map[int]bool)
-	// 2026-09-16 绝对路径修复:按绝对/相对分流构造列目录命令
-	// (绝对路径下原 Join-Path 拼出非法路径,列不到任何分片 → 断点续传失效)
-	listCmd := buildChunkListCommand(remotePath)
-	listTaskID := fmt.Sprintf("list-%d", time.Now().UnixNano())
-	body := map[string]any{
-		"task_id":  listTaskID,
-		"agent_id": agentID,
-		"type":     "powershell",
-		"payload":  map[string]string{"command": listCmd},
-	}
-	var resp map[string]any
-	if err := apiPost(cfg, "/api/tasks", body, &resp); err != nil {
-		return completed // 查询失败,保守返回空(全传)
-	}
-	result, err := waitTaskResult(cfg, listTaskID, 30)
+	// 绝对路径直接列目标目录(绝对路径下原 Join-Path 拼出非法路径,列不到任何分片 → 断点续传失效)
+	stdout, err := runOpsDialect(cfg, agentID, buildChunkListCommand(remotePath), buildChunkListCommandSh(remotePath), 30)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "\n   ⚠️ 查询已传分片失败,这一轮全量上传: %v\n", err)
 		return completed
 	}
-	stdout, _ := result["stdout"].(string)
 	// 解析 "name|size\n..." 格式。
 	// 2026-09-16:Get-ChildItem 返回的是裸文件名,前缀必须用 base name
 	// (绝对路径模式下 remotePath 含目录,直接拼会永不匹配)。
@@ -593,108 +579,6 @@ func checkCompletedChunks(cfg config, agentID string, remotePath string, totalCh
 	return completed
 }
 
-// workspaceProbePS 是 PowerShell 片段模板(%s = 分片 base 名):
-// 探测含 <base>.ftpart00 的 workspace,结果存到 $ws。
-// 目标机可能同时跑 master+slave 等多个 agent 进程,不能只取第一个进程的
-// workspace(实测 master 先匹配导致去找 master-workspace);
-// 这里收集所有 agent 进程的 workspace + 常见安装目录,取第一个实际含分片的。
-const workspaceProbePS = `
-$wsCandidates = @()
-foreach ($n in @('reins-master','reins-slave','reins','reins-agent')) {
-    Get-Process $n -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object {
-        $exeDir = Split-Path $_.Path
-        $f = Join-Path $exeDir 'config.json'
-        try { $w = (Get-Content $f -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).workspace } catch { $w = $null }
-        if ($w) { $wsCandidates += $w } else { $wsCandidates += (Join-Path $exeDir 'workspace') }
-    }
-}
-foreach ($d in @("$env:ProgramFiles\reins-master","$env:ProgramFiles\reins-slave","$env:ProgramFiles\reins",'C:\reins','C:\reins\master','C:\reins\slave','C:\reins\master-workspace','C:\reins\slave-workspace')) { $wsCandidates += $d }
-$wsCandidates = $wsCandidates | Select-Object -Unique
-$ws = $null
-foreach ($w in $wsCandidates) {
-    if (Test-Path (Join-Path $w '%s.ftpart0000')) { $ws = $w; break }
-}
-if (-not $ws) { $ws = (Get-Location).Path }
-`
-
-// buildMergeCommand 构造 powershell 合并命令。
-// 分片由 agent 的 resolveToWorkspace 落到 workspace,CLI 不知道 workspace
-// 绝对路径,所以合并命令在目标机上自省(workspaceProbePS):
-//  1. 探测含分片的 workspace(唯一真相)
-//  2. 在 workspace 里合并分片 + 清理分片 + 输出 "MERGE_OK <sha256>"
-//
-// 2026-09-16 绝对路径修复:remotePath 为绝对路径时(如 C:\reins\ws\big.tar),
-// 分片就落在 <remotePath>.ftpartNNNN,无需也无法走 workspace 自省——
-// 原 Join-Path $partsDir ($base+'.ftpart0000') 遇绝对 base 拼出非法路径
-// (PS 5.1: dir\C:\...),回退 CWD=C:\Windows\system32 后必然 MERGE_FAIL。
-// 绝对分支直接用完整路径字面量(-LiteralPath),不经过任何 PS 路径拼接。
-func buildMergeCommand(remotePath string, totalChunks int) string {
-	base := remotePath
-	if remoteIsAbs(base) {
-		dir := remoteDirName(base)
-		return fmt.Sprintf(`# 绝对路径分片合并(无 workspace 自省)
-$base = %s
-$first = "$($base).ftpart0000"
-if (-not (Test-Path -LiteralPath $first)) {
-    Write-Output "MERGE_FAIL partsdir=%s notfound"
-    exit 1
-}
-$dst = $base
-$parts = @()
-for ($i = 0; $i -lt %d; $i++) {
-    $part = "$($base).ftpart" + $i.ToString('0000')
-    # 兜底:正式名不存在时,尝试 .part 后缀(Agent rename 偶尔未完成的临时文件)
-    if (-not (Test-Path -LiteralPath $part)) { $part = $part + '.part' }
-    if (Test-Path -LiteralPath $part) { $parts += $part }
-}
-if ($parts.Count -lt %d) { Write-Output "MERGE_FAIL parts=$($parts.Count)/%d partsdir=%s"; exit 1 }
-$fs = [System.IO.File]::Create($dst)
-foreach ($p in $parts) {
-    $inStream = [System.IO.File]::OpenRead($p)
-    $inStream.CopyTo($fs)
-    $inStream.Close()
-}
-$fs.Close()
-Remove-Item -Path "$($base).ftpart*" -Force -ErrorAction SilentlyContinue
-$hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
-Write-Output "MERGE_OK $($hash.ToLower())"
-`, psQuote(base), dir, totalChunks, totalChunks, totalChunks, dir)
-	}
-	return fmt.Sprintf(`%s
-# 1. 探测 workspace(分片所在目录)
-$partsDir = $ws
-$base = '%s'
-$first = Join-Path $partsDir ($base + '.ftpart0000')
-if (-not (Test-Path $first)) {
-    Write-Output "MERGE_FAIL partsdir=$partsDir notfound"
-    exit 1
-}
-# 2. 合并
-$dst = Join-Path $partsDir $base
-$parts = @()
-for ($i = 0; $i -lt %d; $i++) {
-    $part = Join-Path $partsDir ($base + '.ftpart' + $i.ToString('0000'))
-    # 兜底:正式名不存在时,尝试 .part 后缀(Agent rename 偶尔未完成的临时文件)
-    if (-not (Test-Path $part)) { $part = $part + '.part' }
-    if (Test-Path $part) { $parts += $part }
-}
-if ($parts.Count -lt %d) { Write-Output "MERGE_FAIL parts=$($parts.Count)/%d partsdir=$partsDir"; exit 1 }
-$fs = [System.IO.File]::Create($dst)
-# O2 优化:流式 CopyTo(64KB 内部 buffer),替代 ReadAllBytes 整片读进内存。
-# 合并 101 片 × 10MB 内存峰值从 ~1GB → ~64KB。
-foreach ($p in $parts) {
-    $inStream = [System.IO.File]::OpenRead($p)
-    $inStream.CopyTo($fs)
-    $inStream.Close()
-}
-$fs.Close()
-# 3. 清理分片 + 输出 SHA256
-Remove-Item (Join-Path $partsDir ($base + '.ftpart*')) -Force -ErrorAction SilentlyContinue
-$hash = (Get-FileHash $dst -Algorithm SHA256).Hash
-Write-Output "MERGE_OK $($hash.ToLower())"
-`, fmt.Sprintf(workspaceProbePS, base), base, totalChunks, totalChunks, totalChunks)
-}
-
 // computeFileSHA256 算文件的 SHA256(流式,64KB buffer)。
 func computeFileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
@@ -721,38 +605,18 @@ func computeSectionSHA256(f *os.File, off, size int64) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// extractSHAFromOutput 从 "MERGE_OK <sha256>" 格式提取 hash。
+// mergeOKRe 匹配合并脚本的成功标记:MERGE_OK + 64 位小写十六进制(别的都不算)。
+var mergeOKRe = regexp.MustCompile(`^MERGE_OK ([0-9a-f]{64})$`)
+
+// extractSHAFromOutput 从 "MERGE_OK <sha256>" 格式提取 hash;没有这样的一行就返回空串
+// (修前取的是 "MERGE_OK " 后面的任意文本)。
 func extractSHAFromOutput(stdout string) string {
 	for _, line := range splitLines(stdout) {
-		if len(line) > 10 && line[:9] == "MERGE_OK " {
-			return line[9:]
+		if m := mergeOKRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			return m[1]
 		}
 	}
 	return ""
-}
-
-// waitTaskResult 轮询任务结果(用于合并等耗时操作)。
-// Relay 返回 {"task": {...}, "result": {stdout, status, ...}},这里展平返回 result。
-func waitTaskResult(cfg config, taskID string, timeoutSec int) (map[string]any, error) {
-	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
-	for time.Now().Before(deadline) {
-		var resp map[string]any
-		if err := apiGet(cfg, "/api/tasks/"+taskID, &resp); err == nil {
-			// task 状态在外层,result 在 "result" 字段
-			task, _ := resp["task"].(map[string]any)
-			status, _ := task["status"].(string)
-			if status == "completed" || status == "failed" {
-				result, _ := resp["result"].(map[string]any)
-				if result == nil {
-					result = map[string]any{}
-				}
-				result["status"] = status
-				return result, nil
-			}
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return nil, fmt.Errorf("超时")
 }
 
 // splitLines 简单分行。

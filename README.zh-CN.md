@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1067-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -17,6 +17,10 @@
 **让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/zh/)
 
 ![demo](./docs/demo/demo-overview.svg)
+
+![Reins Web 控制台实录](./docs/site/console-demo.gif)
+
+*内嵌 Web 控制台的本地演示实录（真实的 v5.0.0 二进制，三个 Agent 跑在同一台主机上）：管理员凭据登录，左侧列出它有权管理的每一台机器——主机名、系统、版本、在线时长、能力、标签；接着执行一条只读 PowerShell 命令、按标签 `env=prod` 批量下发、查看审计日志，最后换成租户 operator 登录，只看得到该租户的两台机器。字幕为后期添加，ID 与主机名是示例值。*
 
 远程运维 **Windows(一等公民)** 与 Linux 主机:命令执行、文件传输、交互式 Shell、端口转发、多步编排、批量分发、系统监控、告警、自更新。通过**反向 WebSocket** 中继穿透 NAT——被控端**零入站端口**,Relay 单二进制自托管,mTLS + 内置 CA + 多租户 RBAC + 防篡改审计链,并为 AI 代理提供**规则门禁**(操作前必读项目运维规则)。
 
@@ -56,7 +60,7 @@
                         │        │ dispatch                                              │
    Web 控制台           │  ┌─────▼──────────────────────────────────────────────────┐  │
    (内嵌前端)           │  │            EventBus + BatchDispatcher(批量分发)         │  │
-                        │  │  TaskStore(bbolt/Redis) + Reaper(超时回收) + Scheduler│  │
+                        │  │  TaskStore(bbolt)      + Reaper(超时回收) + Scheduler│  │
                         │  └─────────────────────┬──────────────────────────────────┘  │
                         │        反向 WS 长连接    │ 智能调度(负载均衡选最优 Agent)    │
                         │  mTLS + 内置 CA + CRL   │ Prometheus /metrics + pprof        │
@@ -81,7 +85,7 @@
 
 **数据流**:CLI/Web → HTTP REST → Relay 路由 → 命令策略校验 → RBAC 多租户鉴权 → 审计 hash chain → EventBus 投递 → 反向 WS → Agent 执行 → 结果回流(SSE/轮询)。
 
-**水平扩展**:多 Relay 通过 Redis 共享 `TaskStore` + Pub/Sub 事件联邦,Agent 多 Relay 故障切换。
+**水平扩展**:目前没有。`TaskStore` 是接口,但只有 bbolt 这一种持久化实现;Redis 后端与多 Relay 之间的事件联邦没有实现(v4.1 的两份草稿在 v4.2 删掉了,从来没有接上 Redis 客户端)。Agent 可以配 `relay_urls` 备用列表,一个 Relay 连不上时改连下一个——各 Relay 之间不共享状态。单 Relay 的实际上限没有压测数据。
 
 ---
 
@@ -136,7 +140,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 
 | Windows 能力 | 说明 |
 |---|---|
-| **远程 PowerShell** | `-EncodedCommand`(UTF-16LE)执行,输出防乱码;本地 `.ps1` 自动 BOM+上传+远端执行一步到位(`task run -t script -s app.ps1`) |
+| **远程 PowerShell** | 执行,输出防乱码;脚本经 stdin 送入,报错是纯文本、行列号相对你的脚本,并附 Windows PowerShell 5.1 的提示(见 [`docs/powershell-notes.md`](docs/powershell-notes.md));本地 `.ps1` 自动 BOM+上传+远端执行一步到位(`task run -t script -s app.ps1`) |
 | **交互式 Shell** | 终端里开远程 PowerShell 会话,全程录屏(asciinema v2 可回放) |
 | **服务与进程管控** | 服务 list/start/stop(SCM);**Job Object 进程树击杀**——超时连孙进程一起终止,不留占端口的僵尸 |
 | **计划任务** | `Register-ScheduledTask` 全流程管理(含 `-LogonType Interactive` 落桌面会话的指引) |
@@ -181,11 +185,10 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | 目录同步 | `sync push/pull`(支持 `-j` 并行) |
 | 端口转发 | `tunnel -L 3306:db:3306` (SSH -L) |
 
-### 自动化编排(6 命令)
+### 自动化编排(5 命令)
 | 能力 | 命令 |
 |------|------|
-| 多步部署 | `deploy run playbook.json` |
-| 批量部署 | `deploy batch pb.json --tag env=prod` |
+| 多步部署 | `deploy run playbook.json`(发给多个 Agent:对每个 Agent 各跑一次;按标签批量部署尚未实现) |
 | 工作流 | `workflow run wf.json` (条件+变量提取+on_failure) |
 | 告警规则 | `alert add --agent X --metric cpu --gt 90` |
 | 健康巡检 | `health-check --tag prod --schedule "*/5 * * * *"` |
@@ -215,16 +218,17 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | 能力 | 说明 |
 |------|------|
 | **多租户 RBAC** | `tenant:role:secret` 凭据,租户与角色由 **Relay 配置绑定**(请求方自称的前缀不参与判定);对象级租户隔离(Agent/任务/审计/事件流/Secret);组织按凭据自动建立、bbolt 持久化,禁用即失效(跨重启保持) |
+| **Web 控制台** | Relay 内嵌,四个页签:概览(运行指标 + SSE 实时结果流)/ 任务执行(浏览器里执行 PowerShell、脚本、文件传输、截图;按标签批量分发并逐台显示进度;交互式终端;大文件传输)/ 任务历史(按状态、类型、Agent 筛选,点一行加载结果)/ 审计日志(浏览 hash chain,点一行看完整记录,CEF/Syslog 导出)。侧栏只列出当前凭据有权管理的机器,每张卡片带 ID、主机名、系统、版本、在线时长、能力、标签 |
 | **审计防篡改** | hash chain + SIEM 导出(CEF/Syslog/JSON) |
 | **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch` |
 | **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`) |
-| **命令策略白名单** | 默认 32 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
+| **命令策略白名单** | 默认 34 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
 | **Linux Agent** | script `lang=sh` + monitor `/proc` 全维采集;CLI 15 组运维命令平台方言化(logs/sysinfo/service/proc/net/find/config/diagnose/sync/watch/snapshot/tag 等) |
 | **Secret 管理** | 凭据 TTL+一次性,不落 audit |
 | **Session 录屏** | asciinema v2,可回放 |
 | **可观测性** | slog + Prometheus + pprof;Agent 本地 `127.0.0.1:7781/metrics`(xfer 计数/会话/重连/uptime) |
 | **Webhook 告警** | Slack/钉钉/企业微信;5 事件(任务失败/Agent 离线/策略拦截/电源操作/证书撤销),`-webhooks` flag 或 `REINS_WEBHOOKS` |
-| **水平扩展** | TaskStore interface + Redis + Pub/Sub |
+| **水平扩展** | 没有实现(`TaskStore` 接口已留,目前只有 bbolt);单 Relay + Agent 的备用 Relay 列表(`relay_urls`,各 Relay 状态不共享) |
 | **智能调度** | `GET /api/scheduler/best` 按 CPU*0.4+内存*0.3+在途任务*10 选最低载 Agent;CPU/内存取 monitor 采样回流(2 分钟 TTL,过期按无数据处理) |
 | **AI Agent SDK** | `client.New()` → 45+ 方法 + 流式执行 |
 
@@ -271,7 +275,7 @@ reins --relay http://<relay-host>:7780 --token <token> monitor top -a <agent-id>
 | 服务器 | `SERVER=<your-server> ./scripts/deploy-to-server.sh` |
 | Nginx 反代 | 见 `nginx-rmm.conf`(子路径部署 + TLS 终端) |
 
-详细操作见 [DEPLOYMENT.md](./DEPLOYMENT.md)。生产建议:Nginx/Traefik 做 TLS 终端,Relay 后端;Agent 通过 `wss://` 连接;多 Relay 共享 Redis。
+详细操作见 [DEPLOYMENT.md](./DEPLOYMENT.md)。生产建议:Nginx/Traefik 做 TLS 终端,Relay 后端;Agent 通过 `wss://` 连接。
 
 ### Agent 自更新(公网链路用 --path 引用模式)
 
@@ -623,6 +627,8 @@ result, _ := c.StreamCommand(ctx, "agent-1", "ping 8.8.8.8", 30, func(event stri
 info, _ := c.Sysinfo("agent-1")
 ```
 
+`RunCommand` / `StreamCommand` / `Sysinfo` 按目标 Agent 的平台选 shell——Windows 走 PowerShell,Linux / macOS 走 `sh`(命令按目标 Agent 的 shell 语法写),混合机群上同一个调用都能用。错误带 Relay 的原因(策略 / 标签白名单 / 租户),不只是一个 HTTP 状态码;`Files().Upload` 带大小与 SHA256,Agent 落盘后核对。
+
 ### MCP Server(AI 客户端原生接入)
 
 `reins-mcp`(每个 Release 附带)把同样的运维能力暴露为 [Model Context Protocol](https://modelcontextprotocol.io) stdio 服务——纯标准库零新依赖。Claude Desktop / Cursor / 任何 MCP 客户端:
@@ -638,7 +644,7 @@ info, _ := c.Sysinfo("agent-1")
 }
 ```
 
-14 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。
+14 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。工具参数先在服务器里校验:缺必填项、数值超出范围会直接回 `isError` 并点名是哪个参数,不会向 Relay 发请求。
 
 ---
 
@@ -646,12 +652,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 268 |
-| 代码行 | 33,700+(非测试 .go,`wc -l`,2026-11-24 实测) |
+| Go 文件 | 369 |
+| 代码行 | 39,700+(非测试 .go,`wc -l`,2026-12-24 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 641(`^func Test` 全仓口径,2026-11-30) |
+| 测试用例 | 1067(`^func Test` 全仓口径,2026-12-24) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
@@ -659,9 +665,10 @@ info, _ := c.Sysinfo("agent-1")
 ### 诚实的边界
 
 - **Windows Agent 一等公民**;Linux Agent 覆盖 script/monitor + 15 组方言化运维命令(约 85%)——已在 Ubuntu 24.04/WSL2 实测全链路(linux relay+agent+sh 脚本执行+方言化 sysinfo,Windows CLI 跨系统操作)。
-- **单 Relay 是默认部署形态**;多 Relay 故障切换与 Redis TaskStore/EventBus 联邦已实现并有测试,生产硬化持续中。
+- **单 Relay 是目前唯一的部署形态**:多 Relay 之间共享状态(Redis 后端、事件联邦)没有实现;Agent 的 `relay_urls` 只是连不上时改连下一个 Relay,两边状态各管各的。单 Relay 的实际上限没有压测数据。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
+- **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。
 
 ---
 

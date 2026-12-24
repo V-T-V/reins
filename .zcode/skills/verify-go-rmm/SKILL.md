@@ -37,7 +37,7 @@ bash .zcode/skills/verify-go-rmm/verify.sh launch --port 28631
 bash .zcode/skills/verify-go-rmm/verify.sh doctor
 ```
 
-go build ./...（7 核心包）+ go vet ./... + `go test ./proto/` 快测 + 活实例探活。relay 包全测约 10s+、14 包全量按需手动 `go test ./... -count=1`（605 PASS + 1 既有 SKIP；函数口径 610——AGENTS 同源，2026-11-24 同步）。
+go build ./...（7 核心包）+ go vet ./... + `go test ./proto/` 快测 + 活实例探活。relay 包全测约 10s+、16 包全量按需手动 `go test ./... -count=1`（Windows 1054 PASS + 4 既有 SKIP、Linux 1027 PASS + 24 SKIP〔PowerShell 依赖用例；Linux 的数按对账规则推算、以 CI 为准〕；函数口径 1067——AGENTS 同源，2026-12-24 同步）。
 
 ## Drive（probe 探针组）
 
@@ -86,5 +86,6 @@ bash .zcode/skills/verify-go-rmm/verify.sh cleanup             # taskkill //F //
 - Windows go.exe 输出落盘再 grep（工作区红线）。
 - 后台起服子 shell 与调用管道脱钩（exec + 外层重定向）——否则 `| grep` 挂等 EOF。
 - Git Bash 下 `&` 与前置赋值的组合会把变量划进后台子 shell——token 先 export/单行赋值再起服。
+- **relay / agent 继承调用方的控制台**：脚本用 `( … exec ./relay.exe … ) &` 起服，子进程继承当前控制台——桌面会话里不要改成 `detached` / 计划任务式拉起（Agent 给自己的子进程只设 `CREATE_NEW_PROCESS_GROUP`，没有控制台可继承时任务的 PowerShell 会新开可见窗口；e2e-fusion 平台的进程驱动器就是 `detached: true`，所以控制台套件在桌面上别经平台跑）。
 
 **验收门槛**（生成器已真实跑通一遍）：doctor → launch → probe all（6 断言全 PASS）→ report → cleanup → 确认 evidence 与双日志在 cleanup 后仍存在。

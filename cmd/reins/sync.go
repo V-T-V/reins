@@ -14,8 +14,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,11 +42,18 @@ func cmdSync(cfg config, args []string) error {
 
 // syncPush 本地目录 → 远端(逐文件 upload)。
 func syncPush(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	srcDir := posArg(args, 1)
-	dstDir := posArg(args, 2)
+	a, err := parseArgs(&cfg, args, "-a", "-j")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	srcDir, dstDir := firstPos(a), secondPos(a)
 	if agentID == "" || srcDir == "" || dstDir == "" {
 		return fmt.Errorf("用法: reins sync push -a <agent> <local-dir> <remote-dir>")
+	}
+	jobs, err := a.posCount("-j", 1, 1, 64)
+	if err != nil {
+		return err
 	}
 
 	// 遍历本地目录
@@ -61,27 +68,23 @@ func syncPush(cfg config, args []string) error {
 	fmt.Printf("🔄 同步 %s → %s:%s (%d 个文件)\n", srcDir, agentID, dstDir, len(files))
 
 	// 在远端创建目标目录(双方言;原实现把 PS 与 mkdir -p 拼一条,Windows 上
-	// mkdir -p 部分报错靠吞、Linux 上整条是 PS 语法不可用)
-	linuxTarget := isLinuxAgent(cfg, agentID)
-	mkdir := func(dir string) {
+	// mkdir -p 部分报错靠吞、Linux 上整条是 PS 语法不可用)。建不成就停——此前错误被丢弃,
+	// 每个文件各自失败一遍。
+	linuxTarget := usesShDialect(cfg, agentID)
+	mkdir := func(dir string) error {
 		if linuxTarget {
-			runOpsScript(cfg, agentID, fmt.Sprintf("mkdir -p '%s' 2>/dev/null; true", dir), 10)
-		} else {
-			runOpsTask(cfg, agentID, fmt.Sprintf("New-Item -ItemType Directory -Force -Path '%s' 2>$null", dir), 10)
+			_, err := runOpsScript(cfg, agentID, fmt.Sprintf(`mkdir -p -- %s`, shQuote(dir)), 10)
+			return err
 		}
+		_, err := runOpsTask(cfg, agentID, fmt.Sprintf(`$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path %s | Out-Null`, psQuote(dir)), 10)
+		return err
 	}
-	mkdir(dstDir)
+	if err := mkdir(dstDir); err != nil {
+		return fmt.Errorf("在远端创建目录 %s 失败: %w", dstDir, err)
+	}
 
 	// 并行上传(worker 池,-j 默认 1=串行保持原行为;>1 时逐文件进度必交错,
 	// 静默 fileUpload 输出只留汇总+失败清单)。直连/数据面下多文件天然多流。
-	// -j 只取值不剥离(位置参数在本函数已消费完毕,args 不再下游使用——
-	// 旧版"剥离到 filtered 再赋回 args"是只写不读的死代码,golangci ineffassign+SA4010 逮住删除)
-	jobs := 1
-	if j := extractArg(args, "-j"); j != "" {
-		if n, err := strconv.Atoi(j); err == nil && n > 0 {
-			jobs = n
-		}
-	}
 	quiet := jobs > 1
 
 	// 先建全部子目录(串行,幂等,免 worker 间竞争 mkdir 任务)
@@ -92,7 +95,9 @@ func syncPush(cfg config, args []string) error {
 	}
 	for d := range dirSet {
 		if d != filepath.ToSlash(dstDir) {
-			mkdir(d)
+			if err := mkdir(d); err != nil {
+				return fmt.Errorf("在远端创建目录 %s 失败: %w", d, err)
+			}
 		}
 	}
 
@@ -100,7 +105,6 @@ func syncPush(cfg config, args []string) error {
 		mu      sync.Mutex
 		success int
 		failed  int
-		done    int
 		errs    []string
 	)
 	work := make(chan string)
@@ -118,7 +122,6 @@ func syncPush(cfg config, args []string) error {
 				err := runFileUpload(cfg, agentID, localPath, remotePath)
 				syncQuiet.Store(false)
 				mu.Lock()
-				done++
 				if err != nil {
 					failed++
 					errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
@@ -131,43 +134,47 @@ func syncPush(cfg config, args []string) error {
 	}
 	for i, relPath := range files {
 		if !quiet {
-			fmt.Printf("\r[%d/%d] %s", i+1, len(files), relPath)
+			fmt.Printf("[%d/%d] %s\n", i+1, len(files), relPath) // 自带换行:此前不带,与下一行上传输出挤成一行
 		}
 		work <- relPath
 	}
 	close(work)
 	wg.Wait()
 
-	fmt.Printf("\n✅ 同步完成: %d 成功, %d 失败 (%d 路并行)\n", success, failed, jobs)
-	for _, e := range errs {
-		fmt.Printf("   ✗ %s\n", e)
-	}
-	return nil
+	fmt.Println()
+	return syncSummary(success, failed, jobs, errs)
 }
 
 // syncPull 远端目录 → 本地(逐文件 download)。
 func syncPull(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	srcDir := posArg(args, 1)
-	dstDir := posArg(args, 2)
+	a, err := parseArgs(&cfg, args, "-a", "-j")
+	if err != nil {
+		return err
+	}
+	agentID := a.Get("-a")
+	srcDir, dstDir := firstPos(a), secondPos(a)
 	if agentID == "" || srcDir == "" || dstDir == "" {
 		return fmt.Errorf("用法: reins sync pull -a <agent> <remote-dir> <local-dir>")
 	}
-
-	// 列出远端目录文件(双方言;原 fallback 经 powershell 类型下发,Linux 不可达)
-	var stdout string
-	var err error
-	if isLinuxAgent(cfg, agentID) {
-		stdout, err = runOpsScript(cfg, agentID, fmt.Sprintf("find '%s' -type f 2>/dev/null", srcDir), 30)
-	} else {
-		stdout, err = runOpsTask(cfg, agentID, fmt.Sprintf("Get-ChildItem -Path '%s' -Recurse -File | Select-Object -ExpandProperty FullName", srcDir), 30)
-	}
+	jobs, err := a.posCount("-j", 1, 1, 64)
 	if err != nil {
 		return err
 	}
 
-	remoteFiles := strings.Split(strings.TrimSpace(stdout), "\n")
-	remoteFiles = filterEmpty(remoteFiles)
+	// 让远端直接给出相对路径。此前拿绝对路径再 strings.TrimPrefix(srcDir) 去猜:
+	// 给的是相对路径或大小写 / 斜杠写法不同,前缀去不掉,本地文件就被写到别处。
+	stdout, err := runOpsDialect(cfg, agentID, syncListRelPS(srcDir), syncListRelSh(srcDir), 30)
+	if err != nil {
+		return fmt.Errorf("列出远端目录 %s 失败: %w", srcDir, err)
+	}
+	// 远端路径按远端的分隔符拼——不能用 filepath.Join(那是本机的规则)
+	sep := remotePathSep(agentOS(cfg, agentID), stdout)
+	var remoteFiles []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			remoteFiles = append(remoteFiles, filepath.ToSlash(line))
+		}
+	}
 	if len(remoteFiles) == 0 {
 		return fmt.Errorf("远端目录 %s 无文件", srcDir)
 	}
@@ -180,24 +187,6 @@ func syncPull(cfg config, args []string) error {
 	}
 
 	// 并行下载(worker 池,-j 与 push 同语义;>1 时静默 fileDownload 进度)
-	jobs := 1
-	filtered := make([]string, 0, len(args))
-	for i, a := range args {
-		if a == "-j" || strings.HasPrefix(a, "-j=") {
-			continue
-		}
-		if i > 0 && args[i-1] == "-j" && isAllDigit(a) {
-			continue
-		}
-		filtered = append(filtered, a)
-	}
-	if j := extractArg(args, "-j"); j != "" {
-		if n, err := strconv.Atoi(j); err == nil && n > 0 {
-			jobs = n
-		}
-	}
-	_ = filtered // pull 的位置参数已在上层提取,filtered 仅作剥离记录
-
 	quiet := jobs > 1
 	var (
 		mu      sync.Mutex
@@ -211,23 +200,25 @@ func syncPull(cfg config, args []string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Add(-1)
-			for remoteAbs := range work {
-				remoteAbs = strings.TrimSpace(remoteAbs)
-				relPath := strings.TrimPrefix(strings.ReplaceAll(remoteAbs, "\\", "/"), filepath.ToSlash(srcDir))
-				relPath = strings.TrimPrefix(relPath, "/")
-				localPath := filepath.Join(dstDir, relPath)
-				if dir := filepath.Dir(localPath); dir != "." {
-					os.MkdirAll(dir, 0755)
+			for item := range work {
+				relPath, err := safeRelPath(item)
+				if err == nil {
+					localPath := filepath.Join(dstDir, filepath.FromSlash(relPath))
+					if dir := filepath.Dir(localPath); dir != "." {
+						err = os.MkdirAll(dir, 0755)
+					}
+					if err == nil {
+						if quiet {
+							syncQuiet.Store(true)
+						}
+						err = runFileDownload(cfg, agentID, remoteJoin(srcDir, relPath, sep), localPath)
+						syncQuiet.Store(false)
+					}
 				}
-				if quiet {
-					syncQuiet.Store(true)
-				}
-				err := runFileDownload(cfg, agentID, remoteAbs, localPath)
-				syncQuiet.Store(false)
 				mu.Lock()
 				if err != nil {
 					failed++
-					errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
+					errs = append(errs, fmt.Sprintf("%s: %v", item, err))
 				} else {
 					success++
 				}
@@ -237,21 +228,77 @@ func syncPull(cfg config, args []string) error {
 	}
 	for i, remoteAbs := range remoteFiles {
 		if !quiet {
-			fmt.Printf("\r[%d/%d] %s", i+1, len(remoteFiles), strings.TrimSpace(remoteAbs))
+			fmt.Printf("[%d/%d] %s\n", i+1, len(remoteFiles), remoteAbs)
 		}
 		work <- remoteAbs
 	}
 	close(work)
 	wg.Wait()
 
-	fmt.Printf("\n✅ 同步完成: %d 成功, %d 失败 (%d 路并行)\n", success, failed, jobs)
+	fmt.Println()
+	return syncSummary(success, failed, jobs, errs)
+}
+
+// syncListRelPS 列出目录下的文件(相对根目录的路径)。目录不存在 / 不是目录时任务失败——
+// 先 Test-Path(psDirCheck):Resolve-Path 对带方括号的不存在路径不报错。
+func syncListRelPS(dir string) string {
+	return fmt.Sprintf(`%s
+$ErrorActionPreference = 'Stop'; $root = (Resolve-Path -LiteralPath %s).Path; Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length).TrimStart([char[]]'\/') }`,
+		psDirCheck(dir), psQuote(dir))
+}
+
+// syncListRelSh 与 syncListRelPS 同语义。
+func syncListRelSh(dir string) string {
+	return fmt.Sprintf(`d=%s; [ -d "$d" ] || { echo "remote directory not found: $d" >&2; exit 1; }; cd "$d" && find . -type f | sed 's|^\./||'`, shQuote(dir))
+}
+
+// remotePathSep 给出远端的路径分隔符:只有 Windows Agent 用反斜杠,其余(linux / darwin)都用 /;
+// 平台查不到时看列目录的输出里有没有反斜杠(Windows Agent 的写法),再不行按 /。
+func remotePathSep(osName, listing string) string {
+	if strings.HasPrefix(strings.ToLower(osName), "windows") || osName == "" && strings.Contains(listing, `\`) {
+		return `\`
+	}
+	return "/"
+}
+
+// remoteJoin 按远端的分隔符把相对路径接到远端目录后面。不能用 filepath.Join:那是本机的规则——
+// 在 Windows 上跑 CLI、从 Linux Agent pull 时,它会把 /var/log/sub/b.log 变成 \var\log\sub\b.log。
+func remoteJoin(dir, rel, sep string) string {
+	return strings.TrimRight(dir, "/\\") + sep + strings.ReplaceAll(rel, "/", sep)
+}
+
+// safeRelPath 远端给的相对路径要拼进本地路径:不能是绝对路径、不能往上走、不能带冒号
+// (盘符 / 备用数据流)。远端返回什么我们就写到哪——被攻破或配错的 Agent 不能借它把文件
+// 写到目标目录之外。
+//
+// 分隔符按「远端的写法」显式规范化成 /:Windows Agent 给的是反斜杠,而 filepath.ToSlash 在
+// Linux / macOS 上是空操作——用那边的 CLI 从 Windows Agent pull,不规范化就会落成一个文件名里
+// 带反斜杠的文件(Windows 上跑测试看不出来,Linux 门禁逮到的)。
+func safeRelPath(rel string) (string, error) {
+	rel = strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/")
+	clean := path.Clean(rel)
+	if rel == "" || path.IsAbs(rel) || filepath.IsAbs(rel) || strings.ContainsAny(clean, ":\x00") ||
+		clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("远端返回的路径越界,已跳过: %q", rel)
+	}
+	return clean, nil
+}
+
+// syncSummary 打印汇总;有文件失败时按任务失败返回(退出码 2)——此前一律「✅ 同步完成」、退出码 0。
+func syncSummary(success, failed, jobs int, errs []string) error {
+	if failed == 0 {
+		fmt.Printf("✅ 同步完成: %d 成功 (%d 路并行)\n", success, jobs)
+		return nil
+	}
+	fmt.Printf("⚠️ 同步完成: %d 成功, %d 失败 (%d 路并行)\n", success, failed, jobs)
 	for _, e := range errs {
 		fmt.Printf("   ✗ %s\n", e)
 	}
-	return nil
+	return errTaskFailed(fmt.Sprintf("%d 个文件同步失败(%d 成功)", failed, success))
 }
 
 // walkFiles 递归遍历目录,返回相对路径列表。
+
 func walkFiles(root string) ([]string, error) {
 	var files []string
 	// 清化 root(统一路径分隔符)
@@ -272,18 +319,6 @@ func walkFiles(root string) ([]string, error) {
 		return nil
 	})
 	return files, err
-}
-
-// filterEmpty 过滤空字符串。
-func filterEmpty(ss []string) []string {
-	var out []string
-	for _, s := range ss {
-		s = strings.TrimSpace(s)
-		if s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 // runFileDownload 辅助:复用 fileDownload 逻辑。

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -42,22 +43,34 @@ func cmdUpdate(cfg config, args []string) error {
 
 // updateUpload 上传新版本到 Relay 仓库。
 func updateUpload(cfg config, args []string) error {
-	filePath := extractArg(args, "-f")
-	version := extractArg(args, "--version")
+	_, err := uploadVersion(cfg, args)
+	return err
+}
+
+// uploadVersion 上传新版本到 Relay 仓库,返回仓库里记下的版本号(没给 --version 时是 Relay 自动生成的)。
+func uploadVersion(cfg config, args []string) (string, error) {
+	a, err := parseArgs(&cfg, args, "-f", "--version")
+	if err != nil {
+		return "", err
+	}
+	if len(a.pos) > 0 {
+		return "", fmt.Errorf("update upload 不接位置参数(文件用 -f;多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	filePath, version := a.Get("-f"), a.Get("--version")
 	if filePath == "" {
-		return fmt.Errorf("用法: reins update upload -f <agent.exe> [--version v1.2.0]")
+		return "", fmt.Errorf("用法: reins update upload -f <agent.exe> [--version v1.2.0]")
 	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("打开文件失败: %w", err)
+		return "", fmt.Errorf("打开文件失败: %w", err)
 	}
 	defer f.Close()
 
 	// 算本地 SHA256(显示用)
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return fmt.Errorf("计算 SHA256 失败: %w", err)
+		return "", fmt.Errorf("计算 SHA256 失败: %w", err)
 	}
 	localSHA := hex.EncodeToString(h.Sum(nil))
 	f.Seek(0, io.SeekStart)
@@ -72,33 +85,45 @@ func updateUpload(cfg config, args []string) error {
 
 	req, err := http.NewRequest("POST", uploadURL, f)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if cfg.token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.token)
 	}
 	resp, err := streamingClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("上传失败: %w", err)
+		return "", fmt.Errorf("上传失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("上传失败: %s", readError(resp.Body))
+		return "", fmt.Errorf("上传失败: %s", readError(resp.Body))
 	}
 	var result struct {
 		Version string `json:"version"`
 		SHA256  string `json:"sha256"`
 		Message string `json:"message"`
 	}
-	json.NewDecoder(resp.Body).Decode(&result)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", fmt.Errorf("上传响应解析失败: %w", err)
+	}
 	fmt.Printf("✅ %s\n", result.Message)
 	fmt.Printf("   版本: %s\n", result.Version)
 	fmt.Printf("   SHA256: %s\n", result.SHA256)
-	return nil
+	if result.Version == "" {
+		return "", fmt.Errorf("上传成功,但响应里没有版本号(sha256=%s)", result.SHA256)
+	}
+	return result.Version, nil
 }
 
 // updateList 列出 Relay 仓库的可用版本。
 func updateList(cfg config, args []string) error {
+	a, err := parseArgs(&cfg, args)
+	if err != nil {
+		return err
+	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("update list 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
 	var resp struct {
 		Versions []struct {
 			Version   string `json:"version"`
@@ -139,39 +164,29 @@ func updateList(cfg config, args []string) error {
 // 预上传到 Agent,apply 只发路径引用(公网链路 7MB+ 内联单帧 WS 写必超时,
 // 2026-08-18 实测)。标准大文件流程: file upload → update push --path。
 func updatePush(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	version := extractArg(args, "--version")
-	filePath := extractArg(args, "-f")
-	remotePath := extractArg(args, "--path")
-	force := false
-	for _, a := range args {
-		if a == "--force" {
-			force = true
-		}
+	a, err := parseArgsSpec(&cfg, args, argSpec{value: []string{"-a", "--version", "-f", "--path"}, bool: []string{"--force"}})
+	if err != nil {
+		return err
 	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("update push 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	agentID, version, filePath, remotePath := a.Get("-a"), a.Get("--version"), a.Get("-f"), a.Get("--path")
+	force := a.Has("--force")
 
 	if agentID == "" {
 		return fmt.Errorf("-a <agent_id> 必填")
 	}
 
 	if filePath != "" {
-		// 直接推文件模式:先 upload 到仓库,再 apply
+		// 直接推文件模式:先 upload 到仓库,再 apply。版本号取上传响应里的那个——没给 --version 时是
+		// Relay 自动生成的;修前传完再去拉版本列表、取第一项,列表拉失败也不报错。
 		fmt.Printf("推送本地文件 %s → Agent %s\n", filePath, agentID)
-		if err := updateUpload(cfg, []string{"-f", filePath, "--version", version}); err != nil {
+		saved, err := uploadVersion(cfg, []string{"-f", filePath, "--version", version})
+		if err != nil {
 			return err
 		}
-		if version == "" {
-			// upload 自动生成版本号,需重新查
-			var resp struct {
-				Versions []struct {
-					Version string `json:"version"`
-				} `json:"versions"`
-			}
-			apiGet(cfg, "/api/updates", &resp)
-			if len(resp.Versions) > 0 {
-				version = resp.Versions[0].Version
-			}
-		}
+		version = saved
 	}
 
 	if version == "" {
@@ -211,26 +226,22 @@ func updatePush(cfg config, args []string) error {
 	return nil
 }
 
-// updateRollback 手动回滚(下发 powershell 执行回滚脚本)。
-// 注:Agent 内置自动回滚(60s 健康检查),此命令用于强制回滚。
+// errRollbackNotImplemented 是 update rollback 的如实答复。此前的版本打印「⚠️ 手动回滚 …」「此命令用于
+// 强制触发」,实际只是下发了一句 Write-Output 'rollback triggered'——Agent 侧没有任何东西认这句话,
+// 回滚(RollbackUpdate)只在自更新后 60 秒健康检查失败时由 Agent 自己做。
+var errRollbackNotImplemented = fmt.Errorf("手动回滚尚未实现:Agent 只在自更新后 60 秒健康检查失败时自动回滚,没有可供下发的回滚任务(此前版本下发一句 Write-Output 就显示成功,什么都没回滚)。" +
+	"要换回旧版本: reins update push -a <agent> --version <旧版本> --force;主从部署里从服务的 .bak 回滚: reins rescue rollback -a <master-agent-id>")
+
+// updateRollback 如实报错(不发任务)。
 func updateRollback(cfg config, args []string) error {
-	agentID := extractArg(args, "-a")
-	if agentID == "" {
-		return fmt.Errorf("用法: reins update rollback -a <agent_id>")
+	a, err := parseArgs(&cfg, args, "-a")
+	if err != nil {
+		return err
 	}
-	// 回滚逻辑:Agent 侧执行 RollbackUpdate,但 Agent 已在跑当前版本。
-	// 简化:下发 powershell 让 Agent 自己处理(rename .bak 回去 + 重启)
-	// 实际生产应新增 rollback 任务类型,这里用 powershell 兜底
-	fmt.Printf("⚠️ 手动回滚 Agent %s\n", agentID)
-	fmt.Printf("   注:Agent 60s 健康检查会自动回滚,此命令用于强制触发\n")
-	// 通过 task run 下发回滚指令(简化:提示用户)
-	body := map[string]any{
-		"agent_id": agentID,
-		"type":     "powershell",
-		"payload":  map[string]string{"command": "Write-Output 'rollback triggered'"},
+	if len(a.pos) > 0 || a.Get("-a") == "" {
+		return fmt.Errorf("用法: reins update rollback -a <agent_id>(这个命令尚未实现)")
 	}
-	var resp map[string]any
-	return apiPost(cfg, "/api/tasks", body, &resp)
+	return errRollbackNotImplemented
 }
 
 // repeat 辅助(避免 import strings 仅为此)。
