@@ -353,7 +353,11 @@ func (s *xferDirectServer) handleBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ready.Accepted {
-		writeXferJSON(w, http.StatusForbidden, map[string]any{"accepted": false, "reason": ready.Reason})
+		// 状态码按拒绝的种类来(2026-12-24)。以前一律 403——CLI 把 403 当成「策略拦截」的终态退出码,
+		// 文件不存在、路径被占用都被报成策略拦截。
+		writeXferJSON(w, proto.RefusalHTTPStatus(ready.Refuse, ready.Reason), map[string]any{
+			"accepted": false, "reason": ready.Reason, "refuse": ready.Refuse,
+		})
 		return
 	}
 
