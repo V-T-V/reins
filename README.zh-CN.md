@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1125-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1134-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -505,7 +505,7 @@ reins dag list
 | path 互斥 | 同 path 并发上传自动拒绝(防双写 `.part` 致 SHA256 不匹配) |
 | 失败即停 | 某一片重试耗尽就整次报错:这一片的错原样上报,后面的片不再传、不下发合并,也不为最后一次失败再等一个退避;Agent 明确拒绝(路径被策略拦截 / 要下载的文件不存在)时不重试、直连那头拒绝了也不再问中继,退出码 5 / 4(与整文件传输一致) |
 | 已满快路径 | `.part` 已满时直接 rename + complete,不等 sender 跳字节 |
-| 孤儿分片 sweep | Agent 每 30 分钟清理 2 小时前的残留 `.ftpart*` |
+| 孤儿分片 sweep | Agent 每 30 分钟清一次 2 小时没有新分片开始的残留分片——同一次上传还在进行的不算;只认分片的命名与 Agent 自己写的 `.part`,用户自己的文件不碰 |
 | 死连接 watchdog | 半开连接(NAT 超时)2×心跳无收包则强制重连,秒级恢复 |
 | 能力协商 | 分片下载需 Agent `xfer_offset` 能力,旧 Agent 显式拒绝 |
 
@@ -653,12 +653,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 378 |
-| 代码行 | 40,400+(非测试 .go,`wc -l`,2026-12-24 实测) |
+| Go 文件 | 379 |
+| 代码行 | 40,500+(非测试 .go,`wc -l`,2026-12-24 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1125(`^func Test` 全仓口径,2026-12-24) |
+| 测试用例 | 1134(`^func Test` 全仓口径,2026-12-24) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
