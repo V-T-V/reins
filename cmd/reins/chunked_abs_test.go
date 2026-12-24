@@ -86,7 +86,7 @@ func TestBuildChunkListCommandRel(t *testing.T) {
 }
 
 func TestBuildMergeCommandAbs(t *testing.T) {
-	cmd := buildMergeCommand(`C:\reins\slave-workspace\eval-dataset.tar`, 4)
+	cmd := buildMergeCommand(`C:\reins\slave-workspace\eval-dataset.tar`, 4, "")
 	// 1. 不得包含 workspace 自省(绝对路径下分片就在 remotePath 旁)
 	if strings.Contains(cmd, "$wsCandidates") {
 		t.Errorf("绝对路径合并不应包含 workspace 自省:\n%s", cmd)
@@ -127,7 +127,7 @@ func TestBuildMergeCommandAbs(t *testing.T) {
 }
 
 func TestBuildMergeCommandRel(t *testing.T) {
-	cmd := buildMergeCommand("DigitalHuman.zip", 16)
+	cmd := buildMergeCommand("DigitalHuman.zip", 16, "")
 	// 回归锚:相对路径保持 workspace 探测 + Join-Path 流程
 	if !strings.Contains(cmd, "$wsCandidates") {
 		t.Errorf("相对路径应保留 workspaceProbePS:\n%s", cmd)
@@ -142,7 +142,7 @@ func TestBuildMergeCommandRel(t *testing.T) {
 
 func TestBuildMergeCommandAbsQuotesEscaped(t *testing.T) {
 	// 路径含单引号时 PS 字面量转义(' 翻倍)
-	cmd := buildMergeCommand(`C:\tmp\it's big.tar`, 1)
+	cmd := buildMergeCommand(`C:\tmp\it's big.tar`, 1, "")
 	if !strings.Contains(cmd, "$partsDir = 'C:\\tmp'\n$base = 'it''s big.tar'") {
 		t.Errorf("单引号应翻倍转义:\n%s", cmd)
 	}

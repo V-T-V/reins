@@ -71,9 +71,9 @@ func TestChunkMergeShRealExecution(t *testing.T) {
 		dir := trickyChunkDir(t)
 		target := shellPath(filepath.Join(dir, base))
 		full := writeChunkParts(t, dir, base, 3, map[int]bool{2: true})
-		out, err := runShell(t, buildMergeCommandSh(target, 3))
+		out, err := runShell(t, buildMergeCommandSh(target, 3, ""))
 		if err != nil {
-			t.Fatalf("合并脚本执行失败: %v\n输出: %s\n脚本:\n%s", err, out, buildMergeCommandSh(target, 3))
+			t.Fatalf("合并脚本执行失败: %v\n输出: %s\n脚本:\n%s", err, out, buildMergeCommandSh(target, 3, ""))
 		}
 		if got := extractSHAFromOutput(out); got != sha256Hex(full) {
 			t.Errorf("MERGE_OK 的 SHA256 不符: got %q want %q\n输出: %s", got, sha256Hex(full), out)
@@ -93,7 +93,7 @@ func TestChunkMergeShRealExecution(t *testing.T) {
 		target := shellPath(filepath.Join(dir, base))
 		writeChunkParts(t, dir, base, 3, nil)
 		os.Remove(filepath.Join(dir, base+".ftpart0001"))
-		out, err := runShell(t, buildMergeCommandSh(target, 3))
+		out, err := runShell(t, buildMergeCommandSh(target, 3, ""))
 		if err == nil || !strings.Contains(out, "MERGE_FAIL parts=2/3 partsdir="+target[:strings.LastIndex(target, "/")]) {
 			t.Fatalf("应报 MERGE_FAIL parts=2/3 并带目录,实际 err=%v\n输出: %s", err, out)
 		}
@@ -110,7 +110,7 @@ func TestChunkMergeShRealExecution(t *testing.T) {
 	t.Run("一片都没有:报出找过的目录", func(t *testing.T) {
 		dir := trickyChunkDir(t)
 		target := shellPath(filepath.Join(dir, base))
-		out, err := runShell(t, buildMergeCommandSh(target, 3))
+		out, err := runShell(t, buildMergeCommandSh(target, 3, ""))
 		if err == nil || !strings.Contains(out, "MERGE_FAIL partsdir="+target[:strings.LastIndex(target, "/")]+" notfound") {
 			t.Fatalf("应报 MERGE_FAIL partsdir=… notfound,实际 err=%v\n输出: %s", err, out)
 		}
@@ -119,7 +119,7 @@ func TestChunkMergeShRealExecution(t *testing.T) {
 	t.Run("相对路径:探测落空退回当前目录", func(t *testing.T) {
 		dir := trickyChunkDir(t)
 		full := writeChunkParts(t, dir, base, 3, nil)
-		out, err := runShell(t, "cd "+shQuote(shellPath(dir))+" || exit 1\n"+buildMergeCommandSh(base, 3))
+		out, err := runShell(t, "cd "+shQuote(shellPath(dir))+" || exit 1\n"+buildMergeCommandSh(base, 3, ""))
 		if err != nil {
 			t.Fatalf("合并脚本执行失败: %v\n输出: %s", err, out)
 		}
@@ -134,7 +134,7 @@ func TestChunkMergeShRealExecution(t *testing.T) {
 	t.Run("相对路径:分片不在当前目录,如实报错", func(t *testing.T) {
 		writeChunkParts(t, trickyChunkDir(t), base, 3, nil)
 		cwd := t.TempDir()
-		out, err := runShell(t, "cd "+shQuote(shellPath(cwd))+" || exit 1\n"+buildMergeCommandSh(base, 3))
+		out, err := runShell(t, "cd "+shQuote(shellPath(cwd))+" || exit 1\n"+buildMergeCommandSh(base, 3, ""))
 		// Git Bash 里 $PWD 是 /c/… 形态,与 Go 给的 C:\… 不同:只认形状,目录非空
 		line := firstLineWith(out, "MERGE_FAIL")
 		if err == nil || !strings.HasPrefix(line, "MERGE_FAIL partsdir=") || !strings.HasSuffix(line, " notfound") ||
@@ -150,14 +150,16 @@ func TestChunkMergeShRealExecution(t *testing.T) {
 func TestChunkListStatShaShRealExecution(t *testing.T) {
 	const base = "big data.bin"
 
-	t.Run("列分片:名字|字节数", func(t *testing.T) {
+	t.Run("列分片:名字|字节数|SHA256", func(t *testing.T) {
 		dir := trickyChunkDir(t)
-		writeChunkParts(t, dir, base, 3, map[int]bool{2: true})
+		full := writeChunkParts(t, dir, base, 3, map[int]bool{2: true})
 		out, err := runShell(t, buildChunkListCommandSh(shellPath(filepath.Join(dir, base))))
 		if err != nil {
 			t.Fatalf("列分片失败: %v\n输出: %s", err, out)
 		}
-		want := base + ".ftpart0000|4096\n" + base + ".ftpart0001|4096\n" + base + ".ftpart0002.part|4096"
+		want := base + ".ftpart0000|4096|" + sha256Hex(full[:4096]) + "\n" +
+			base + ".ftpart0001|4096|" + sha256Hex(full[4096:8192]) + "\n" +
+			base + ".ftpart0002.part|4096|" + sha256Hex(full[8192:])
 		if got := strings.Join(splitLines(out), "\n"); got != want {
 			t.Errorf("列分片输出不符:\n got %q\nwant %q", got, want)
 		}
@@ -232,7 +234,7 @@ func TestChunkShaToolFallbacksShRealExecution(t *testing.T) {
 	parts := trickyChunkDir(t)
 	target := shellPath(filepath.Join(parts, "merged.bin"))
 	full := writeChunkParts(t, parts, "merged.bin", 2, nil)
-	out, err := runShell(t, "command -v shasum >/dev/null 2>&1 || { echo MISSING; exit 0; }\nsha_tool=shasum\n"+buildMergeCommandSh(target, 2))
+	out, err := runShell(t, "command -v shasum >/dev/null 2>&1 || { echo MISSING; exit 0; }\nsha_tool=shasum\n"+buildMergeCommandSh(target, 2, ""))
 	if strings.TrimSpace(out) != "MISSING" && (err != nil || extractSHAFromOutput(out) != sha256Hex(full)) {
 		t.Errorf("shasum 算合并后的哈希:实际 err=%v\n输出: %s", err, out)
 	}
@@ -244,7 +246,7 @@ func TestChunkShaToolFallbacksShRealExecution(t *testing.T) {
 	parts2 := trickyChunkDir(t)
 	target2 := shellPath(filepath.Join(parts2, "merged.bin"))
 	writeChunkParts(t, parts2, "merged.bin", 2, nil)
-	out, err = runShell(t, "sha_tool=none\n"+buildMergeCommandSh(target2, 2))
+	out, err = runShell(t, "sha_tool=none\n"+buildMergeCommandSh(target2, 2, ""))
 	if err == nil || !strings.Contains(out, "MERGE_FAIL no sha256 tool") {
 		t.Errorf("一个工具都没有:合并应报 MERGE_FAIL no sha256 tool,实际 err=%v\n输出: %s", err, out)
 	}
@@ -319,6 +321,86 @@ func TestChunkWorkspaceProbeShFollowsParentChain(t *testing.T) {
 		out, err := runShell(t, script)
 		if err != nil || !strings.Contains(out, "PROBE_OK") {
 			t.Errorf("workspace 应为 %s,实际 err=%v\n输出: %s", ws, err, out)
+		}
+	})
+}
+
+// 列分片带每片的 SHA256(第五轮第十三批):断点续传按内容认片——只看大小时,上一版文件留下的同大小分片
+// 会被跳过,合并出来一定对不上。
+func TestChunkListPrintsPartHashShRealExecution(t *testing.T) {
+	const base = "big data.bin"
+	dir := trickyChunkDir(t)
+	full := writeChunkParts(t, dir, base, 2, map[int]bool{1: true}) // 第 2 片只有 .part
+	out, err := runShell(t, buildChunkListCommandSh(shellPath(filepath.Join(dir, base))))
+	if err != nil {
+		t.Fatalf("列分片脚本执行失败: %v\n输出: %s", err, out)
+	}
+	want := base + ".ftpart0000|4096|" + sha256Hex(full[:4096]) + "\n" + base + ".ftpart0001.part|4096|" + sha256Hex(full[4096:])
+	if strings.TrimSpace(out) != want {
+		t.Errorf("列分片输出不符:\n got %q\nwant %q", out, want)
+	}
+}
+
+// 合并脚本先核对、后顶替(第五轮第十三批)。修前先 mv 顶替目标、再删分片、最后才算哈希:分片里有坏片时,
+// 目标位置换成了一拼接错的文件、分片也没了,CLI 比对不上也只能干看着。
+func TestChunkMergeVerifiesBeforeReplacingShRealExecution(t *testing.T) {
+	const base = "big data.bin"
+
+	t.Run("哈希不符:目标不动、分片不删、报 MERGE_FAIL sha", func(t *testing.T) {
+		dir := trickyChunkDir(t)
+		target := shellPath(filepath.Join(dir, base))
+		full := writeChunkParts(t, dir, base, 3, nil)
+		bad := append([]byte(nil), full[4096:8192]...)
+		bad[0] ^= 0xff // 第 2 片:大小一样、内容不一样
+		writeChunkFile(t, filepath.Join(dir, base+".ftpart0001"), bad)
+		writeChunkFile(t, filepath.Join(dir, base), []byte("OLD"))
+
+		out, err := runShell(t, buildMergeCommandSh(target, 3, sha256Hex(full)))
+		if err == nil || !strings.Contains(out, "MERGE_FAIL sha") {
+			t.Fatalf("应报 MERGE_FAIL sha 并以非零退出,实际 err=%v\n输出: %s", err, out)
+		}
+		if b, rerr := os.ReadFile(filepath.Join(dir, base)); rerr != nil || string(b) != "OLD" {
+			t.Errorf("哈希不符时目标文件不该被动: err=%v len=%d", rerr, len(b))
+		}
+		for i := 0; i < 3; i++ {
+			if _, rerr := os.Stat(filepath.Join(dir, fmt.Sprintf("%s.ftpart%04d", base, i))); rerr != nil {
+				t.Errorf("哈希不符时分片不该被删(%d): %v", i, rerr)
+			}
+		}
+		if _, rerr := os.Stat(filepath.Join(dir, base+".merging")); !os.IsNotExist(rerr) {
+			t.Errorf("不该留下 .merging: %v", rerr)
+		}
+	})
+
+	t.Run("哈希相符:顶替目标、清掉分片", func(t *testing.T) {
+		dir := trickyChunkDir(t)
+		target := shellPath(filepath.Join(dir, base))
+		full := writeChunkParts(t, dir, base, 3, nil)
+		writeChunkFile(t, filepath.Join(dir, base), []byte("OLD"))
+		out, err := runShell(t, buildMergeCommandSh(target, 3, sha256Hex(full)))
+		if err != nil {
+			t.Fatalf("合并脚本执行失败: %v\n输出: %s", err, out)
+		}
+		if got := extractSHAFromOutput(out); got != sha256Hex(full) {
+			t.Errorf("MERGE_OK 的 SHA256 不符: got %q want %q\n输出: %s", got, sha256Hex(full), out)
+		}
+		if b, rerr := os.ReadFile(filepath.Join(dir, base)); rerr != nil || string(b) != string(full) {
+			t.Errorf("合并产物不符: err=%v len=%d want=%d", rerr, len(b), len(full))
+		}
+		for i := 0; i < 3; i++ {
+			if _, rerr := os.Stat(filepath.Join(dir, fmt.Sprintf("%s.ftpart%04d", base, i))); !os.IsNotExist(rerr) {
+				t.Errorf("合并后不该留下分片(%d): %v", i, rerr)
+			}
+		}
+	})
+
+	t.Run("不给预期哈希:只合并不核对(照旧)", func(t *testing.T) {
+		dir := trickyChunkDir(t)
+		target := shellPath(filepath.Join(dir, base))
+		full := writeChunkParts(t, dir, base, 3, nil)
+		out, err := runShell(t, buildMergeCommandSh(target, 3, ""))
+		if err != nil || extractSHAFromOutput(out) != sha256Hex(full) {
+			t.Errorf("不给预期哈希应照旧合并: err=%v\n输出: %s", err, out)
 		}
 	})
 }

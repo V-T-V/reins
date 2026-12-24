@@ -54,9 +54,9 @@ func TestChunkRemoteCommandsTreatPathsAsLiterals(t *testing.T) {
 		{"查大小(绝对路径)", opsCommand(sent[0]), abs},
 		{"查哈希(绝对路径)", opsCommand(sent[1]), abs},
 		{"列分片(绝对路径)", buildChunkListCommand(abs), abs},
-		{"合并(绝对路径)", buildMergeCommand(abs, 3), abs},
+		{"合并(绝对路径)", buildMergeCommand(abs, 3, ""), abs},
 		{"列分片(相对路径)", buildChunkListCommand(rel), rel},
-		{"合并(相对路径)", buildMergeCommand(rel, 3), rel},
+		{"合并(相对路径)", buildMergeCommand(rel, 3, ""), rel},
 	}
 	for _, c := range cmds {
 		if strings.Contains(c.cmd, "'"+c.path+"'") {
