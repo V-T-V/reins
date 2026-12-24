@@ -155,54 +155,69 @@ fi
 `, shShaFunc, shProbeHead(remotePath), shRemoteFileExpr(remotePath))
 }
 
-// buildChunkListCommand / buildChunkListCommandSh 列出目标的已传分片,每行「文件名|字节数」。
+// buildChunkListCommand / buildChunkListCommandSh 列出目标的已传分片,每行「文件名|字节数|SHA256」。
 // 绝对路径:直接列目标目录。相对路径:先探测分片所在的 workspace。
 // 目标目录不存在、或读不了时输出为空、退出 0(「没有已传的分片」是正常答案,断点续传按全量上传处理)。
+// 哈希算不了(文件被独占打开、目标机上没有 sha256 工具)写 NOHASH:调用方把这样的片当作没传过(2026-12-24。
+// 此前只有名字和字节数——上一版文件留下的同大小分片被当成已传完,合并出来一定对不上,重试也只是把同样的
+// 失败再走一遍)。列一片算一片的哈希,代价是重读一遍已传的部分,比重传便宜。
+
+// psListPartsBody 列分片的那一段(绝对 / 相对路径只有目录表达式不同)。
+const psListPartsBody = `Get-ChildItem -LiteralPath %s -Filter %s -File -ErrorAction SilentlyContinue | ForEach-Object {
+    $h = 'NOHASH'
+    try { $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower() } catch {}
+    $_.Name + '|' + $_.Length + '|' + $h
+}
+exit 0
+`
+
 func buildChunkListCommand(remotePath string) string {
 	base := remoteBaseName(remotePath)
 	if remoteIsAbs(remotePath) {
 		dir := psQuote(remoteDirName(remotePath))
 		return fmt.Sprintf(`if (-not (Test-Path -LiteralPath %s)) { exit 0 }
-Get-ChildItem -LiteralPath %s -Filter %s -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + '|' + $_.Length }
-exit 0
-`, dir, dir, psQuote(base+".ftpart*"))
+`, dir) + fmt.Sprintf(psListPartsBody, dir, psQuote(base+".ftpart*"))
 	}
-	return fmt.Sprintf(`%s
-Get-ChildItem -LiteralPath $ws -Filter %s -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + '|' + $_.Length }
-exit 0
-`, workspaceProbePS(base+".ftpart0000"), psQuote(base+".ftpart*"))
+	return workspaceProbePS(base+".ftpart0000") + fmt.Sprintf(psListPartsBody, "$ws", psQuote(base+".ftpart*"))
 }
 
 func buildChunkListCommandSh(remotePath string) string {
 	// 基名加引号(通配符只留末尾的 *),目录的写法见 shDirExpr
 	base := remoteBaseName(remotePath)
 	return fmt.Sprintf(`%s
+%s
 for f in %s/%s; do
   [ -f "$f" ] || continue
-  printf '%%s|%%s\n' "$(basename "$f")" "$(wc -c < "$f" | tr -d ' ')"
+  h=$(sha256 "$f" 2>/dev/null) || h=''
+  [ -n "$h" ] || h=NOHASH
+  printf '%%s|%%s|%%s\n' "$(basename "$f")" "$(wc -c < "$f" | tr -d ' ')" "$h"
 done
 exit 0
-`, shDirHead(remotePath, base+".ftpart0000"), shDirExpr(remotePath), shQuote(base)+".ftpart*")
+`, shShaFunc, shDirHead(remotePath, base+".ftpart0000"), shDirExpr(remotePath), shQuote(base)+".ftpart*")
 }
 
 // buildMergeCommand / buildMergeCommandSh 在目标机上合并分片:按序号拼成一个文件、清掉分片、
 // 输出「MERGE_OK <sha256>」;分片不全、写不了都输出「MERGE_FAIL <原因>」并以非零退出。
 // 内容先写到 <目标>.merging 再改名顶替目标文件——合并到一半失败时目标位置不会留下半个文件。
 // 正式名不存在时退而用 .part(Agent 改名没完成的临时文件;整文件的 SHA256 校验兜底)。
-func buildMergeCommand(remotePath string, totalChunks int) string {
+// expectSHA(调用方本地算好的整文件哈希)给了就先核对、后顶替:拼出来的哈希对不上时输出「MERGE_FAIL sha …」、
+// 不动目标文件、不删分片(2026-12-24。修前先顶替目标、再删分片、最后才算哈希——分片里有一片坏的时候,
+// 目标位置换成了一拼接错的文件、分片也没了,CLI 比对不上也只能干看着)。
+func buildMergeCommand(remotePath string, totalChunks int, expectSHA string) string {
 	base := remoteBaseName(remotePath)
 	if remoteIsAbs(remotePath) {
-		return mergePSBody(fmt.Sprintf("$partsDir = %s\n$base = %s", psQuote(remoteDirName(remotePath)), psQuote(base)), base, totalChunks)
+		return mergePSBody(fmt.Sprintf("$partsDir = %s\n$base = %s", psQuote(remoteDirName(remotePath)), psQuote(base)), base, totalChunks, expectSHA)
 	}
-	return workspaceProbePS(base+".ftpart0000") + mergePSBody(fmt.Sprintf("$partsDir = $ws\n$base = %s", psQuote(base)), base, totalChunks)
+	return workspaceProbePS(base+".ftpart0000") + mergePSBody(fmt.Sprintf("$partsDir = $ws\n$base = %s", psQuote(base)), base, totalChunks, expectSHA)
 }
 
 // mergePSBody 是合并的主体。setup 先给出 $partsDir(分片所在目录:绝对路径取目录部分,相对路径取探测到的
 // workspace)与 $base(只是文件名);两者一律经 Join-Path $partsDir 拼——PS 5.1 的 Join-Path 遇到绝对
 // 路径的子项会拼出「目录\C:\…」,所以 $base 不带目录;不带目录的 $base 直接当路径用则是相对当前目录的。
-func mergePSBody(setup, base string, totalChunks int) string {
+func mergePSBody(setup, base string, totalChunks int, expectSHA string) string {
 	part := "Join-Path $partsDir ($base + '.ftpart' + $i.ToString('0000'))"
 	dst := "Join-Path $partsDir $base"
+	want := mergeExpectSHA(expectSHA)
 	return fmt.Sprintf(`%s
 $ErrorActionPreference = 'Stop'
 $first = Join-Path $partsDir ($base + '.ftpart0000')
@@ -224,20 +239,37 @@ try {
             try { $inStream.CopyTo($fs) } finally { $inStream.Close() }
         }
     } finally { $fs.Close() }
-    Move-Item -LiteralPath $tmp -Destination $dst -Force
+    $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()
 } catch {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Write-Output "MERGE_FAIL write $($_.Exception.Message)"; exit 1
 }
+if ('%s' -ne '' -and $hash -ne '%s') {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Write-Output "MERGE_FAIL sha got=$hash want=%s"; exit 1
+}
+try {
+    Move-Item -LiteralPath $tmp -Destination $dst -Force
+} catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Write-Output "MERGE_FAIL move $($_.Exception.Message)"; exit 1
+}
 Get-ChildItem -LiteralPath $partsDir -Filter %s -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
-try { $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash }
-catch { Write-Output "MERGE_FAIL hash $($_.Exception.Message)"; exit 1 }
-Write-Output "MERGE_OK $($hash.ToLower())"
-`, setup, totalChunks, part, totalChunks, totalChunks, dst, psQuote(base+".ftpart*"))
+Write-Output "MERGE_OK $hash"
+`, setup, totalChunks, part, totalChunks, totalChunks, dst, want, want, want, psQuote(base+".ftpart*"))
 }
 
-func buildMergeCommandSh(remotePath string, totalChunks int) string {
+// mergeExpectSHA 预期哈希只认 64 位小写十六进制,别的(空的、拼错的)一律当作「不核对」——它要原样拼进脚本。
+func mergeExpectSHA(expectSHA string) string {
+	if isLowerHex64(expectSHA) {
+		return expectSHA
+	}
+	return ""
+}
+
+func buildMergeCommandSh(remotePath string, totalChunks int, expectSHA string) string {
 	base := remoteBaseName(remotePath)
+	want := mergeExpectSHA(expectSHA)
 	return fmt.Sprintf(`%s
 %s
 d=%s
@@ -262,10 +294,13 @@ while [ "$i" -lt %d ]; do
   cat "$p" >> "$tmp" || { rm -f "$tmp"; echo "MERGE_FAIL write $p"; exit 1; }
   i=$((i+1))
 done
+got=$(sha256 "$tmp") || { rm -f "$tmp"; echo "MERGE_FAIL hash $tmp"; exit 1; }
+if [ -n '%s' ] && [ "$got" != '%s' ]; then rm -f "$tmp"; echo "MERGE_FAIL sha got=$got want=%s"; exit 1; fi
 mv -f "$tmp" "$out" || { rm -f "$tmp"; echo "MERGE_FAIL rename $out"; exit 1; }
 rm -f "$d/$base".ftpart*
-echo "MERGE_OK $(sha256 "$out")"
-`, shShaFunc, shDirHead(remotePath, base+".ftpart0000"), shDirExpr(remotePath), shQuote(base), totalChunks, totalChunks, totalChunks, totalChunks)
+echo "MERGE_OK $got"
+`, shShaFunc, shDirHead(remotePath, base+".ftpart0000"), shDirExpr(remotePath), shQuote(base), totalChunks, totalChunks, totalChunks, totalChunks,
+		want, want, want)
 }
 
 // psRemoteFileExpr / shRemoteFileExpr 目标文件在脚本里的写法:绝对路径就是它自己,相对路径接在 $ws 后面

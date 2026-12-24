@@ -74,10 +74,11 @@ func isExitBlocked(err error) bool {
 }
 
 // isExitFinalRefusal 判断错误是不是 Agent 对这条路径的明确拒绝:策略拦截(5)或文件不存在(4)。
-// Phase1 直连回落逻辑用:这两种换到中继路径问的还是同一个 Agent、同样会被拒,不必回落再跑一趟
+// 被别的错误包过一层的也算(分片流程在前面加了「分片 N:」)。
+// 三处在用:Phase1 直连回落逻辑——这两种换到中继路径问的还是同一个 Agent、同样会被拒,不必回落再跑一趟
 // (2026-12-24:以前只有上传方向把策略拦截当终态,下载方向一律回落——退出码没错,多一趟请求,
-// 外加一行「回落中继路径」)。
+// 外加一行「回落中继路径」);分片流程——同一片不逐片重试,也不当作可重试的整文件失败。
 func isExitFinalRefusal(err error) bool {
-	e, ok := err.(*exitError)
-	return ok && (e.code == exitBlocked || e.code == exitNotFound)
+	var e *exitError
+	return errors.As(err, &e) && (e.code == exitBlocked || e.code == exitNotFound)
 }

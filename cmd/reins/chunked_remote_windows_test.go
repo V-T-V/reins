@@ -9,6 +9,7 @@ package main
 // 目录设到分片所在目录来跑相对路径分支(真实 Agent 上的探测见 e2e)。
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,7 @@ func TestChunkMergePSRealExecution(t *testing.T) {
 		dir := trickyChunkDir(t)
 		target := filepath.Join(dir, base)
 		full := writeChunkParts(t, dir, base, 3, map[int]bool{2: true})
-		out, err := runPS(t, buildMergeCommand(target, 3))
+		out, err := runPS(t, buildMergeCommand(target, 3, ""))
 		if err != nil {
 			t.Fatalf("合并命令执行失败: %v\n输出: %s", err, out)
 		}
@@ -44,7 +45,7 @@ func TestChunkMergePSRealExecution(t *testing.T) {
 		target := filepath.Join(dir, base)
 		writeChunkParts(t, dir, base, 3, nil)
 		os.Remove(target + ".ftpart0001")
-		out, err := runPS(t, buildMergeCommand(target, 3))
+		out, err := runPS(t, buildMergeCommand(target, 3, ""))
 		if err == nil || !strings.Contains(out, "MERGE_FAIL parts=2/3 partsdir="+dir) {
 			t.Fatalf("应报 MERGE_FAIL parts=2/3 并带目录,实际 err=%v\n输出: %s", err, out)
 		}
@@ -61,7 +62,7 @@ func TestChunkMergePSRealExecution(t *testing.T) {
 	t.Run("一片都没有:报出找过的目录", func(t *testing.T) {
 		dir := trickyChunkDir(t)
 		target := filepath.Join(dir, base)
-		out, err := runPS(t, buildMergeCommand(target, 3))
+		out, err := runPS(t, buildMergeCommand(target, 3, ""))
 		if err == nil || !strings.Contains(out, "MERGE_FAIL partsdir="+dir+" notfound") {
 			t.Fatalf("应报 MERGE_FAIL partsdir=… notfound,实际 err=%v\n输出: %s", err, out)
 		}
@@ -70,7 +71,7 @@ func TestChunkMergePSRealExecution(t *testing.T) {
 	t.Run("相对路径:探测落空退回当前目录", func(t *testing.T) {
 		dir := trickyChunkDir(t)
 		full := writeChunkParts(t, dir, base, 3, nil)
-		script := "Set-Location -LiteralPath " + psQuote(dir) + "\n" + buildMergeCommand(base, 3)
+		script := "Set-Location -LiteralPath " + psQuote(dir) + "\n" + buildMergeCommand(base, 3, "")
 		out, err := runPS(t, script)
 		if err != nil {
 			t.Fatalf("合并命令执行失败: %v\n输出: %s", err, out)
@@ -87,7 +88,7 @@ func TestChunkMergePSRealExecution(t *testing.T) {
 		parts := trickyChunkDir(t)
 		writeChunkParts(t, parts, base, 3, nil)
 		cwd := t.TempDir()
-		script := "Set-Location -LiteralPath " + psQuote(cwd) + "\n" + buildMergeCommand(base, 3)
+		script := "Set-Location -LiteralPath " + psQuote(cwd) + "\n" + buildMergeCommand(base, 3, "")
 		out, err := runPS(t, script)
 		if err == nil || !strings.Contains(out, "MERGE_FAIL partsdir="+cwd+" notfound") {
 			t.Fatalf("应报 MERGE_FAIL partsdir=<当前目录> notfound,实际 err=%v\n输出: %s", err, out)
@@ -101,14 +102,16 @@ func TestChunkMergePSRealExecution(t *testing.T) {
 func TestChunkListStatShaPSRealExecution(t *testing.T) {
 	const base = "big data.bin"
 
-	t.Run("列分片:名字|字节数", func(t *testing.T) {
+	t.Run("列分片:名字|字节数|SHA256", func(t *testing.T) {
 		dir := trickyChunkDir(t)
-		writeChunkParts(t, dir, base, 3, map[int]bool{2: true})
+		full := writeChunkParts(t, dir, base, 3, map[int]bool{2: true})
 		out, err := runPS(t, buildChunkListCommand(filepath.Join(dir, base)))
 		if err != nil {
 			t.Fatalf("列分片失败: %v\n输出: %s", err, out)
 		}
-		want := base + ".ftpart0000|4096\r\n" + base + ".ftpart0001|4096\r\n" + base + ".ftpart0002.part|4096"
+		want := base + ".ftpart0000|4096|" + sha256Hex(full[:4096]) + "\r\n" +
+			base + ".ftpart0001|4096|" + sha256Hex(full[4096:8192]) + "\r\n" +
+			base + ".ftpart0002.part|4096|" + sha256Hex(full[8192:])
 		if strings.TrimSpace(out) != want {
 			t.Errorf("列分片输出不符:\n got %q\nwant %q", out, want)
 		}
@@ -170,6 +173,74 @@ func TestChunkListStatShaPSRealExecution(t *testing.T) {
 		out, err := runPS(t, "Write-Output (Test-Path "+psQuote(file)+")\nWrite-Output (Test-Path -LiteralPath "+psQuote(file)+")")
 		if err != nil || strings.TrimSpace(out) != "False\r\nTrue" {
 			t.Errorf("对照不成立(环境与实测不同?): %q err=%v", out, err)
+		}
+	})
+}
+
+// 列分片带每片的 SHA256(第五轮第十三批):断点续传按内容认片,详见 sh 版的同名用例。
+func TestChunkListPrintsPartHashPSRealExecution(t *testing.T) {
+	const base = "big data.bin"
+	dir := trickyChunkDir(t)
+	full := writeChunkParts(t, dir, base, 2, map[int]bool{1: true}) // 第 2 片只有 .part
+	out, err := runPS(t, buildChunkListCommand(filepath.Join(dir, base)))
+	if err != nil {
+		t.Fatalf("列分片脚本执行失败: %v\n输出: %s", err, out)
+	}
+	want := base + ".ftpart0000|4096|" + sha256Hex(full[:4096]) + "\n" + base + ".ftpart0001.part|4096|" + sha256Hex(full[4096:])
+	if got := strings.TrimSpace(strings.ReplaceAll(out, "\r\n", "\n")); got != want {
+		t.Errorf("列分片输出不符:\n got %q\nwant %q", got, want)
+	}
+}
+
+// 合并脚本先核对、后顶替(第五轮第十三批)。修前先 Move-Item 顶替目标、再删分片、最后才算哈希。
+func TestChunkMergeVerifiesBeforeReplacingPSRealExecution(t *testing.T) {
+	const base = "big data.bin"
+
+	t.Run("哈希不符:目标不动、分片不删、报 MERGE_FAIL sha", func(t *testing.T) {
+		dir := trickyChunkDir(t)
+		target := filepath.Join(dir, base)
+		full := writeChunkParts(t, dir, base, 3, nil)
+		bad := append([]byte(nil), full[4096:8192]...)
+		bad[0] ^= 0xff // 第 2 片:大小一样、内容不一样
+		writeChunkFile(t, target+".ftpart0001", bad)
+		writeChunkFile(t, target, []byte("OLD"))
+
+		out, err := runPS(t, buildMergeCommand(target, 3, sha256Hex(full)))
+		if err == nil || !strings.Contains(out, "MERGE_FAIL sha") {
+			t.Fatalf("应报 MERGE_FAIL sha 并以非零退出,实际 err=%v\n输出: %s", err, out)
+		}
+		if b, rerr := os.ReadFile(target); rerr != nil || string(b) != "OLD" {
+			t.Errorf("哈希不符时目标文件不该被动: err=%v len=%d", rerr, len(b))
+		}
+		for i := 0; i < 3; i++ {
+			if _, rerr := os.Stat(fmt.Sprintf("%s.ftpart%04d", target, i)); rerr != nil {
+				t.Errorf("哈希不符时分片不该被删(%d): %v", i, rerr)
+			}
+		}
+		if _, rerr := os.Stat(target + ".merging"); !os.IsNotExist(rerr) {
+			t.Errorf("不该留下 .merging: %v", rerr)
+		}
+	})
+
+	t.Run("哈希相符:顶替目标、清掉分片", func(t *testing.T) {
+		dir := trickyChunkDir(t)
+		target := filepath.Join(dir, base)
+		full := writeChunkParts(t, dir, base, 3, nil)
+		writeChunkFile(t, target, []byte("OLD"))
+		out, err := runPS(t, buildMergeCommand(target, 3, sha256Hex(full)))
+		if err != nil {
+			t.Fatalf("合并脚本执行失败: %v\n输出: %s", err, out)
+		}
+		if got := extractSHAFromOutput(out); got != sha256Hex(full) {
+			t.Errorf("MERGE_OK 的 SHA256 不符: got %q want %q\n输出: %s", got, sha256Hex(full), out)
+		}
+		if b, rerr := os.ReadFile(target); rerr != nil || string(b) != string(full) {
+			t.Errorf("合并产物不符: err=%v len=%d want=%d", rerr, len(b), len(full))
+		}
+		for i := 0; i < 3; i++ {
+			if _, rerr := os.Stat(fmt.Sprintf("%s.ftpart%04d", target, i)); !os.IsNotExist(rerr) {
+				t.Errorf("合并后不该留下分片(%d): %v", i, rerr)
+			}
 		}
 	})
 }

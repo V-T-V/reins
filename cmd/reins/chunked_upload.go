@@ -6,8 +6,9 @@
 // 协议(复用现有 /api/transfer/upload,不改 Relay/Agent):
 //   - 分片文件名: <remotePath>.ftpart<NN>(NN=00,01,...)
 //   - 每片独立上传到 Agent 的 workspace
-//   - 断点续传:上传前查目标机 .ftpart<NN> 是否存在且大小匹配,存在则跳过
-//   - 合并:全部传完后下发合并任务(按目标 Agent 的平台选 PowerShell / sh,见 chunked_remote.go)+ 算 SHA256
+//   - 断点续传:上传前列目标机的 .ftpart<NN>,大小与 SHA256 都与本地那一段一致的才跳过
+//   - 合并:全部传完后下发合并任务(按目标 Agent 的平台选 PowerShell / sh,见 chunked_remote.go)+ 算 SHA256;
+//     远端先核对拼出来的哈希、对上了才顶替目标文件
 //
 // O1 优化:并发上传(worker pool + 信号量),把串行的 RTT 等待重叠起来。
 // 跨网络实测从 0.54 MB/s(串行)提升到带宽极限。
@@ -25,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,6 +150,52 @@ func (s *xferStats) print(label string) {
 	}
 }
 
+// waitBackoff 分片失败之后等一会儿再试:等满了返回 true,等到一半被取消(别的分片已经判定失败)返回 false。
+// 上传 / 下载共用;测试把它换成不真等的,数它被叫了几次。
+var waitBackoff = func(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// chunkAbort 分片流程里「第一片失败的说了算」:记下第一个错误,同时叫停其余分片。
+//
+// 先投递错误、后取消,顺序不能反。等待方(进度循环)是被取消唤醒的,醒来后只看一眼错误通道——
+// 取消了而错误还没投进去,它会当成「全部分片都完成了」接着往下合并。两个动作在两台核上各走各的,
+// 先后全看调度:真机端到端里撞上过一次(2026-12-24,路径被策略拒绝的一次上传最后报的是
+// 「MERGE_FAIL partsdir=… notfound」、退出码 1),单独复现 12 遍没撞上——
+// 所以不靠复现,由 TestChunkAbortReportsBeforeStopping 盯着「叫停的那一刻错误在不在」。
+type chunkAbort struct {
+	once   sync.Once
+	errs   chan error // 缓冲 1:只投一次,不等接收方
+	cancel context.CancelFunc
+}
+
+func newChunkAbort(cancel context.CancelFunc) *chunkAbort {
+	return &chunkAbort{errs: make(chan error, 1), cancel: cancel}
+}
+
+// fail 记下第一个错误并叫停其余分片;后面的调用什么都不做。
+func (a *chunkAbort) fail(err error) {
+	a.once.Do(func() {
+		a.errs <- err
+		a.cancel()
+	})
+}
+
+// take 取走错误(不等待);没有错误时返回 false。
+func (a *chunkAbort) take() (error, bool) {
+	select {
+	case err := <-a.errs:
+		return err, true
+	default:
+		return nil, false
+	}
+}
+
 // isRetryableXferErr 判断错误是否值得整文件重试(网络/Relay/SHA 不符)。
 // 用户 Ctrl+C(ctx canceled)不重试。
 // MERGE_FAIL 与 Relay 拒收任务是结构性失败(重试只会全量重传后同样失败——
@@ -160,6 +208,11 @@ func isRetryableXferErr(err error) bool {
 	if errors.Is(err, errXferStructural) {
 		return false
 	}
+	// Agent 对这一片的明确拒绝(路径策略 / 要下载的文件不存在):重试只会得到同一句,退出码照原样上报
+	// (2026-12-24。修前当普通错误:逐片重试、整文件再来两轮,真机上路径被策略拒绝的一次上传发了 36 个请求)
+	if isExitFinalRefusal(err) {
+		return false
+	}
 	msg := err.Error()
 	// context canceled(用户 Ctrl+C)不重试
 	if strings.Contains(msg, "context canceled") || strings.Contains(msg, "interrupt") {
@@ -168,6 +221,11 @@ func isRetryableXferErr(err error) bool {
 	// 结构性合并失败不重试(2026-09-16 sess_8d55d252 实证:
 	// partsdir=C:\Windows\system32 notfound 重试 3 次逐字相同)。
 	// Relay 拒收任务(不支持的任务类型)同理。
+	// 「MERGE_FAIL sha」除外(2026-12-24):远端拼出来的哈希与本地对不上,分片还在、目标文件没动——
+	// 下一轮续传按内容认片,只重传对不上的那几片。
+	if strings.Contains(msg, "MERGE_FAIL sha") {
+		return true
+	}
 	if strings.Contains(msg, "MERGE_FAIL") || strings.Contains(msg, "不支持任务类型") {
 		return false
 	}
@@ -230,7 +288,7 @@ func sameFile(a, b os.FileInfo) bool {
 func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int64, totalChunks int, chunkSz int64, conc int, localSHA string, stats *xferStats) error {
 
 	// 查已传分片(断点续传)——每次重试都重新查,跳过已完成的
-	completed := checkCompletedChunks(cfg, agentID, remotePath, totalChunks, totalSize)
+	completed := checkCompletedChunks(cfg, agentID, localPath, remotePath, totalChunks, totalSize, chunkSz)
 	stats.resumeCount = len(completed)
 	if stats.resumeCount > 0 {
 		fmt.Printf("   断点续传:跳过 %d/%d 片已完成\n", stats.resumeCount, totalChunks)
@@ -253,10 +311,9 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 	// 任务队列:所有未完成的分片索引
 	type job struct{ idx int }
 	jobs := make(chan job, totalChunks)
-	errs := make(chan error, conc) // 第一个错误
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var once sync.Once
+	abort := newChunkAbort(cancel) // 第一片失败的说了算,同时叫停其余分片
 
 	// 计算每片大小
 	chunkLen := func(i int) int64 {
@@ -295,10 +352,7 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 			defer wg.Add(-1)
 			wf, err := os.Open(localPath)
 			if err != nil {
-				once.Do(func() {
-					cancel()
-					errs <- fmt.Errorf("worker 打开文件失败: %w", err)
-				})
+				abort.fail(fmt.Errorf("worker 打开文件失败: %w", err))
 				return
 			}
 			defer wf.Close()
@@ -318,10 +372,7 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 				// 永久跳过 → 整文件重试 2 次全败,只能人工清远端分片)。
 				chunkSHA, shaErr := computeSectionSHA256(wf, off, thisSize)
 				if shaErr != nil {
-					once.Do(func() {
-						cancel()
-						errs <- fmt.Errorf("分片 %d 算 SHA256 失败: %w", j.idx, shaErr)
-					})
+					abort.fail(fmt.Errorf("分片 %d 算 SHA256 失败: %w", j.idx, shaErr))
 					return
 				}
 
@@ -335,17 +386,30 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 					section := io.NewSectionReader(wf, off, thisSize)
 					// Phase1 直连优先:单片先试直连(票据按基路径签发,前缀覆盖 .ftpartNNNN;
 					// probe 失败/Agent 未开启时 directDisabled 熔断,后续片直接走中继零开销)
+					// Agent 明确拒绝了这一片:逐片重试、整文件重试都只会得到同一句——停手,原样上报
+					// (退出码由它带出去:策略拦截 5、资源未找到 4)。2026-12-24
+					directRefused := false
 					if !noDirectMode && !directDisabled.Load() {
 						if derr := tryDirectUploadChunk(cfg, agentID, chunkName, section, thisSize, chunkSHA, remotePath); derr == nil {
 							uploaded.Add(thisSize)
 							break // 分片成功,退出重试循环(continue 会把成功当重试再来一遍)
+						} else if isExitFinalRefusal(derr) {
+							directRefused = true // 直连那头已经明确了,不必再问一遍中继
+							abort.fail(fmt.Errorf("分片 %d: %w", j.idx, derr))
 						}
 						// 直连失败可能已部分消费 section(resume seek/传输中断),
 						// 回卷到起点再走中继,否则中继收到残缺流 → SHA 不符
 						section.Seek(0, io.SeekStart)
 					}
+					if directRefused {
+						return
+					}
 					if err := uploadSingleChunk(cfg, agentID, chunkName, section, thisSize, localPath, j.idx, chunkSHA); err != nil {
 						lastErr = err
+						if isExitFinalRefusal(err) {
+							abort.fail(fmt.Errorf("分片 %d: %w", j.idx, err))
+							return
+						}
 						// R3 统计:重试计数(首次失败也算,供最终摘要输出)
 						stats.totalRetries.Add(1)
 						if retry == 0 {
@@ -359,9 +423,10 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 						if strings.Contains(err.Error(), "占用") {
 							backoff = 5 * time.Second // 占用冲突等更久
 						}
-						select {
-						case <-time.After(backoff):
-						case <-ctx.Done():
+						if retry+1 >= chunkMaxRetryArg {
+							break // 最后一次也失败了:没有下一次可等,不再白等一个退避(2026-12-24)
+						}
+						if !waitBackoff(ctx, backoff) {
 							return
 						}
 						continue
@@ -371,10 +436,7 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 					break
 				}
 				if lastErr != nil {
-					once.Do(func() {
-						cancel()
-						errs <- fmt.Errorf("分片 %d 传 %d 次均失败: %w", j.idx, chunkMaxRetryArg, lastErr)
-					})
+					abort.fail(fmt.Errorf("分片 %d 传 %d 次均失败: %w", j.idx, chunkMaxRetryArg, lastErr))
 					return
 				}
 			}
@@ -427,16 +489,14 @@ outer:
 	}
 	fmt.Println()
 
-	// 检查错误
-	select {
-	case err := <-errs:
+	// 有分片失败:错误一定已经在(取消发生在投递之后,见 chunkAbort)
+	if err, ok := abort.take(); ok {
 		return err
-	default:
 	}
 
 	// 5. 合并分片(按目标平台选方言;合并 1GB 需要时间,给 600s)
 	fmt.Printf("   合并分片 + 校验...\n")
-	stdout, err := runOpsDialect(cfg, agentID, buildMergeCommand(remotePath, totalChunks), buildMergeCommandSh(remotePath, totalChunks), 600)
+	stdout, err := runOpsDialect(cfg, agentID, buildMergeCommand(remotePath, totalChunks, localSHA), buildMergeCommandSh(remotePath, totalChunks, localSHA), 600)
 	if err != nil {
 		return mergeFailure(stdout, err)
 	}
@@ -461,6 +521,11 @@ outer:
 func mergeFailure(stdout string, err error) error {
 	for _, line := range splitLines(stdout) {
 		if line = strings.TrimSpace(line); strings.HasPrefix(line, "MERGE_FAIL") {
+			if strings.HasPrefix(line, "MERGE_FAIL sha") {
+				// 拼出来的哈希与本地对不上:目标文件没动、分片还在——不包结构性的标记,外层重试一轮,
+				// 续传按内容认片,只重传对不上的那几片(2026-12-24)
+				return fmt.Errorf("%s: %v", line, err)
+			}
 			return fmt.Errorf("%s: %v(%w)", line, err, errXferStructural)
 		}
 	}
@@ -505,6 +570,10 @@ func uploadSingleChunk(cfg config, agentID, chunkName string, body io.Reader, le
 		// R4:读错误 body 前 512 字节,拼进错误信息
 		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		msg := strings.TrimSpace(string(errSnippet))
+		if resp.StatusCode == http.StatusForbidden {
+			// 路径策略拒绝是终态(与整文件路径同一个退出码 5):重试只会得到同一句(2026-12-24)
+			return errBlocked(fmt.Sprintf("分片 %d 被拒绝: %s", idx, msg))
+		}
 		if msg != "" {
 			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 		}
@@ -513,70 +582,123 @@ func uploadSingleChunk(cfg config, agentID, chunkName string, body io.Reader, le
 	return nil
 }
 
-// checkCompletedChunks 查目标机已完成的分片(断点续传)。
-// 返回 map[int]bool,idx → 是否已完成。
-// O6 修复:严格校验分片名(纯数字序号)+ 大小匹配,拒绝 .ftpartNN.part 临时文件。
-// 查询按目标平台选方言;查询失败时保守返回空(这一轮全量上传),并把原因打出来——
+// remotePart 目标机上列出来的一片分片:序号、字节数、远端算出的 SHA256(算不了时为空)。
+type remotePart struct {
+	idx  int
+	size int64
+	sha  string
+}
+
+// listRemoteChunks 列目标机上目标文件的分片(名字 | 字节数 | SHA256)。查询按目标平台选方言;
+// 目标目录不存在时远端输出为空(「没有已传的分片」是正常答案)。
+// 列一片算一片的哈希,所以要给任务留够时间:已传多少就至少要重读多少。
+func listRemoteChunks(cfg config, agentID, remotePath string, totalSize int64) ([]remotePart, error) {
+	timeout := 30 + int(totalSize/(64*1024*1024))
+	if timeout > 600 {
+		timeout = 600
+	}
+	stdout, err := runOpsDialect(cfg, agentID, buildChunkListCommand(remotePath), buildChunkListCommandSh(remotePath), timeout)
+	if err != nil {
+		return nil, err
+	}
+	// line 格式: DigitalHuman.zip.ftpart00|10485760|<sha256>
+	// 2026-09-16:Get-ChildItem 返回的是裸文件名,前缀必须用 base name
+	// (绝对路径模式下 remotePath 含目录,直接拼会永不匹配)。
+	prefix := remoteBaseName(remotePath) + ".ftpart"
+	var out []remotePart
+	for _, line := range splitLines(stdout) {
+		fields := splitBy(line, "|")
+		if len(fields) < 2 {
+			continue
+		}
+		name := fields[0]
+		if len(name) <= len(prefix) {
+			continue
+		}
+		// 序号必须是纯数字(无 .part 后缀),否则是传输中的临时文件
+		idxStr := name[len(prefix):]
+		idx := 0
+		if !allDigits(idxStr) {
+			continue
+		}
+		idx, err = strconv.Atoi(idxStr)
+		if err != nil || idx < 0 {
+			continue
+		}
+		sz, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		sha := ""
+		if len(fields) >= 3 {
+			sha = strings.TrimSpace(fields[2])
+		}
+		out = append(out, remotePart{idx: idx, size: sz, sha: sha})
+	}
+	return out, nil
+}
+
+// allDigits 非空且全是十进制数字。
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// completedChunks 在列表里认出内容与本地一致的片:序号在范围内、大小对得上、SHA256 与本地那一段相同。
+// 远端算不出哈希的片(列表里是 NOHASH 或没有这一栏)不算完成——重传一遍比跳过一片坏片便宜
+// (2026-12-24。修前只看名字和大小:上一版文件留下的同大小分片、传坏的分片都被当成已传完,
+// 合并出来一定对不上;重试的那一轮还认同一片,只能人工去目标机上清分片)。
+func completedChunks(parts []remotePart, localPath string, totalChunks int, totalSize, chunkSz int64) map[int]bool {
+	completed := make(map[int]bool)
+	if len(parts) == 0 {
+		return completed
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return completed
+	}
+	defer f.Close()
+	for _, p := range parts {
+		if p.idx < 0 || p.idx >= totalChunks || !isLowerHex64(p.sha) {
+			continue
+		}
+		// 校验大小:已完成的片应有完整 chunkSize(最后一片可能更小)
+		off := int64(p.idx) * chunkSz
+		expected := chunkSz
+		if off+chunkSz > totalSize {
+			expected = totalSize - off
+		}
+		if p.size != expected {
+			continue
+		}
+		local, err := computeSectionSHA256(f, off, expected)
+		if err != nil || local != p.sha {
+			continue
+		}
+		completed[p.idx] = true
+	}
+	return completed
+}
+
+// checkCompletedChunks 查目标机已完成的分片(断点续传),只认内容与本地一致的片(见 completedChunks)。
+// 查询失败时保守返回空(这一轮全量上传),并把原因打出来——
 // 修前发的是 powershell 任务且失败不出声,Linux Agent 上每轮重试都把已传的分片重传一遍。
-func checkCompletedChunks(cfg config, agentID string, remotePath string, totalChunks int, totalSize int64) map[int]bool {
+func checkCompletedChunks(cfg config, agentID, localPath string, remotePath string, totalChunks int, totalSize int64, chunkSz int64) map[int]bool {
 	completed := make(map[int]bool)
 	// 绝对路径直接列目标目录(绝对路径下原 Join-Path 拼出非法路径,列不到任何分片 → 断点续传失效)
-	stdout, err := runOpsDialect(cfg, agentID, buildChunkListCommand(remotePath), buildChunkListCommandSh(remotePath), 30)
+	parts, err := listRemoteChunks(cfg, agentID, remotePath, totalSize)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n   ⚠️ 查询已传分片失败,这一轮全量上传: %v\n", err)
 		return completed
 	}
-	// 解析 "name|size\n..." 格式。
-	// 2026-09-16:Get-ChildItem 返回的是裸文件名,前缀必须用 base name
-	// (绝对路径模式下 remotePath 含目录,直接拼会永不匹配)。
-	prefix := remoteBaseName(remotePath) + ".ftpart"
-	// isDigit 判断纯数字(2位序号),拒绝 .ftpart08.part 这种未完成临时文件
-	isDigit := func(s string) bool {
-		if s == "" {
-			return false
-		}
-		for _, c := range s {
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-		return true
-	}
-	for _, line := range splitLines(stdout) {
-		// line 格式: DigitalHuman.zip.ftpart00|10485760
-		parts := splitBy(line, "|")
-		if len(parts) != 2 {
-			continue
-		}
-		name := parts[0]
-		if len(name) <= len(prefix) {
-			continue
-		}
-		idxStr := name[len(prefix):]
-		// 序号必须是纯数字(无 .part 后缀),否则是传输中的临时文件
-		if !isDigit(idxStr) {
-			continue
-		}
-		var idx int
-		if _, err := fmt.Sscanf(idxStr, "%d", &idx); err != nil {
-			continue
-		}
-		if idx < 0 || idx >= totalChunks {
-			continue
-		}
-		// 校验大小:已完成的片应有完整 chunkSize(最后一片可能更小)
-		var sz int64
-		fmt.Sscanf(parts[1], "%d", &sz)
-		expected := chunkSizeArg
-		off := int64(idx) * chunkSizeArg
-		if off+chunkSizeArg > totalSize {
-			expected = totalSize - off
-		}
-		if sz == expected {
-			completed[idx] = true
-		}
-	}
-	return completed
+	return completedChunks(parts, localPath, totalChunks, totalSize, chunkSz)
 }
 
 // computeFileSHA256 算文件的 SHA256(流式,64KB buffer)。
