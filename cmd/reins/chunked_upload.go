@@ -494,9 +494,10 @@ outer:
 		return err
 	}
 
-	// 5. 合并分片(按目标平台选方言;合并 1GB 需要时间,给 600s)
+	// 5. 合并分片(按目标平台选方言)。合并要把数据过三遍——读一遍分片、写一遍、再读一遍算哈希——
+	// 超时随文件大小走(修前固定 600 秒:大文件在慢盘上合并到一半被杀,每一轮重试都死在这一步)
 	fmt.Printf("   合并分片 + 校验...\n")
-	stdout, err := runOpsDialect(cfg, agentID, buildMergeCommand(remotePath, totalChunks, localSHA), buildMergeCommandSh(remotePath, totalChunks, localSHA), 600)
+	stdout, err := runOpsDialect(cfg, agentID, buildMergeCommand(remotePath, totalChunks, localSHA), buildMergeCommandSh(remotePath, totalChunks, localSHA), chunkTaskTimeout(60, 600, 3, totalSize))
 	if err != nil {
 		return mergeFailure(stdout, err)
 	}
@@ -591,13 +592,10 @@ type remotePart struct {
 
 // listRemoteChunks 列目标机上目标文件的分片(名字 | 字节数 | SHA256)。查询按目标平台选方言;
 // 目标目录不存在时远端输出为空(「没有已传的分片」是正常答案)。
-// 列一片算一片的哈希,所以要给任务留够时间:已传多少就至少要重读多少。
+// 列一片算一片的哈希,任务超时随文件大小走、不封顶(修前按 64MB/s 估、封顶 600 秒:大文件列不完被杀,
+// 这一轮就丢掉续传、整文件重传)。
 func listRemoteChunks(cfg config, agentID, remotePath string, totalSize int64) ([]remotePart, error) {
-	timeout := 30 + int(totalSize/(64*1024*1024))
-	if timeout > 600 {
-		timeout = 600
-	}
-	stdout, err := runOpsDialect(cfg, agentID, buildChunkListCommand(remotePath), buildChunkListCommandSh(remotePath), timeout)
+	stdout, err := runOpsDialect(cfg, agentID, buildChunkListCommand(remotePath), buildChunkListCommandSh(remotePath), chunkTaskTimeout(30, 0, 1, totalSize))
 	if err != nil {
 		return nil, err
 	}
