@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1142-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1145-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -504,7 +504,7 @@ reins dag list
 | 进度 ETA | 瞬时速率(滑动窗口)+ 剩余时间预估 |
 | path 互斥 | 同 path 并发上传自动拒绝(防双写 `.part` 致 SHA256 不匹配) |
 | 失败即停 | 某一片重试耗尽就整次报错:这一片的错原样上报,后面的片不再传、不下发合并,也不为最后一次失败再等一个退避;Agent 明确拒绝(路径被策略拦截 / 要下载的文件不存在)时不重试、直连那头拒绝了也不再问中继,退出码 5 / 4(与整文件传输一致) |
-| 已满快路径 | `.part` 已满时直接 rename + complete,不等 sender 跳字节 |
+| 已满快路径 | 带期望摘要的上传(`.part` 已满)直接 rename + complete,不等 sender 跳字节;**不带摘要的上传不续传**——网页控制台、管道上传(`file upload … -`)、SDK 拿不可定位的 reader 上传时,目标机上已有的 `.part` 丢掉、从头收(修前会接在旧文件的半截后面,或把等大的旧文件当成品) |
 | 孤儿分片 sweep | Agent 每 30 分钟清一次 2 小时没有新分片开始的残留分片——同一次上传还在进行的不算;只认分片的命名与 Agent 自己写的 `.part`,用户自己的文件不碰 |
 | 整文件下载的完整性 | 不超过 50MB 的文件(以及查不到远端大小的下载)走整文件下载:Relay 没传完不让应答正常收尾(客户端读到的是错误,不是「读完了」),应答头带 `X-Xfer-Size`;CLI 先写 `<目标>.dlpart`、长度对上才改名顶替目标文件——下不完时原来的文件不动;管道模式(`<local>` 写 `-`)的 stdout 里只有文件内容 |
 | 死连接 watchdog | 半开连接(NAT 超时)2×心跳无收包则强制重连,秒级恢复 |
@@ -657,12 +657,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 381 |
+| Go 文件 | 382 |
 | 代码行 | 40,500+(非测试 .go,`wc -l`,2026-12-25 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1142(`^func Test` 全仓口径,2026-12-25) |
+| 测试用例 | 1145(`^func Test` 全仓口径,2026-12-25) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
