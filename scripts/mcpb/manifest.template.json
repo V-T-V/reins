@@ -1,0 +1,60 @@
+{
+  "manifest_version": "0.3",
+  "name": "reins-mcp",
+  "version": "__VERSION__",
+  "display_name": "Reins",
+  "description": "Operate real Windows/Linux machines from your AI client through a self-hosted Reins relay.",
+  "long_description": "Official MCP server for [Reins](https://github.com/V-T-V/reins), a self-hosted remote-operations platform. Agents on your machines dial out over reverse WebSocket (zero inbound ports); this server exposes 14 tools — fleet inventory, PowerShell/shell, scripts, file transfer, screenshots, browser and GUI automation, batch dispatch, cron, power — behind mTLS, a hash-chained audit log and an optional rules gate. Point it at your own relay.",
+  "author": {
+    "name": "QiuShichang",
+    "url": "https://github.com/V-T-V"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/V-T-V/reins"
+  },
+  "homepage": "https://v-t-v.github.io/reins/",
+  "documentation": "https://github.com/V-T-V/reins/blob/main/docs/mcp.md",
+  "support": "https://github.com/V-T-V/reins/issues",
+  "license": "MIT",
+  "keywords": ["mcp", "remote-operations", "windows", "powershell", "rmm", "sysadmin"],
+  "compatibility": {
+    "platforms": ["win32", "linux", "darwin"]
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/win32-__ARCH__/reins-mcp.exe",
+    "mcp_config": {
+      "command": "${__dirname}/server/linux-__ARCH__/reins-mcp",
+      "args": [],
+      "env": {
+        "REINS_RELAY": "${user_config.relay_url}",
+        "REINS_TOKEN": "${user_config.token}"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/win32-__ARCH__/reins-mcp.exe"
+        },
+        "darwin": {
+          "command": "${__dirname}/server/darwin-__ARCH__/reins-mcp"
+        }
+      }
+    }
+  },
+  "user_config": {
+    "relay_url": {
+      "type": "string",
+      "title": "Relay URL",
+      "description": "Base URL of your Reins relay, e.g. https://rmm.example.com",
+      "required": true,
+      "sensitive": false
+    },
+    "token": {
+      "type": "string",
+      "title": "Credential",
+      "description": "A Reins credential (viewer, operator or admin) that the server will present to the relay.",
+      "required": true,
+      "sensitive": true
+    }
+  }
+}
