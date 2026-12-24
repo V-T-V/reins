@@ -500,12 +500,7 @@ func (a *Agent) recvLoop(ctx context.Context, wc *wsConn) error {
 		case proto.TypeFileTransferCancel:
 			// 这三支都在 recvLoop 的协程里直接跑,和其余各支一样隔住 panic:
 			// 一条信令处理时 panic 不该沿 recvLoop 带崩 Agent。
-			safeCall("xfer_cancel", func() {
-				var cancel proto.FileTransferCancel
-				if err := env.Decode(&cancel); err == nil {
-					transfers.Cancel(cancel.TransferID)
-				}
-			})
+			safeCall("xfer_cancel", func() { handleTransferCancel(env) })
 		case proto.TypeXferTicket:
 			// Phase1:Relay 推来的直连票据授权(存内存,一次性消费,60s TTL 懒清理)
 			safeCall("xfer_ticket", func() {
@@ -798,7 +793,29 @@ func (a *Agent) handleUploadData(ctx context.Context, wc *wsConn, data []byte) {
 	completeCb := func(c proto.FileTransferComplete) {
 		sendCompleteReliably(wc, c)
 	}
-	transfers.ReceiveUploadData(transferID, payload, isLast, progressCb, completeCb)
+	// 会话已经不在(超时清扫 / 取消 / 前一段数据已经出了终态):普通数据帧不回——会话可能是在前一段
+	// 数据上出的终态,Relay 手里已经有结果;最后一帧到了还不回,Relay 只能把剩下的数据照发、再干等
+	// 5 分钟,最后报「校验结果未知」(2026-12-24)。
+	if !transfers.ReceiveUploadData(transferID, payload, isLast, progressCb, completeCb) && isLast {
+		sendCompleteReliably(wc, proto.FileTransferComplete{
+			TransferID: transferID, Success: false, Error: "传输会话已不存在(超时清理或被取消),请重新发起",
+		})
+	}
+}
+
+// handleTransferCancel Relay 的取消信令。
+// keep_partial:客户端的数据流断了,不是有人要丢弃这次上传——放掉会话、留下已收到的 .part 续传
+// (以前一律走「取消」连 .part 一起删,重传只能从头来)。
+func handleTransferCancel(env proto.Envelope) {
+	var cancel proto.FileTransferCancel
+	if err := env.Decode(&cancel); err != nil {
+		return
+	}
+	if cancel.KeepPartial {
+		transfers.Interrupt(cancel.TransferID)
+		return
+	}
+	transfers.Cancel(cancel.TransferID)
 }
 
 // 退避参数用 var（非 const），便于测试临时覆盖加速。
