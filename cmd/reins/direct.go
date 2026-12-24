@@ -199,6 +199,10 @@ func (ds *directSession) begin(path, direction string, extra map[string]any) (*d
 		if resp.StatusCode == http.StatusForbidden {
 			return nil, errBlocked("直连被拒绝: " + out.Reason + out.Error)
 		}
+		// 404 是「资源未找到」(文件不存在),不是策略拦截——Agent 的直连 begin 自 2026-12-24 起按拒绝的种类回状态码
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, errNotFound("直连找不到文件: " + out.Reason + out.Error)
+		}
 		return nil, fmt.Errorf("begin HTTP %d: %s %s", resp.StatusCode, out.Reason, out.Error)
 	}
 	return &out, nil
