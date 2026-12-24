@@ -45,8 +45,9 @@ type holdingAgent struct {
 	firstData     []byte
 	earlyData     []byte
 
-	inits      chan string // 收到的每个传输 init 的 transfer_id(上传 / 下载都算)
-	lastFrames chan string // 收到 isLast 帧的 transfer_id(上传的数据已到齐,还没回 complete)
+	inits      chan string                   // 收到的每个传输 init 的 transfer_id(上传 / 下载都算)
+	lastFrames chan string                   // 收到 isLast 帧的 transfer_id(上传的数据已到齐,还没回 complete)
+	cancels    chan proto.FileTransferCancel // Relay 发来的取消信令(客户端的上传流断了)
 
 	mu              sync.Mutex
 	holdReady       chan struct{}
@@ -147,7 +148,8 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 		conn: conn, agentID: agentID,
 		downloadInits: make(chan string, 16), tunnelOpens: make(chan string, 16),
 		inits: make(chan string, 16), lastFrames: make(chan string, 16),
-		first: make(chan struct{}), release: make(chan struct{}),
+		cancels: make(chan proto.FileTransferCancel, 16),
+		first:   make(chan struct{}), release: make(chan struct{}),
 		payload: payload, firstData: first, earlyData: early,
 	}
 	go func() {
@@ -222,6 +224,12 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 							<-h.release
 							_ = conn.Write(ctx, websocket.MessageBinary, proto.BuildTunnelFrame(proto.ChanTypeTunnelData, id, 0, h.payload))
 						}(open.TunnelID)
+					}
+				case proto.TypeFileTransferCancel:
+					// 客户端的上传流断了:Relay 让 Agent 停下这次传输
+					var cancel proto.FileTransferCancel
+					if env.Decode(&cancel) == nil {
+						h.cancels <- cancel
 					}
 				case proto.TypeTunnelClose:
 					// Relay 让 Agent 关隧道(控制台调了 close / 长时间没有轮询流)

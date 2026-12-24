@@ -118,6 +118,14 @@ func ticketAuth(r *http.Request, path, direction string, consume bool) bool {
 	return xferTickets.verifyConsume(id, secret, path, direction, consume)
 }
 
+// 直连数据面几处等待的上限(测试里调短)。
+var (
+	xferFetchTimeout  = 30 * time.Minute // fetch:一条下载流的最长时长
+	xferFetchStopWait = 10 * time.Second // fetch 到点之后等流退出的上限
+	xferDataWait      = 5 * time.Minute  // data:body 读尽之后等传输终态
+	xferBodyReadWait  = 15 * time.Second // probe / begin:请求体要在多久之内读完
+)
+
 // --- 自签 TLS 证书 ---
 
 // generateSelfSignedCert 生成 24h 有效期的自签证书(仅用于直连加密,
@@ -266,13 +274,24 @@ func xferErr(w http.ResponseWriter, code int, format string, args ...any) {
 	writeXferJSON(w, code, map[string]any{"error": fmt.Sprintf(format, args...)})
 }
 
+// limitSmallBodyRead 给 probe / begin 这两个小请求体的读设个时限。
+// ReadHeaderTimeout 只管请求头;请求头之后一个字节一个字节地拖着不发,连接就一直占着——
+// 这一步还没有票据,谁都能占(2026-12-24)。
+func limitSmallBodyRead(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(xferBodyReadWait))
+}
+
 // handleProbe 探活:票据 peek(不消费),CLI 据此从 addrs 列表选可达地址。
 func (s *xferDirectServer) handleProbe(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path      string `json:"path"`
 		Direction string `json:"direction"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	limitSmallBodyRead(w)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		xferErr(w, http.StatusBadRequest, "请求体解析失败: %v", err)
+		return
+	}
 	if !ticketAuth(r, body.Path, body.Direction, false) {
 		xferErr(w, http.StatusUnauthorized, "票据无效或已过期")
 		return
@@ -292,6 +311,7 @@ func (s *xferDirectServer) handleBegin(w http.ResponseWriter, r *http.Request) {
 		Offset     int64  `json:"offset,omitempty"` // download 分片起始偏移
 		Limit      int64  `json:"limit,omitempty"`  // download 分片长度
 	}
+	limitSmallBodyRead(w)
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		xferErr(w, http.StatusBadRequest, "请求体解析失败: %v", err)
 		return
@@ -319,6 +339,9 @@ func (s *xferDirectServer) handleBegin(w http.ResponseWriter, r *http.Request) {
 		init.Size = body.Limit // 与中继分片下载同约定:分片模式下 Size 复用为 limit
 	}
 	ready := transfers.HandleInit(init)
+	if ready.Accepted {
+		transfers.MarkDirect(init.TransferID)
+	}
 
 	// R2 已满快路径:.part 已满且校验通过 → 直接返回成功(带 sha)
 	if ready.Accepted && strings.HasPrefix(ready.Reason, "ALREADY_COMPLETE:") {
@@ -390,28 +413,7 @@ func (s *xferDirectServer) handleData(w http.ResponseWriter, r *http.Request) {
 	completeCh := make(chan proto.FileTransferComplete, 1)
 	noopProgress := func(proto.FileTransferProgress) {}
 	collectComplete := func(c proto.FileTransferComplete) { completeCh <- c }
-
-	// 读 body 喂传输引擎(写文件 + 增量 hash + 终态)
-	buf := Get256K()
-	defer Put256K(buf)
-	for {
-		n, readErr := r.Body.Read(buf)
-		if n > 0 {
-			transfers.ReceiveUploadData(transferID, buf[:n], false, noopProgress, collectComplete)
-		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				transfers.ReceiveUploadData(transferID, nil, true, noopProgress, collectComplete)
-			} else {
-				transfers.Cancel(transferID)
-				xferErr(w, http.StatusBadRequest, "客户端数据流中断: %v", readErr)
-				return
-			}
-			break // body 读尽:退出读循环,进入终态等待(漏掉会 EOF 空转死循环,永不回响应)
-		}
-	}
-	select {
-	case c := <-completeCh:
+	respond := func(c proto.FileTransferComplete) {
 		if c.Success {
 			transfers.CountDirect(c.Bytes) // D:直连路径计量
 			writeXferJSON(w, http.StatusOK, map[string]any{
@@ -420,7 +422,44 @@ func (s *xferDirectServer) handleData(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeXferJSON(w, http.StatusInternalServerError, map[string]any{"error": c.Error})
 		}
-	case <-time.After(5 * time.Minute):
+	}
+
+	// 读 body 喂传输引擎(写文件 + 增量 hash + 终态)
+	buf := Get256K()
+	defer Put256K(buf)
+	for {
+		n, readErr := r.Body.Read(buf)
+		if n > 0 && !transfers.ReceiveUploadData(transferID, buf[:n], false, noopProgress, collectComplete) {
+			// 会话已经不在(超时清扫 / 取消)。前一段数据要是已经出了终态(超限 / 写失败),按终态回。
+			// 以前什么都不说,照旧把整个 body 读完、再等 5 分钟才回 504(2026-12-24)。
+			select {
+			case c := <-completeCh:
+				respond(c)
+			default:
+				xferErr(w, http.StatusGone, "传输会话已不存在(超时或被取消),请重新 begin")
+			}
+			return
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				if !transfers.ReceiveUploadData(transferID, nil, true, noopProgress, collectComplete) {
+					xferErr(w, http.StatusGone, "传输会话已不存在(超时或被取消),请重新 begin")
+					return
+				}
+			} else {
+				// 数据流断了:收到的部分留着续传(直连断了回落中继,从断点接着传)。
+				// 以前走的是「取消」,连 .part 一起删,只能从头传。
+				transfers.Interrupt(transferID)
+				xferErr(w, http.StatusBadRequest, "客户端数据流中断: %v", readErr)
+				return
+			}
+			break // body 读尽:退出读循环,进入终态等待(漏掉会 EOF 空转死循环,永不回响应)
+		}
+	}
+	select {
+	case c := <-completeCh:
+		respond(c)
+	case <-time.After(xferDataWait):
 		xferErr(w, http.StatusGatewayTimeout, "等待传输终态超时")
 	}
 }
@@ -430,6 +469,11 @@ func (s *xferDirectServer) handleFetch(w http.ResponseWriter, r *http.Request) {
 	transferID := r.URL.Query().Get("transfer_id")
 	if !s.popDataToken(r, transferID) {
 		xferErr(w, http.StatusUnauthorized, "data_token 无效")
+		return
+	}
+	if !transfers.HasSession(transferID) {
+		// begin 之后隔太久,会话被空闲清扫收走了。以前照旧回 200 加一个空 body。
+		xferErr(w, http.StatusGone, "传输会话已不存在(超时),请重新 begin")
 		return
 	}
 
@@ -443,7 +487,22 @@ func (s *xferDirectServer) handleFetch(w http.ResponseWriter, r *http.Request) {
 	noopProgress := func(proto.FileTransferProgress) {}
 	collect := func(c proto.FileTransferComplete) { completeCh <- c }
 
-	writeChunk := func(data []byte) error {
+	// 流随处理函数一起收(2026-12-24)。处理函数一返回,net/http 就把响应的缓冲回收进池子;
+	// 流要是还在发,下一笔写的就是别人正在用的缓冲——实测是进程崩溃(空指针,没人接)。
+	// 所以返回之前先让流停下、等它退出。到点了也不能就这么返回:响应被正常收尾的话,
+	// 客户端拿到半截却看不出错(经代理 trailer 可能被剥)。掐断连接,让它看到失败。
+	streamCtx, stopStream := context.WithCancel(r.Context())
+	defer stopStream()
+	done := make(chan struct{})
+	writeChunk := func(data []byte) (err error) {
+		defer func() {
+			if pv := recover(); pv != nil { // 响应已经回收:兜底,正常路径走不到
+				err = fmt.Errorf("响应已结束: %v", pv)
+			}
+		}()
+		if err := streamCtx.Err(); err != nil {
+			return err
+		}
 		if _, err := w.Write(data); err != nil {
 			return err
 		}
@@ -452,10 +511,14 @@ func (s *xferDirectServer) handleFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	go transfers.streamDownload(r.Context(), transferID, writeChunk, nil, noopProgress, collect)
+	go func() {
+		defer close(done)
+		transfers.streamDownload(streamCtx, transferID, writeChunk, nil, noopProgress, collect)
+	}()
 
 	select {
 	case c := <-completeCh:
+		<-done // 终态是流发的,发完就退出;等它退干净再返回
 		if c.Success {
 			transfers.CountDirect(c.Bytes) // D:直连路径计量
 			w.Header().Set(http.TrailerPrefix+"X-Xfer-Sha256", c.SHA256Actual)
@@ -463,7 +526,15 @@ func (s *xferDirectServer) handleFetch(w http.ResponseWriter, r *http.Request) {
 		} else {
 			log.Printf("[xfer-direct] 下载失败 %s: %s", transferID, c.Error)
 		}
-	case <-time.After(30 * time.Minute):
+	case <-time.After(xferFetchTimeout):
 		log.Printf("[xfer-direct] 下载超时 %s", transferID)
+		stopStream()                                                   // 流在下一次写之前停下
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now()) // 卡在写上的那一笔当场失败
+		select {
+		case <-done:
+		case <-time.After(xferFetchStopWait):
+			log.Printf("[xfer-direct] 下载流停不下来 transferID=%s", transferID)
+		}
+		panic(http.ErrAbortHandler)
 	}
 }

@@ -380,6 +380,13 @@ func tryDirectDownloadFile(cfg config, agentID, remotePath, localPath string) er
 	}
 	pw.finish()
 	fmt.Println()
+	// 长度对账(2026-12-24):begin 报的文件大小是这里唯一可靠的依据——trailer 经代理可能被剥,
+	// Agent 那头下载流到点被掐断时响应也会正常收尾。以前只看「读的时候没报错」,半截文件被
+	// rename 成正式文件。
+	if begin.Size > 0 && pw.written != begin.Size {
+		os.Remove(partPath)
+		return fmt.Errorf("下载不完整: 收到 %s,应为 %s", formatSize(pw.written), formatSize(begin.Size))
+	}
 	if trailerSHA != "" {
 		localSHA, herr := computeFileSHA256(partPath)
 		if herr == nil && localSHA != trailerSHA {

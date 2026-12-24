@@ -454,6 +454,9 @@ type FileTransferComplete struct {
 type FileTransferCancel struct {
 	TransferID string `json:"transfer_id"`
 	Reason     string `json:"reason,omitempty"`
+	// KeepPartial:客户端的数据流断了,不是有人要丢弃这次上传——Agent 放掉会话、留下已收到的
+	// .part 给续传(2026-12-24)。不认这个字段的旧 Agent 照旧删 .part。
+	KeepPartial bool `json:"keep_partial,omitempty"`
 }
 
 // --- Phase 1 内网直连传输票据 ---

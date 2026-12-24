@@ -1781,12 +1781,23 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
-				// 客户端中断或读错误:不发 isLast,通知 Agent 取消
+				// 客户端中断或读错误:不发 isLast,通知 Agent 停下。
 				aborted = true
 				log.Printf("[xfer] 上传中断 %s: 已发 %d bytes, 错误: %v", transferID, totalSent, readErr)
+				metrics.IncXfer("upload_fail", 1)
+				if r.audit != nil {
+					// 已经写到 Agent 上的字节留在 .part 里等续传——单独记一笔,不混进上传成功的记录
+					r.audit.Log(AuditEntry{Event: "file_upload_aborted", AgentID: agentID, Operator: id.auditLabel(), Tenant: id.Tenant,
+						Detail: fmt.Sprintf("%s aborted after %d bytes", transferID, totalSent)})
+				}
+				// keep_partial:收到的部分是完整文件的前缀,Agent 留着它续传(以前走「取消」,连 .part 一起删)。
 				cancelEnv, _ := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
-					proto.FileTransferCancel{TransferID: transferID, Reason: "client aborted: " + readErr.Error()})
-				conn.writeJSON(ctx, cancelEnv)
+					proto.FileTransferCancel{TransferID: transferID, Reason: "client aborted: " + readErr.Error(), KeepPartial: true})
+				// 不能拿请求的 ctx 写:连接断了它已经取消,多半写不出去(实测 30 次里丢 13 次),Agent 那头的
+				// 会话一直占到空闲清扫、同一个文件马上重传被「路径被占用」拒绝。
+				notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				conn.writeJSON(notifyCtx, cancelEnv)
+				notifyCancel()
 			}
 			break
 		}
@@ -1951,6 +1962,7 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	flusher, _ := w.(http.Flusher)
 
 	totalWritten := int64(0)
+	complete := false // Agent 的 isLast 到了、而且每一笔都写给客户端了
 	for {
 		var data []byte
 		var ok bool
@@ -1971,10 +1983,13 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 		}
 		if data == nil {
 			// isLast 空帧 → EOF（D9 修复：不能忽略 nil，否则永久阻塞）
+			complete = true
 			goto done
 		}
 		if len(data) > 0 {
-			w.Write(data)
+			if _, werr := w.Write(data); werr != nil {
+				goto done // 客户端断了:这一笔没写出去,别再往里灌
+			}
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -1983,20 +1998,39 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	}
 done:
 	elapsed := time.Since(xferStart) // Q4:下载耗时日志
-	rate := float64(totalWritten) / 1024 / 1024 / elapsed.Seconds()
-	if elapsed.Seconds() > 0 && totalWritten > 0 {
-		log.Printf("[xfer] 下载完成 %s agent=%s: %d bytes %.2f MB/s %s",
-			transferID, agentID, totalWritten, rate, elapsed.Truncate(time.Millisecond))
-	}
-	// M1:下载指标埋点。totalWritten>0 算成功(可能部分),=0 且 ctx 超时算失败
-	if totalWritten > 0 {
+	if complete && ctx.Err() == nil {
+		// 注:数据交给了内核缓冲就算写出去了——客户端在处理函数返回之后才断开,这里看不到。
+		rate := float64(totalWritten) / 1024 / 1024 / elapsed.Seconds()
+		if elapsed.Seconds() > 0 && totalWritten > 0 {
+			log.Printf("[xfer] 下载完成 %s agent=%s: %d bytes %.2f MB/s %s",
+				transferID, agentID, totalWritten, rate, elapsed.Truncate(time.Millisecond))
+		}
+		// M1:下载指标埋点(传完的才算成功——空文件也是传完)
 		metrics.IncXfer("download_success", 1)
 		metrics.IncXfer("download_bytes", totalWritten)
-	} else {
-		metrics.IncXfer("download_fail", 1)
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "file_download", AgentID: agentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %d bytes", transferID, totalWritten), Tenant: id.Tenant})
+		}
+		return
 	}
+
+	// 没传完(2026-12-24):客户端中途断了,或者 Agent 那头断了 / 这次传输被取消。
+	//   - 让 Agent 停下:以前不发取消,客户端 Ctrl+C 之后 Agent 照样把剩下的整个文件发完;
+	//   - 记成失败:以前只要写出过字节就记成功、日志写「下载完成」,审计里和传完的下载分不开;
+	//   - 写不出去的那一笔不算字节(以前连它一起加)。
+	// 取消信令用单独的短 ctx 写:请求的 ctx 这时候多半已经取消,拿它写不出去(同上传中断)。
+	log.Printf("[xfer] 下载中断 %s agent=%s: 客户端收到 %d bytes 之后断开 %s",
+		transferID, agentID, totalWritten, elapsed.Truncate(time.Millisecond))
+	metrics.IncXfer("download_fail", 1)
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "file_download", AgentID: agentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %d bytes", transferID, totalWritten), Tenant: id.Tenant})
+		r.audit.Log(AuditEntry{Event: "file_download_aborted", AgentID: agentID, Operator: id.auditLabel(), Tenant: id.Tenant,
+			Detail: fmt.Sprintf("%s aborted after %d bytes", transferID, totalWritten)})
+	}
+	if cancelEnv, err := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
+		proto.FileTransferCancel{TransferID: transferID, Reason: "client aborted download"}); err == nil {
+		notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn.writeJSON(notifyCtx, cancelEnv)
+		notifyCancel()
 	}
 }
 

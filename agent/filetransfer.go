@@ -107,6 +107,14 @@ func (te *TransferEngine) ActiveSessions() int {
 	return len(te.sessions)
 }
 
+// HasSession 这个 ID 的会话还在不在。
+func (te *TransferEngine) HasSession(transferID string) bool {
+	te.mu.Lock()
+	defer te.mu.Unlock()
+	_, ok := te.sessions[transferID]
+	return ok
+}
+
 // releasePath 释放 path 占用标记(R1 互斥的配套释放)。
 // 所有 upload session 退出路径(成功/失败/取消)都应调用。
 func (te *TransferEngine) releasePath(path string) {
@@ -182,6 +190,19 @@ type transferSession struct {
 	// recvLoop 对每个上传帧 `go handleUploadData`,多 goroutine 并发操作同一 session。
 	// 此锁保证 file.Write + hash.Write + bytesDone 串行化,杜绝乱序写入与 data race。
 	mu sync.Mutex
+	// 直连会话(2026-12-24):数据走 xfer_listen,不经过控制通道。
+	direct bool
+	// 有一条流正在发(2026-12-24):空闲清扫不碰它,这条流自己会收尾(EOF / 写失败 / 取消)。
+	streaming bool
+}
+
+// MarkDirect 把一个会话记成直连的(数据走 xfer_listen,不经过控制通道)。
+func (te *TransferEngine) MarkDirect(transferID string) {
+	te.mu.Lock()
+	if s := te.sessions[transferID]; s != nil {
+		s.direct = true
+	}
+	te.mu.Unlock()
 }
 
 // HandleInit 处理 file_xfer_init：准备文件，返回 ready（含续传偏移）。
@@ -418,12 +439,15 @@ func feedExistingToHash(path string, n int64, h hash.Hash) error {
 //
 // P0-D1 修复:整个函数体在 sess.mu.Lock 内串行执行,
 // 保证 file.Write + hash.Write + bytesDone 的顺序一致(多 goroutine 并发调用时)。
-func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLast bool, progressCb func(proto.FileTransferProgress), completeCb func(proto.FileTransferComplete)) {
+//
+// 返回 false = 会话已经不在(超时清扫 / 取消 / 前一段数据已经出了终态):这一段什么都没写,
+// 也没有发终态——调用方别接着喂、干等终态(2026-12-24)。
+func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLast bool, progressCb func(proto.FileTransferProgress), completeCb func(proto.FileTransferComplete)) bool {
 	te.mu.Lock()
 	sess, ok := te.sessions[transferID]
 	te.mu.Unlock()
 	if !ok {
-		return
+		return false
 	}
 
 	// P0-D1:per-session 锁,串行化写文件+hash+计数
@@ -433,13 +457,13 @@ func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLa
 	// A7 修复:写入前检查累计大小不超限
 	if sess.total > 0 && sess.bytesDone+int64(len(data)) > sess.total*2 {
 		te.completeUpload(transferID, false, sess.bytesDone, "上传数据超过声明大小的 2 倍,拒绝", completeCb)
-		return
+		return true
 	}
 	// 写入文件 + C2 增量 hash
 	n, err := sess.file.Write(data)
 	if err != nil {
 		te.completeUpload(transferID, false, 0, "写文件失败: "+err.Error(), completeCb)
-		return
+		return true
 	}
 	if sess.hash != nil {
 		sess.hash.Write(data[:n]) // C2:流过即算,不再重读
@@ -467,21 +491,22 @@ func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLa
 		}
 		if hashHex == "" {
 			te.completeUpload(transferID, false, sess.bytesDone, "SHA256 计算失败", completeCb)
-			return
+			return true
 		}
 		// M8:双边校验——比对 Console 预算的摘要
 		if sess.expectedSHA256 != "" && hashHex != sess.expectedSHA256 {
 			os.Remove(partPath)
 			te.completeUpload(transferID, false, sess.bytesDone,
 				fmt.Sprintf("SHA256 校验失败: 期望 %s 实际 %s", shortHash(sess.expectedSHA256), shortHash(hashHex)), completeCb)
-			return
+			return true
 		}
 		if err := os.Rename(partPath, sess.path); err != nil {
 			te.completeUpload(transferID, false, sess.bytesDone, "重命名失败: "+err.Error(), completeCb)
-			return
+			return true
 		}
 		te.completeUpload(transferID, true, sess.bytesDone, hashHex, completeCb)
 	}
+	return true
 }
 
 // completeUpload 完成上传会话。失败时清理 .part 文件（M1 修复）。
@@ -545,12 +570,26 @@ func (te *TransferEngine) streamDownload(ctx context.Context, transferID string,
 	progressCb func(proto.FileTransferProgress), completeCb func(proto.FileTransferComplete)) {
 	te.mu.Lock()
 	sess, ok := te.sessions[transferID]
+	if ok {
+		sess.streaming = true // 空闲清扫不碰它:这条流自己会收尾(EOF / 写失败 / 取消)
+	}
 	te.mu.Unlock()
 	if !ok {
 		completeCb(proto.FileTransferComplete{TransferID: transferID, Success: false, Error: "会话不存在"})
 		return
 	}
-	defer sess.file.Close()
+	defer func() {
+		sess.file.Close()
+		te.mu.Lock()
+		sess.streaming = false
+		te.mu.Unlock()
+	}()
+	// 失败也当场撤会话(2026-12-24)。以前失败路径不撤:文件已关的死会话留在表里等空闲清扫,
+	// 期间同一个 ID 再 init 被拒。
+	fail := func(msg string) {
+		te.dropSession(transferID, sess)
+		completeCb(proto.FileTransferComplete{TransferID: transferID, Success: false, Error: msg, Bytes: sess.bytesDone})
+	}
 
 	// SHA256 增量
 	h := sha256.New()
@@ -568,9 +607,13 @@ func (te *TransferEngine) streamDownload(ctx context.Context, transferID string,
 			te.mu.Lock()
 			limiter := te.sendLimiter
 			te.mu.Unlock()
-			limiter.Wait(ctx, n) // P2-12:发送前节流,保护心跳 WS 的上行带宽
+			limiter.Wait(ctx, n)  // P2-12:发送前节流,保护心跳 WS 的上行带宽
+			if ctx.Err() != nil { // 取消了就别再往下发(限速等待会因取消提前返回)
+				fail("已取消: " + ctx.Err().Error())
+				return
+			}
 			if wErr := writeChunk(buf[:n]); wErr != nil {
-				completeCb(proto.FileTransferComplete{TransferID: transferID, Success: false, Error: "写失败: " + wErr.Error(), Bytes: sess.bytesDone})
+				fail("写失败: " + wErr.Error())
 				return
 			}
 			sess.bytesDone += int64(n)
@@ -589,26 +632,60 @@ func (te *TransferEngine) streamDownload(ctx context.Context, transferID string,
 			break
 		}
 		if err != nil {
-			completeCb(proto.FileTransferComplete{TransferID: transferID, Success: false, Error: "读文件失败: " + err.Error(), Bytes: sess.bytesDone})
+			fail("读文件失败: " + err.Error())
 			return
 		}
 	}
 
 	if finalize != nil {
 		if writeErr := finalize(); writeErr != nil {
-			completeCb(proto.FileTransferComplete{TransferID: transferID, Success: false, Error: "isLast 帧写失败: " + writeErr.Error(), Bytes: sess.bytesDone})
+			fail("isLast 帧写失败: " + writeErr.Error())
 			return
 		}
 	}
 
 	hash := hex.EncodeToString(h.Sum(nil))
-	te.mu.Lock()
-	delete(te.sessions, transferID)
-	te.mu.Unlock()
+	te.dropSession(transferID, sess)
 	completeCb(proto.FileTransferComplete{TransferID: transferID, Success: true, SHA256Actual: hash, Bytes: sess.bytesDone})
 	te.downloadBytes.Add(sess.bytesDone) // Q4:下载字节计数
 	te.downloadCount.Add(1)              // Q4:下载次数计数
 	log.Printf("[xfer] 下载完成 %s: %d bytes sha256=%s", transferID, sess.bytesDone, hash[:16])
+}
+
+// dropSession 撤掉一个会话,顺带放掉它占着的上传路径。表里已经不是它了(被取消过、ID 又被
+// 别人用上)就不动。
+func (te *TransferEngine) dropSession(transferID string, sess *transferSession) {
+	te.mu.Lock()
+	if te.sessions[transferID] == sess {
+		delete(te.sessions, transferID)
+		if sess.path != "" {
+			delete(te.pathInUse, sess.path)
+		}
+	}
+	te.mu.Unlock()
+}
+
+// Interrupt 客户端的数据流断了:放掉会话,留下已收到的 .part。
+// 收到的部分是完整文件的前缀,下一次 init 从这里续;「取消」(Cancel)才删 .part。
+func (te *TransferEngine) Interrupt(transferID string) {
+	te.mu.Lock()
+	sess, ok := te.sessions[transferID]
+	if ok {
+		delete(te.sessions, transferID)
+		if sess.path != "" {
+			delete(te.pathInUse, sess.path) // R1:释放 path 占用
+		}
+	}
+	te.mu.Unlock()
+	if !ok {
+		return
+	}
+	sess.mu.Lock() // 有一笔正在写的话等它写完
+	if sess.file != nil {
+		sess.file.Close()
+	}
+	sess.mu.Unlock()
+	log.Printf("[xfer] 中断 %s(已收到的部分留着续传)", transferID)
 }
 
 // Cancel 取消传输。
@@ -635,18 +712,29 @@ func (te *TransferEngine) Cancel(transferID string) {
 	log.Printf("[xfer] 取消 %s", transferID)
 }
 
-// CloseAll 关闭所有传输会话（连接断开时）。
+// CloseAll 关闭所有中继会话（连接断开时）。
+// 直连会话不在此列(2026-12-24):它们的数据走 xfer_listen、不经过这条连接。以前是一起关——
+// 控制通道重连一下,局域网里正在传的那一条跟着失败;它们占着的路径也一起被清空。
 func (te *TransferEngine) CloseAll() {
 	te.mu.Lock()
-	ids := make([]string, 0, len(te.sessions))
+	kept := make(map[string]*transferSession)
+	keptPaths := make(map[string]struct{})
+	var ids []string
 	for id, s := range te.sessions {
+		if s.direct {
+			kept[id] = s
+			if s.path != "" {
+				keptPaths[s.path] = struct{}{}
+			}
+			continue
+		}
 		if s.file != nil {
 			s.file.Close()
 		}
 		ids = append(ids, id)
 	}
-	te.sessions = make(map[string]*transferSession)
-	te.pathInUse = make(map[string]struct{}) // R1:清空占用标记
+	te.sessions = kept
+	te.pathInUse = keptPaths // R1:只清掉关掉的那些会话占的路径
 	te.mu.Unlock()
 	if len(ids) > 0 {
 		log.Printf("[xfer] 关闭 %d 个传输会话", len(ids))
@@ -656,10 +744,15 @@ func (te *TransferEngine) CloseAll() {
 // sweepIdleSessions 清理空闲超时的传输会话(Phase1 直连 begin 后 data 永不到达的
 // pathInUse 泄漏兜底:客户端崩溃/断网时 session 持 path 占用,后续同路径传输被
 // "路径被占用"永久拒绝)。活动会话每 500ms 刷新 lastProg,不受影响。
+// 正在发的下载也不受影响(2026-12-24):进度回调 500ms 才发一次,慢链路上两块之间可以隔很久,
+// 按上一次进度的时刻算会把它当空闲掐掉;这类会话自己会收尾。
 func (te *TransferEngine) sweepIdleSessions(threshold time.Duration) int {
 	te.mu.Lock()
 	var freed []string
 	for id, s := range te.sessions {
+		if s.streaming {
+			continue
+		}
 		if time.Since(s.lastProg) > threshold {
 			if s.file != nil {
 				s.file.Close()
@@ -678,21 +771,35 @@ func (te *TransferEngine) sweepIdleSessions(threshold time.Duration) int {
 	return len(freed)
 }
 
-// SweepOrphanPartsLoop 周期扫描 workspace,删除孤儿分片(S3:防磁盘泄漏)。
-// CLI 分片上传崩溃/网络断时,.ftpartNN 残留无清理,长期堆积占满磁盘。
-// 策略:mtime > 2 小时 且 path 不在 pathInUse 中(非活跃传输)的 *.ftpart* 删除。
+// 清扫的节奏(测试里调短)。
+var (
+	orphanSweepEvery = 30 * time.Minute // 孤儿分片:每 30 分钟扫一轮
+	idleSweepEvery   = 30 * time.Second // 空闲会话:每 30 秒扫一轮
+	idleSessionAfter = 2 * time.Minute  // 会话多久没有进展算空闲
+	orphanPartAge    = 2 * time.Hour    // 分片文件多久没人动算孤儿
+)
+
+// SweepOrphanPartsLoop 进程级的两样周期清扫:
+//   - 孤儿分片(S3:防磁盘泄漏)——CLI 分片上传崩溃/网络断时,.ftpartNN 残留无清理,长期堆积占满磁盘。
+//     策略:mtime > 2 小时 且 path 不在 pathInUse 中(非活跃传输)的 *.ftpart* 删除。
+//   - 空闲会话——各自按自己的节奏跑(2026-12-24)。以前空闲清扫挂在 30 分钟一轮的孤儿分片扫描上,
+//     阈值写着 2 分钟,实际要等 30 ~ 60 分钟:直连 begin 之后客户端崩了,它占着的上传路径
+//     这段时间里一直拒掉同一文件的后续上传。
 func (te *TransferEngine) SweepOrphanPartsLoop(ctx context.Context) {
-	interval := 30 * time.Minute
-	threshold := 2 * time.Hour
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	orphanTicker := time.NewTicker(orphanSweepEvery)
+	idleTicker := time.NewTicker(idleSweepEvery)
+	defer func() {
+		orphanTicker.Stop()
+		idleTicker.Stop()
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			te.sweepOrphanParts(threshold)
-			te.sweepIdleSessions(2 * time.Minute) // Phase1:悬空会话兜底
+		case <-orphanTicker.C:
+			te.sweepOrphanParts(orphanPartAge)
+		case <-idleTicker.C:
+			te.sweepIdleSessions(idleSessionAfter)
 		}
 	}
 }
