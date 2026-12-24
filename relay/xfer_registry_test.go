@@ -53,7 +53,21 @@ type holdingAgent struct {
 	holdReady       chan struct{}
 	holdTunnelReady chan struct{}
 	holdComplete    chan struct{}
-	closed          []string // Relay 让它关掉的 tunnel_id
+	closed          []string                 // Relay 让它关掉的 tunnel_id
+	refuse          *proto.FileTransferReady // 设了之后的传输 init 一律回这份 ready(拒绝场景;TransferID 按实际的填)
+}
+
+// setRefuse 之后的传输 init 不回「接受」,回这份 ready——考「Agent 拒绝时 Relay 回什么状态码」。
+func (h *holdingAgent) setRefuse(r proto.FileTransferReady) {
+	h.mu.Lock()
+	h.refuse = &r
+	h.mu.Unlock()
+}
+
+func (h *holdingAgent) currentRefuse() *proto.FileTransferReady {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.refuse
 }
 
 // closedTunnels Relay 到目前为止让 Agent 关掉的 tunnel_id。
@@ -172,6 +186,13 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 						continue
 					}
 					h.inits <- init.TransferID
+					if refused := h.currentRefuse(); refused != nil {
+						ready := *refused
+						ready.TransferID = init.TransferID
+						readyEnv, _ := proto.NewEnvelope(proto.TypeFileTransferReady, agentID, "relay", ready)
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(readyEnv))
+						break
+					}
 					sendReady := func(id string) {
 						readyEnv, _ := proto.NewEnvelope(proto.TypeFileTransferReady, agentID, "relay", proto.FileTransferReady{TransferID: id, Accepted: true})
 						_ = conn.Write(ctx, websocket.MessageText, mustJSON(readyEnv))

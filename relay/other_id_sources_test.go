@@ -249,8 +249,10 @@ func TestOtherRelayIDsGoThroughUniqueNano(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("假 Agent 拒绝后应 403,实际 %d", resp.StatusCode)
+		// 假 Agent 的拒绝原因是一句「fake」,不是策略拦截:2026-12-24 起状态码按拒绝的种类来,这种记 500。
+		// 这里只关心请求被拒、init 带着 Relay 生成的 ID 到了 Agent。
+		if resp.StatusCode < 400 {
+			t.Fatalf("假 Agent 拒绝后应回一个拒绝状态码,实际 %d", resp.StatusCode)
 		}
 		nanoOf(t, "上传的 transfer_id", "xfer-", a.waitInits(t, 1)[0])
 	})
@@ -263,8 +265,8 @@ func TestOtherRelayIDsGoThroughUniqueNano(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("假 Agent 拒绝后应 403,实际 %d", resp.StatusCode)
+		if resp.StatusCode < 400 { // 同上:原因不是策略拦截,状态码不再是 403
+			t.Fatalf("假 Agent 拒绝后应回一个拒绝状态码,实际 %d", resp.StatusCode)
 		}
 		nanoOf(t, "下载的 transfer_id", "xfer-", a.waitInits(t, 1)[0])
 	})

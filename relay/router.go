@@ -1734,7 +1734,8 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if !ready.Accepted {
-			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
+			// 状态码按拒绝的种类来(2026-12-24):只有策略拦截才是 403——CLI 把 403 当成「策略拦截」的终态退出码。
+			writeJSON(w, proto.RefusalHTTPStatus(ready.Refuse, ready.Reason), errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
 			return
 		}
 		// A6 修复:续传偏移——丢弃 HTTP body 前 N 字节
@@ -1948,7 +1949,8 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 			return
 		}
 		if !ready.Accepted {
-			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
+			// 状态码按拒绝的种类来(2026-12-24):只有策略拦截才是 403——CLI 把 403 当成「策略拦截」的终态退出码。
+			writeJSON(w, proto.RefusalHTTPStatus(ready.Refuse, ready.Reason), errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
 			return
 		}
 	case <-time.After(30 * time.Second): // S5:10s→30s

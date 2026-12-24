@@ -13,6 +13,7 @@ package proto
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -430,6 +431,53 @@ type FileTransferReady struct {
 	ResumeOffset int64  `json:"resume_offset"`  // 已落盘字节数，发送方 Seek 到此偏移
 	Size         int64  `json:"size,omitempty"` // download 时 Agent 回填
 	Reason       string `json:"reason,omitempty"`
+	// Refuse 拒绝的种类(Accepted=false 时才有;2026-12-24)。Relay 与 Agent 的直连监听按它定 HTTP
+	// 状态码,CLI 按状态码定退出码。以前除了策略拦截,文件不存在 / 路径被占用 / 打开失败也都被
+	// 报成「策略拦截」的专用退出码。不带的旧 Agent 按原因里的固定说法认(见 RefusalHTTPStatus)。
+	Refuse string `json:"refuse,omitempty"`
+}
+
+// 传输被拒绝的种类。
+const (
+	RefusePolicy   = "policy"    // 路径策略拒绝——终态,换个路径或改策略
+	RefuseBusy     = "busy"      // 同一个路径 / ID 上还有别的传输,等一会儿再试
+	RefuseNotFound = "not_found" // 要下载的文件不存在
+	RefuseIO       = "io"        // Agent 那头打开 / 读写文件失败
+	RefuseInvalid  = "invalid"   // 请求本身不对(偏移越界之类)
+)
+
+// RefusalHTTPStatus 把拒绝的种类翻成 HTTP 状态码(Relay 的上传 / 下载与 Agent 的直连 begin 共用)。
+// 种类是 Agent 自报的字符串,这里只拿它在固定的几张表里挑一个状态码。
+// 旧 Agent 不带种类:按原因里的固定说法认;认不出的按 I/O 失败算——只有带「路径策略拒绝」的才是策略拦截。
+func RefusalHTTPStatus(refuse, reason string) int {
+	switch refuse {
+	case RefusePolicy:
+		return 403
+	case RefuseBusy:
+		return 409
+	case RefuseNotFound:
+		return 404
+	case RefuseIO:
+		return 500
+	case RefuseInvalid:
+		return 400
+	}
+	for _, prefix := range []string{"路径策略拒绝", "该路径正在被另一个传输占用", "传输 ID 已在进行中", "文件不存在"} {
+		if strings.HasPrefix(reason, prefix) {
+			switch prefix {
+			case "路径策略拒绝":
+				return 403
+			case "文件不存在":
+				return 404
+			default:
+				return 409
+			}
+		}
+	}
+	if strings.HasPrefix(reason, "offset ") {
+		return 400
+	}
+	return 500
 }
 
 // FileTransferProgress 传输进度。

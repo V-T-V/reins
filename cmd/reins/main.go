@@ -1042,8 +1042,8 @@ func fileUpload(cfg config, args []string) error {
 		switch {
 		case err == nil:
 			return nil
-		case isExitBlocked(err):
-			return err // 路径策略拒绝是终态:中继路径同样会被 Agent 拒,直接上报
+		case isExitFinalRefusal(err):
+			return err // 策略拦截 / 文件不存在是终态:中继路径同样会被 Agent 拒,直接上报
 		case !errors.Is(err, errDirectUnavailable):
 			fmt.Fprintf(os.Stderr, "⚠️  直连上传失败(%v),回落中继路径\n", err)
 		}
@@ -1200,6 +1200,8 @@ func fileDownload(cfg config, args []string) error {
 	if !noDirectMode && !directDisabled.Load() && localPath != "-" {
 		if err := tryDirectDownloadFile(cfg, agentID, remotePath, localPath); err == nil {
 			return nil
+		} else if isExitFinalRefusal(err) {
+			return err // 策略拦截 / 文件不存在是终态:中继路径同样会被 Agent 拒,直接上报(上传方向一直如此)
 		} else if !errors.Is(err, errDirectUnavailable) {
 			fmt.Fprintf(os.Stderr, "⚠️  直连下载失败(%v),回落中继路径\n", err)
 		}

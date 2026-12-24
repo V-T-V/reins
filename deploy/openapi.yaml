@@ -259,9 +259,10 @@ paths:
                   status: { type: string }
         "202": { description: 数据已发完,Agent 的收尾校验 5 分钟内没有回传(status=uploaded_pending_verification) }
         "400": { description: "agent_id / path 缺失,或 sha256 不是 64 位十六进制" }
+        "403": { description: "Agent 的路径策略拒绝(换路径或改策略;原样重试无用。2026-12-24 起只有策略拒绝才是 403,此前 Agent 的任何拒绝都是 403)" }
         "404": { description: Agent 不在线 }
-        "409": { description: "transfer_id 已在进行中(同一个 ID 的上传 / 下载 / 隧道还没结束;2026-12-23 起,此前照常受理并顶掉先到的通道)" }
-        "500": { description: Agent 校验失败(大小或摘要不符,目标端的 .part 已删除) }
+        "409": { description: "transfer_id 已在进行中(同一个 ID 的上传 / 下载 / 隧道还没结束;2026-12-23 起,此前照常受理并顶掉先到的通道),或同一个目标路径上还有别的传输(Agent 回「占用」,稍后重试)" }
+        "500": { description: "Agent 校验失败(大小或摘要不符,目标端的 .part 已删除),或 Agent 那头打不开目标文件(目录不存在 / 没有权限)" }
         "502": { description: "Agent 在回 ready 或校验结果之前断线(数据已全部发出时响应里带已发字节数,是否写入成功未知),或 init / 数据帧发不出去" }
 
   /api/transfer/download:
@@ -285,9 +286,11 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
-        "403": { description: Agent 拒绝(文件不存在 / 路径策略不通过) }
-        "404": { description: Agent 不在线 }
-        "409": { description: "transfer_id 已在进行中(2026-12-23 起,此前照常受理并顶掉先到的通道)" }
+        "400": { description: offset / limit 越界,没有可读的数据 }
+        "403": { description: "Agent 的路径策略拒绝(2026-12-24 起:只有策略拒绝才是 403,此前文件不存在 / 路径被占用也回 403)" }
+        "404": { description: "Agent 不在线,或要下载的文件不存在(2026-12-24 起文件不存在按 404 回)" }
+        "409": { description: "transfer_id 已在进行中(2026-12-23 起,此前照常受理并顶掉先到的通道),或同一个路径上还有别的传输(Agent 回「占用」,稍后重试)" }
+        "500": { description: Agent 那头读文件信息 / 打开文件失败(没有权限之类;文件不存在按 404 回) }
         "502": { description: "Agent 在回 ready 之前断线,或 init 发不出去 / Agent 不支持分片下载" }
         "504": { description: 等待 Agent ready 超时(30 秒)
 

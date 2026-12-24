@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -223,9 +224,8 @@ func (te *TransferEngine) HandleInit(init proto.FileTransferInit) proto.FileTran
 	te.mu.Lock()
 	if _, live := te.sessions[init.TransferID]; live {
 		te.mu.Unlock()
-		ready.Reason = "传输 ID 已在进行中"
 		log.Printf("[xfer] 拒绝重复的 transferID %s", init.TransferID)
-		return ready
+		return refused(&ready, proto.RefuseBusy, "传输 ID 已在进行中")
 	}
 	te.sessions[init.TransferID] = placeholder
 	te.mu.Unlock()
@@ -240,14 +240,22 @@ func (te *TransferEngine) HandleInit(init proto.FileTransferInit) proto.FileTran
 	return ready
 }
 
+// refused 填一条拒绝:原因给人看,种类给 Relay 与直连监听定 HTTP 状态码(2026-12-24)。
+// 以前只有原因,那两头一律按 403 回——CLI 把 403 当成「策略拦截」的终态退出码。
+func refused(ready *proto.FileTransferReady, kind, reason string) proto.FileTransferReady {
+	ready.Accepted = false
+	ready.Reason = reason
+	ready.Refuse = kind
+	return *ready
+}
+
 // handleInitClaimed 占住 transferID 之后的准备动作:路径策略、续传、打开文件、登记会话。
 // 建成的会话覆盖 HandleInit 放进去的占位;没建成的由 HandleInit 收尾时撤掉占位。
 func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready proto.FileTransferReady) proto.FileTransferReady {
 	// B3 修复：路径穿越校验（upload 和 download 都校验）
 	if te.policy != nil && te.policy.check != nil {
 		if err := te.policy.check(init.Path); err != nil {
-			ready.Reason = "路径策略拒绝: " + err.Error()
-			return ready
+			return refused(&ready, proto.RefusePolicy, "路径策略拒绝: "+err.Error())
 		}
 	}
 
@@ -259,9 +267,8 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		te.mu.Lock()
 		if _, inUse := te.pathInUse[init.Path]; inUse {
 			te.mu.Unlock()
-			ready.Reason = "该路径正在被另一个传输占用,请稍后重试"
 			log.Printf("[xfer] 拒绝并发同 path %s(被占用)", init.Path)
-			return ready
+			return refused(&ready, proto.RefuseBusy, "该路径正在被另一个传输占用,请稍后重试")
 		}
 		te.pathInUse[init.Path] = struct{}{}
 		te.mu.Unlock()
@@ -305,8 +312,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			te.releasePath(init.Path)
-			ready.Reason = "打开文件失败: " + err.Error()
-			return ready
+			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error())
 		}
 		// P0-D2 修复:续传时重算已有 .part 前 resumeOffset 字节的 hash
 		// 旧实现新建 hash 是空的,只算续传后追加部分 → SHA256 必然校验失败。
@@ -321,8 +327,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 				f, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 				if err != nil {
 					te.releasePath(init.Path)
-					ready.Reason = "重置续传文件失败: " + err.Error()
-					return ready
+					return refused(&ready, proto.RefuseIO, "重置续传文件失败: "+err.Error())
 				}
 				h = sha256.New()
 				resumeOffset = 0
@@ -344,19 +349,20 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// 下载：打开源文件
 		info, err := os.Stat(init.Path)
 		if err != nil {
-			ready.Reason = "文件不存在: " + err.Error()
-			return ready
+			if errors.Is(err, os.ErrNotExist) {
+				return refused(&ready, proto.RefuseNotFound, "文件不存在: "+err.Error())
+			}
+			return refused(&ready, proto.RefuseIO, "读取文件信息失败: "+err.Error())
 		}
 		// R5+Q5:offset 边界检查。
 		// offset 超过文件大小直接拒绝(用 >= 而非 >,offset==size 是空下载,静默成功易误导)。
 		if init.Offset > 0 && init.Offset >= info.Size() {
-			ready.Reason = fmt.Sprintf("offset %d 超过或等于文件大小 %d(无数据可读)", init.Offset, info.Size())
-			return ready
+			return refused(&ready, proto.RefuseInvalid,
+				fmt.Sprintf("offset %d 超过或等于文件大小 %d(无数据可读)", init.Offset, info.Size()))
 		}
 		f, err := os.Open(init.Path)
 		if err != nil {
-			ready.Reason = "打开文件失败: " + err.Error()
-			return ready
+			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error())
 		}
 		// O3+R5:分片下载支持 + limit 收敛。
 		// - Offset > 0 时 Seek 到指定偏移开始读
@@ -374,9 +380,8 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 				// Q5:收敛到 0 说明 offset 已在文件末尾,拒绝而非静默返回空数据
 				if limit == 0 {
 					f.Close()
-					ready.Reason = fmt.Sprintf("offset %d + limit %d 越界(文件大小 %d),无可读数据",
-						init.Offset, init.Size, info.Size())
-					return ready
+					return refused(&ready, proto.RefuseInvalid,
+						fmt.Sprintf("offset %d + limit %d 越界(文件大小 %d),无可读数据", init.Offset, init.Size, info.Size()))
 				}
 				log.Printf("[xfer] limit 收敛 %s: offset=%d + limit=%d > size=%d → limit=%d",
 					init.TransferID, init.Offset, init.Size, info.Size(), limit)
@@ -385,8 +390,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		if init.Offset > 0 {
 			if _, err := f.Seek(init.Offset, 0); err != nil {
 				f.Close()
-				ready.Reason = "Seek 失败: " + err.Error()
-				return ready
+				return refused(&ready, proto.RefuseIO, "Seek 失败: "+err.Error())
 			}
 		}
 		te.mu.Lock()
