@@ -53,6 +53,7 @@ type holdingAgent struct {
 	holdReady       chan struct{}
 	holdTunnelReady chan struct{}
 	holdComplete    chan struct{}
+	dropAfterData   chan struct{}            // 下载的数据帧发完之后等它关闭,然后断线、不发 isLast(见 setDropAfterData)
 	closed          []string                 // Relay 让它关掉的 tunnel_id
 	refuse          *proto.FileTransferReady // 设了之后的传输 init 一律回这份 ready(拒绝场景;TransferID 按实际的填)
 	// streamDownloads 下载的数据连发不停(见 setStreamDownloads)。
@@ -86,6 +87,15 @@ func (h *holdingAgent) streamDownload(id string, payload []byte, stop <-chan str
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
+}
+
+// setDropAfterData 之后的下载:数据帧发完之后不发 isLast,等返回的通道关闭就断线——考「Agent 在下载途中断线」。
+func (h *holdingAgent) setDropAfterData() chan struct{} {
+	return h.setGate(&h.dropAfterData)
+}
+
+func (h *holdingAgent) dropGate() chan struct{} {
+	return h.gateOf(&h.dropAfterData)
 }
 
 // setRefuse 之后的传输 init 不回「接受」,回这份 ready——考「Agent 拒绝时 Relay 回什么状态码」。
@@ -175,6 +185,12 @@ func (h *holdingAgent) gateOf(slot *chan struct{}) chan struct{} {
 
 func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, payload, first, early []byte) *holdingAgent {
 	t.Helper()
+	return startHoldingAgentWith(t, srv, agentID, []string{"file", "tunnel"}, payload, first, early)
+}
+
+// startHoldingAgentWith 同上,能力清单由用例给(分片下载要 xfer_offset)。
+func startHoldingAgentWith(t *testing.T, srv *httptest.Server, agentID string, capabilities []string, payload, first, early []byte) *holdingAgent {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL+"/agent", "http://", "ws://", 1), nil) //nolint:bodyclose // 成功时 resp.Body 为 nil
@@ -184,7 +200,7 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 	t.Cleanup(func() { conn.CloseNow() })
 	conn.SetReadLimit(1 << 20)
 	regEnv, _ := proto.NewEnvelope(proto.TypeRegister, agentID, "relay", proto.Register{
-		AgentID: agentID, Hostname: "holding-host", OS: "linux/amd64", Capabilities: []string{"file", "tunnel"},
+		AgentID: agentID, Hostname: "holding-host", OS: "linux/amd64", Capabilities: capabilities,
 	})
 	if err := conn.Write(ctx, websocket.MessageText, mustJSON(regEnv)); err != nil {
 		t.Fatal(err)
@@ -224,8 +240,13 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 						_ = conn.Write(ctx, websocket.MessageText, mustJSON(readyEnv))
 						break
 					}
+					// 下载方向的 ready 带上文件大小(真 Agent 报的是整个文件的大小;这里就是 payload 的长度)
+					readySize := int64(0)
+					if init.Direction == "download" {
+						readySize = int64(len(h.payload))
+					}
 					sendReady := func(id string) {
-						readyEnv, _ := proto.NewEnvelope(proto.TypeFileTransferReady, agentID, "relay", proto.FileTransferReady{TransferID: id, Accepted: true})
+						readyEnv, _ := proto.NewEnvelope(proto.TypeFileTransferReady, agentID, "relay", proto.FileTransferReady{TransferID: id, Accepted: true, Size: readySize})
 						_ = conn.Write(ctx, websocket.MessageText, mustJSON(readyEnv))
 					}
 					if gate := h.readyGate(); gate != nil {
@@ -248,6 +269,11 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 								return
 							}
 							_ = conn.Write(ctx, websocket.MessageBinary, proto.BuildBinaryFrame(id, false, h.payload))
+							if gate := h.dropGate(); gate != nil {
+								<-gate
+								conn.CloseNow() // 断线,而且没有发 isLast
+								return
+							}
 							_ = conn.Write(ctx, websocket.MessageBinary, proto.BuildBinaryFrame(id, true, nil))
 						}(init.TransferID)
 					}
