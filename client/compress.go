@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -105,8 +106,15 @@ func (s *FileService) DownloadContext(ctx context.Context, agentID, remotePath s
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("下载被拒: %w", statusError("POST", "/api/transfer/download", resp))
 	}
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	if written, err := io.Copy(w, resp.Body); err != nil {
 		return fmt.Errorf("下载中断: %w", err)
+	} else if v := resp.Header.Get("X-Xfer-Size"); v != "" {
+		// 长度对账(2026-12-25):Relay 在整文件下载的应答头里带文件大小。应答正常收尾了、字节却不够的事是有的——
+		// Agent 断线之后 Relay 掐断连接(上面那一支报「下载中断」),中间的代理可能把掐断「理顺」成正常收尾。
+		// 这里是第二道;老 Relay 没有这个头,没法对。
+		if want, perr := strconv.ParseInt(v, 10, 64); perr == nil && want >= 0 && written != want {
+			return fmt.Errorf("下载不完整: 收到 %d 字节,应为 %d", written, want)
+		}
 	}
 	return nil
 }

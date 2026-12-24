@@ -1940,9 +1940,12 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	}
 
 	// D9 修复：等待 Agent ready（检查文件是否存在、路径策略是否通过）
+	// ready 留到 select 之外用:下面的应答头要带它报的文件大小。
+	var ready *proto.FileTransferReady
+	var readyOK bool
 	select {
-	case ready, ok := <-readyCh:
-		if !ok || ready == nil {
+	case ready, readyOK = <-readyCh:
+		if !readyOK || ready == nil {
 			// Agent 在回 ready 之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
 			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF)
 			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待 ready")))
@@ -1958,6 +1961,11 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 		return
 	}
 
+	// 整文件下载的应答头带文件大小:客户端据此对长度(2026-12-25)。分片下载(offset / limit)的应答只是文件的
+	// 一段,不带。
+	if init.Offset == 0 && init.Size == 0 && ready.Size > 0 {
+		w.Header().Set("X-Xfer-Size", strconv.FormatInt(ready.Size, 10))
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(path)))
 	w.WriteHeader(http.StatusOK)
@@ -2033,6 +2041,12 @@ done:
 		notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		conn.writeJSON(notifyCtx, cancelEnv)
 		notifyCancel()
+	}
+	// 没传完的应答不能正常收尾(2026-12-25)。收尾了,客户端看到的就是「读完了」:整文件下载(不超过 50MB 的
+	// 文件走的正是这条路)把半截文件落盘、报成功——修前这里照常 return,应答正常收尾。掐断连接,客户端读到的是错误。
+	// 已经写给客户端的字节收不回来,所以上面的 X-Xfer-Size 是第二道(中间的代理可能把掐断「理顺」成正常收尾)。
+	if !complete {
+		panic(http.ErrAbortHandler)
 	}
 }
 

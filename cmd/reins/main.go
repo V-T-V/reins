@@ -1183,6 +1183,7 @@ func fileDownload(cfg config, args []string) error {
 	}
 
 	// O3:管道模式(stdout)不分片(无法切片写 stdout);非管道大文件走分片
+	knownSize := int64(-1) // 探到的远端文件大小:整文件下载拿它对长度(没探到、管道模式是 -1)
 	if localPath != "-" {
 		// 先查远端文件大小(按 Agent 平台选方言)。查不到不等于文件不存在——相对路径靠目标机上的
 		// workspace 探测,探不到时也算没查到——所以照旧走整文件下载,由 Agent 那头给出真实结果;
@@ -1193,6 +1194,8 @@ func fileDownload(cfg config, args []string) error {
 			fmt.Fprintf(os.Stderr, "⚠️  远端没查到 %s(相对路径按 Agent 的 workspace 探测,探不到时也算没查到),不分片、按整文件下载\n", remotePath)
 		} else if err != nil {
 			fmt.Fprintf(os.Stderr, "⚠️  查询远端文件大小失败(%v),不分片、按整文件下载\n", err)
+		} else {
+			knownSize = sz
 		}
 	}
 
@@ -1214,7 +1217,12 @@ func fileDownload(cfg config, args []string) error {
 	q.Set("transfer_id", transferID)
 	u := cfg.relay + "/api/transfer/download?" + q.Encode()
 
-	fmt.Printf("下载 %s:%s → %s\n", agentID, remotePath, localPath)
+	// 管道模式下 stdout 只有文件的内容:这一行走 stderr(修前走 stdout,数据流前面多一行文字——2026-12-25)
+	if localPath == "-" {
+		fmt.Fprintf(os.Stderr, "下载 %s:%s → stdout\n", agentID, remotePath)
+	} else {
+		fmt.Printf("下载 %s:%s → %s\n", agentID, remotePath, localPath)
+	}
 
 	req, err := http.NewRequest("POST", u, nil)
 	if err != nil {
@@ -1246,38 +1254,61 @@ func fileDownload(cfg config, args []string) error {
 		return fmt.Errorf("下载失败: %s", errMsg)
 	}
 
-	// A7:管道模式或普通模式选 writer
-	var out io.Writer
-	pipeMode := localPath == "-"
-	if pipeMode {
-		out = os.Stdout
-		fmt.Fprintln(os.Stderr, "(写入 stdout)")
-	} else {
-		if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
-			return fmt.Errorf("创建目录失败: %w", err)
+	// 长度对账(2026-12-25):应答正常收尾了、字节却不够的事是有的——Agent 断线、被中间的代理掐断。
+	// Relay 没传完不让应答正常收尾(同日),应答头里还带文件大小 X-Xfer-Size;老 Relay 没有这个头,退而用前面
+	// 探到的大小;都没有(管道模式 + 老 Relay)就没法对。修前这条路只看「读的时候没报错」——半截文件落盘、
+	// 打「下载完成」、退出码 0(分片下载逐片对长度、直连下载 2026-12-24 起对长度,只有这条路漏着)。
+	wantSize := knownSize
+	if v := resp.Header.Get("X-Xfer-Size"); v != "" {
+		if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n >= 0 {
+			wantSize = n
 		}
-		f, err := os.Create(localPath)
-		if err != nil {
-			return fmt.Errorf("创建文件失败: %w", err)
-		}
-		defer f.Close()
-		out = f
 	}
 
-	totalSize := resp.ContentLength // 可能 -1(流式)
-	// P0-P1 修复:管道模式禁止 progressWriter(会污染 stdout 数据流)
+	// A7:管道模式或普通模式选 writer
+	pipeMode := localPath == "-"
 	if pipeMode {
-		written, err := io.Copy(out, resp.Body)
+		// 已经写出去的收不回来:长度不对时退出码说明没下完,别让下游把这半截当成整个文件
+		written, err := io.Copy(os.Stdout, resp.Body)
 		if err != nil {
 			return fmt.Errorf("写入 stdout 失败: %w", err)
+		}
+		if wantSize >= 0 && written != wantSize {
+			return fmt.Errorf("下载不完整: 收到 %s,应为 %s(已写出的部分留在 stdout 里)", formatSize(written), formatSize(wantSize))
 		}
 		fmt.Fprintf(os.Stderr, "✅ 下载完成: %s\n", formatSize(written))
 		return nil
 	}
-	pw := &progressWriter{w: out, total: totalSize, label: "下载"}
+
+	// 先写 <目标>.dlpart,下完了改名顶替目标文件:下不完的时候目标位置原来的文件不动
+	// (修前一开始就 os.Create 目标文件——原来的好文件先被截了,下载再失败就什么也不剩)。
+	// 与直连下载同一个临时名(两条路径不会同时写它)。
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		return fmt.Errorf("创建目录失败: %w", err)
+	}
+	partPath := localPath + ".dlpart"
+	f, err := os.Create(partPath)
+	if err != nil {
+		return fmt.Errorf("创建文件失败: %w", err)
+	}
+	discard := func() { f.Close(); os.Remove(partPath) }
+	pw := &progressWriter{w: f, total: resp.ContentLength, label: "下载"} // ContentLength 可能 -1(流式)
 	written, err := io.Copy(pw, resp.Body)
 	if err != nil {
+		discard()
 		return fmt.Errorf("写入文件失败: %w", err)
+	}
+	if wantSize >= 0 && written != wantSize {
+		discard()
+		return fmt.Errorf("下载不完整: 收到 %s,应为 %s", formatSize(written), formatSize(wantSize))
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(partPath)
+		return fmt.Errorf("写入文件失败: %w", err)
+	}
+	if err := os.Rename(partPath, localPath); err != nil {
+		os.Remove(partPath)
+		return fmt.Errorf("落盘失败: %w", err)
 	}
 	if !syncQuiet.Load() {
 		pw.finish()

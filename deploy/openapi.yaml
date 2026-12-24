@@ -282,7 +282,11 @@ paths:
           schema: { type: string, description: 调用方不给时 Relay 生成 }
       responses:
         "200":
-          description: 文件流
+          description: 文件流。没传完时(Agent 断线 / 传输被取消)Relay 不让应答正常收尾——连接被掐断,客户端读到的是错误而不是正常的 EOF(2026-12-25 起;此前应答正常收尾,半截文件看上去和传完一样)
+          headers:
+            X-Xfer-Size:
+              description: 整文件下载(不带 offset / limit)时是文件的大小,客户端据此对长度;分片下载不带(应答只是文件的一段)。2026-12-25 起
+              schema: { type: integer, format: int64 }
           content:
             application/octet-stream:
               schema: { type: string, format: binary }

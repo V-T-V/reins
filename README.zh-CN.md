@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1134-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1142-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -506,6 +506,7 @@ reins dag list
 | 失败即停 | 某一片重试耗尽就整次报错:这一片的错原样上报,后面的片不再传、不下发合并,也不为最后一次失败再等一个退避;Agent 明确拒绝(路径被策略拦截 / 要下载的文件不存在)时不重试、直连那头拒绝了也不再问中继,退出码 5 / 4(与整文件传输一致) |
 | 已满快路径 | `.part` 已满时直接 rename + complete,不等 sender 跳字节 |
 | 孤儿分片 sweep | Agent 每 30 分钟清一次 2 小时没有新分片开始的残留分片——同一次上传还在进行的不算;只认分片的命名与 Agent 自己写的 `.part`,用户自己的文件不碰 |
+| 整文件下载的完整性 | 不超过 50MB 的文件(以及查不到远端大小的下载)走整文件下载:Relay 没传完不让应答正常收尾(客户端读到的是错误,不是「读完了」),应答头带 `X-Xfer-Size`;CLI 先写 `<目标>.dlpart`、长度对上才改名顶替目标文件——下不完时原来的文件不动;管道模式(`<local>` 写 `-`)的 stdout 里只有文件内容 |
 | 死连接 watchdog | 半开连接(NAT 超时)2×心跳无收包则强制重连,秒级恢复 |
 | 能力协商 | 分片下载需 Agent `xfer_offset` 能力,旧 Agent 显式拒绝 |
 
@@ -519,6 +520,9 @@ reins file upload -a <agent> --concurrency 8 --chunk-size 20M --chunk-retry 5 <l
 # 下载(大文件自动分片)
 reins file download -a <agent> <remote> <local>
 reins file download -a <agent> --concurrency 8 <remote> <local>
+
+# 下载到 stdout(管道;stdout 里只有文件内容,提示走 stderr,没下完退出码非 0)
+reins file download -a <agent> <remote> - > local.bin
 ```
 
 | flag | 默认 | 说明 |
@@ -653,12 +657,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 379 |
-| 代码行 | 40,500+(非测试 .go,`wc -l`,2026-12-24 实测) |
+| Go 文件 | 381 |
+| 代码行 | 40,500+(非测试 .go,`wc -l`,2026-12-25 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1134(`^func Test` 全仓口径,2026-12-24) |
+| 测试用例 | 1142(`^func Test` 全仓口径,2026-12-25) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
