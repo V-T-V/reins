@@ -271,7 +271,9 @@ func TestOwnedTempRecordIsDroppedByTheFastPath(t *testing.T) {
 	te.mu.Lock()
 	te.noteLocked(&te.ownedTemp, target+".part")
 	te.mu.Unlock()
-	ready := te.HandleInit(proto.FileTransferInit{TransferID: "x-fast", Direction: "upload", Path: target, Size: 5})
+	// 带上期望摘要:不带摘要的上传不认磁盘上的 .part(第五轮第十七批),走不到快路径
+	ready := te.HandleInit(proto.FileTransferInit{TransferID: "x-fast", Direction: "upload", Path: target, Size: 5,
+		SHA256: computeTestSHA256(t, []byte("hello"))})
 	if !ready.Accepted || !strings.HasPrefix(ready.Reason, "ALREADY_COMPLETE:") {
 		t.Fatalf(".part 已满应走快路径直接完成,实际: accepted=%v reason=%q", ready.Accepted, ready.Reason)
 	}
