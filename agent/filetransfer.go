@@ -295,6 +295,17 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		var resumeOffset int64 = 0
 		if info, err := os.Stat(partPath); err == nil {
 			resumeOffset = info.Size()
+		}
+
+		// 不带期望摘要的上传(网页控制台、CLI 的管道上传、SDK 的流式上传)没法核对已有的 .part 是不是这次的内容
+		// (2026-12-25)。修前照样接着传:同一路径上一次传的是别的文件,这次的内容接在它后面——装上去的是拼接错的
+		// 文件;与声明等大的走下面的已满快路径——旧文件整个被当成品;两种都报成功。这种上传不续传:半成品丢掉,从头收。
+		if resumeOffset > 0 && init.SHA256 == "" {
+			log.Printf("[xfer] 丢弃无法核对的 .part %s(%d 字节):这次上传没带期望摘要,不能续传", partPath, resumeOffset)
+			os.Remove(partPath)
+			resumeOffset = 0
+		}
+		if resumeOffset > 0 {
 			log.Printf("[xfer] 续传 %s: 从 offset=%d 继续", init.TransferID, resumeOffset)
 		}
 

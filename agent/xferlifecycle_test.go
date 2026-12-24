@@ -529,7 +529,11 @@ func TestRelayAbortKeepsTheReceivedPart(t *testing.T) {
 	if err != nil || info.Size() != 10 {
 		t.Fatalf("带 keep_partial 的取消应留下已收到的 10 字节: info=%v err=%v(删了的话重传只能从头来)", info, err)
 	}
-	ready := transfers.HandleInit(proto.FileTransferInit{TransferID: "ra-2", Direction: "upload", Path: up, Size: 1000})
+	// 带期望摘要的重传(CLI 的重试、拿可定位 reader 的 SDK)从断点续。不带摘要的重传不接着传
+	// (没法核对已有的半截是不是这次的内容,2026-12-25;见 filetransfer_hashless_test.go)。
+	content := append([]byte("0123456789"), bytes.Repeat([]byte("z"), 990)...)
+	ready := transfers.HandleInit(proto.FileTransferInit{TransferID: "ra-2", Direction: "upload", Path: up, Size: 1000,
+		SHA256: computeTestSHA256(t, content)})
 	if !ready.Accepted || ready.ResumeOffset != 10 {
 		t.Fatalf("路径应放掉、下一次从断点续: accepted=%v resume=%d %s", ready.Accepted, ready.ResumeOffset, ready.Reason)
 	}

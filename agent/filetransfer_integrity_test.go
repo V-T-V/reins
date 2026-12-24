@@ -143,37 +143,28 @@ func TestFastPathRejectsStaleOversizedPart(t *testing.T) {
 	}
 }
 
-// TestFastPathExactPartStillCompletes:回归——.part 与声明等大(带摘要时内容也对)照常走快路径。
+// TestFastPathExactPartStillCompletes:回归——带摘要、.part 与声明等大(内容也对)照常走快路径。
+// (不带摘要的等大 .part 不再走快路径——没法核对它是不是这次的内容,见 filetransfer_hashless_test.go;2026-12-25。)
 func TestFastPathExactPartStillCompletes(t *testing.T) {
-	for _, tc := range []struct{ name, sha string }{
-		{"带正确摘要", "sha"}, {"不带摘要", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			te, tmp := newIntegrityEngine(t)
-			target := filepath.Join(tmp, "exact.bin")
-			content := []byte("complete file content")
-			if err := os.WriteFile(target+".part", content, 0644); err != nil {
-				t.Fatal(err)
-			}
-			sha := ""
-			if tc.sha == "sha" {
-				sha = computeTestSHA256(t, content)
-			}
-			var ready proto.FileTransferReady
-			if panicked := guarded(func() {
-				ready = te.HandleInit(proto.FileTransferInit{
-					TransferID: "t-exact", Direction: "upload", Path: target, Size: int64(len(content)), SHA256: sha,
-				})
-			}); panicked != nil {
-				t.Fatalf("不该 panic: %v", panicked)
-			}
-			if !ready.Accepted || !strings.HasPrefix(ready.Reason, "ALREADY_COMPLETE:") {
-				t.Fatalf("等大的 .part 应走快路径: accepted=%v reason=%q", ready.Accepted, ready.Reason)
-			}
-			if pathLocked(te, target) || sessionCount(te) != 0 {
-				t.Errorf("快路径不建会话,也不应留路径占用(locked=%v sessions=%d)", pathLocked(te, target), sessionCount(te))
-			}
+	te, tmp := newIntegrityEngine(t)
+	target := filepath.Join(tmp, "exact.bin")
+	content := []byte("complete file content")
+	if err := os.WriteFile(target+".part", content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var ready proto.FileTransferReady
+	if panicked := guarded(func() {
+		ready = te.HandleInit(proto.FileTransferInit{
+			TransferID: "t-exact", Direction: "upload", Path: target, Size: int64(len(content)), SHA256: computeTestSHA256(t, content),
 		})
+	}); panicked != nil {
+		t.Fatalf("不该 panic: %v", panicked)
+	}
+	if !ready.Accepted || !strings.HasPrefix(ready.Reason, "ALREADY_COMPLETE:") {
+		t.Fatalf("等大的 .part 应走快路径: accepted=%v reason=%q", ready.Accepted, ready.Reason)
+	}
+	if pathLocked(te, target) || sessionCount(te) != 0 {
+		t.Errorf("快路径不建会话,也不应留路径占用(locked=%v sessions=%d)", pathLocked(te, target), sessionCount(te))
 	}
 }
 
