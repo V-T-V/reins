@@ -87,6 +87,31 @@ done
 `, shQuote(probeRel))
 }
 
+// chunkFloorBytesPerSec 是给「要把整个文件读一遍」的远端任务估超时时假设的最低读速(16MB/s)。
+// 这台开发机上 PowerShell 的 Get-FileHash 是 178 ~ 415MB/s;慢盘、被限速的云盘、网络共享上可能只有几十 MB/s。
+// 修前三处都不随文件大小走:查哈希固定 120 秒、合并固定 600 秒,列分片按 64MB/s 估又封顶 600 秒——
+// Agent 到点把进程杀掉,下载丢掉整文件校验接着下,上传每一轮重试都死在合并那一步(2026-12-24)。
+const chunkFloorBytesPerSec = 16 << 20
+
+// chunkTaskTimeout 给「在目标机上把 totalSize 字节过 passes 遍」的任务算超时(秒):base 加上按
+// chunkFloorBytesPerSec 过完数据的时间。只放宽、不收紧:结果不小于 notLess——小文件的余量照旧,
+// 免得机器很忙时反而不如以前。远端真卡死时最多也就等这么久(可以 Ctrl+C)。
+func chunkTaskTimeout(base, notLess, passes int, totalSize int64) int {
+	per := totalSize / chunkFloorBytesPerSec
+	if totalSize%chunkFloorBytesPerSec != 0 {
+		per++
+	}
+	secs := int64(base) + int64(passes)*per
+	if secs < int64(notLess) {
+		return notLess
+	}
+	const maxInt = int(^uint(0) >> 1) // 32 位平台上 int 装不下天文数字时封在最大值
+	if secs > int64(maxInt) {
+		return maxInt
+	}
+	return int(secs)
+}
+
 // chunkStatPS / chunkStatSh 输出文件的字节数;不存在输出 NOTFOUND,是个目录输出 NOTFILE。
 func chunkStatPS(remotePath string) string {
 	head := ""

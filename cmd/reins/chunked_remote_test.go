@@ -24,7 +24,7 @@ func TestRemoteFileProbesMatchTheAgentDialect(t *testing.T) {
 		if err != nil || size != 12345 {
 			t.Errorf("%s: 查大小应得 12345,实际 size=%d err=%v", c.osName, size, err)
 		}
-		sha, err := remoteFileSHA256(fr.cfg(), "a1", "big.bin")
+		sha, err := remoteFileSHA256(fr.cfg(), "a1", "big.bin", 0)
 		if err != nil || sha != fakeSHA {
 			t.Errorf("%s: 查哈希应得 %s,实际 %q err=%v", c.osName, fakeSHA, sha, err)
 		}
@@ -43,7 +43,7 @@ func TestChunkRemoteCommandsTreatPathsAsLiterals(t *testing.T) {
 	if _, err := remoteFileSize(fr.cfg(), "a1", abs); err != nil {
 		t.Fatalf("查大小: %v", err)
 	}
-	if _, err := remoteFileSHA256(fr.cfg(), "a1", abs); err != nil {
+	if _, err := remoteFileSHA256(fr.cfg(), "a1", abs, 0); err != nil {
 		t.Fatalf("查哈希: %v", err)
 	}
 	sent := tasks()
@@ -90,7 +90,7 @@ func TestRemoteFileProbesParseStrictly(t *testing.T) {
 	if size, err := remoteFileSize(fr.cfg(), "a1", "empty.bin"); err != nil || size != 0 {
 		t.Errorf("0 字节的文件大小应为 0,实际 size=%d err=%v", size, err)
 	}
-	if sha, err := remoteFileSHA256(fr.cfg(), "a1", "empty.bin"); err == nil || sha != "" {
+	if sha, err := remoteFileSHA256(fr.cfg(), "a1", "empty.bin", 0); err == nil || sha != "" {
 		t.Errorf("64 个非十六进制字符不应被当成 SHA256,实际 %q err=%v", sha, err)
 	}
 
@@ -98,7 +98,7 @@ func TestRemoteFileProbesParseStrictly(t *testing.T) {
 	if _, err := remoteFileSize(fr.cfg(), "a1", "big.bin"); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Errorf("任务失败应带远端原因,实际 err=%v", err)
 	}
-	if _, err := remoteFileSHA256(fr.cfg(), "a1", "big.bin"); err == nil || !strings.Contains(err.Error(), "sha boom") {
+	if _, err := remoteFileSHA256(fr.cfg(), "a1", "big.bin", 0); err == nil || !strings.Contains(err.Error(), "sha boom") {
 		t.Errorf("任务失败应带远端原因,实际 err=%v", err)
 	}
 
@@ -106,7 +106,7 @@ func TestRemoteFileProbesParseStrictly(t *testing.T) {
 	if _, err := remoteFileSize(fr.cfg(), "a1", "nope.bin"); !errors.Is(err, errRemoteNotFound) {
 		t.Errorf("远端文件不存在应是 errRemoteNotFound,实际 err=%v", err)
 	}
-	if _, err := remoteFileSHA256(fr.cfg(), "a1", "nope.bin"); !errors.Is(err, errRemoteNotFound) {
+	if _, err := remoteFileSHA256(fr.cfg(), "a1", "nope.bin", 0); !errors.Is(err, errRemoteNotFound) {
 		t.Errorf("远端文件不存在应是 errRemoteNotFound,实际 err=%v", err)
 	}
 }

@@ -47,8 +47,10 @@ func remoteFileSize(cfg config, agentID, remotePath string) (int64, error) {
 }
 
 // remoteFileSHA256 查远端文件 SHA256(按目标 Agent 的平台选方言)。文件不存在时返回 errRemoteNotFound。
-func remoteFileSHA256(cfg config, agentID, remotePath string) (string, error) {
-	stdout, err := runOpsDialect(cfg, agentID, chunkShaPS(remotePath), chunkShaSh(remotePath), 120)
+// totalSize 是远端文件的大小:要把整个文件读一遍,任务超时随它走(见 chunkTaskTimeout;修前固定 120 秒,
+// 大文件在慢盘上算不完就被杀,下载因此丢掉整文件校验)。
+func remoteFileSHA256(cfg config, agentID, remotePath string, totalSize int64) (string, error) {
+	stdout, err := runOpsDialect(cfg, agentID, chunkShaPS(remotePath), chunkShaSh(remotePath), chunkTaskTimeout(30, 120, 1, totalSize))
 	if err != nil {
 		return "", fmt.Errorf("查远端文件 SHA256 失败: %w", err)
 	}
@@ -79,7 +81,7 @@ func fileDownloadChunked(cfg config, agentID, remotePath, localPath string, tota
 
 	// 1. 查远端 SHA256(用于最终校验,大小已知不用查)
 	fmt.Printf("   查询远端 SHA256...\n")
-	remoteSHA, err := remoteFileSHA256(cfg, agentID, remotePath)
+	remoteSHA, err := remoteFileSHA256(cfg, agentID, remotePath, totalSize)
 	switch {
 	case errors.Is(err, errRemoteNotFound):
 		// 大小查得到、哈希查不到:文件在两次查询之间没了——直接报,别去下一堆注定失败的分片
@@ -307,6 +309,9 @@ outer:
 	}
 	if remoteSHA != "" {
 		fmt.Printf("   ✅ SHA256 一致\n")
+	} else {
+		// 开头的警告早被进度输出冲走了:收尾再说一遍,免得看上去和校验过的一样(2026-12-24)
+		fmt.Printf("   ⚠️  没有做整文件校验:远端 SHA256 没查到(见开头的警告),这份文件与远端是否一致没有核对过\n")
 	}
 	return nil
 }
