@@ -25,7 +25,7 @@ import (
 )
 
 // holdingAgent 真 WS 假 Agent,能把一次传输 / 隧道停在「进行中」,好让测试并发地发起第二个请求:
-//   - 下载方向的 init:回 ready,数据要等 release 关闭才发(payload,然后 isLast);
+//   - 下载方向的 init:回 ready,数据要等 release 关闭才发(payload,然后 isLast;setStreamDownloads 之后连发不停);
 //   - 上传方向的 init:回 ready,收完帧回 complete(与 uploadAgentSpy 相同);
 //   - tunnel_open:回 ready;earlyData 非空就紧接着立刻发(模拟远端一连上就说话:SSH 的横幅之类);
 //     first 关闭时发 firstData,release 关闭时发 payload。
@@ -55,6 +55,37 @@ type holdingAgent struct {
 	holdComplete    chan struct{}
 	closed          []string                 // Relay 让它关掉的 tunnel_id
 	refuse          *proto.FileTransferReady // 设了之后的传输 init 一律回这份 ready(拒绝场景;TransferID 按实际的填)
+	// streamDownloads 下载的数据连发不停(见 setStreamDownloads)。
+	streamDownloads bool
+	stopStream      chan struct{}
+}
+
+// setStreamDownloads 之后的下载不是「发一大包就完」:release 之后把 payload 一帧一帧连发,直到 Relay 取消、
+// 连接断开,或者返回的通道关闭。回环的套接字缓冲能吞下多少字节,各平台、各时刻都不一样——想靠「一大包把缓冲
+// 堵住、写卡在中途」来考「客户端中途走了」,在 Windows 上 300 次里有 3 次整包都被内核收下了,处理函数把数据
+// 写完、记成成功(从 Relay 这头看确实传完了),用例的前提就不成立(2026-12-24)。
+func (h *holdingAgent) setStreamDownloads() chan struct{} {
+	stop := make(chan struct{})
+	h.mu.Lock()
+	h.streamDownloads, h.stopStream = true, stop
+	h.mu.Unlock()
+	return stop
+}
+
+// streamDownload 连发下载的数据帧:每 2 毫秒一帧,直到 stop 关闭或写失败。
+func (h *holdingAgent) streamDownload(id string, payload []byte, stop <-chan struct{}) {
+	frame := proto.BuildBinaryFrame(id, false, payload)
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if h.conn.Write(context.Background(), websocket.MessageBinary, frame) != nil {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // setRefuse 之后的传输 init 不回「接受」,回这份 ready——考「Agent 拒绝时 Relay 回什么状态码」。
@@ -207,8 +238,15 @@ func startHoldingAgent(t *testing.T, srv *httptest.Server, agentID string, paylo
 					}
 					if init.Direction == "download" {
 						h.downloadInits <- init.TransferID
+						h.mu.Lock()
+						stream, stop := h.streamDownloads, h.stopStream
+						h.mu.Unlock()
 						go func(id string) {
 							<-h.release
+							if stream {
+								h.streamDownload(id, h.payload, stop)
+								return
+							}
 							_ = conn.Write(ctx, websocket.MessageBinary, proto.BuildBinaryFrame(id, false, h.payload))
 							_ = conn.Write(ctx, websocket.MessageBinary, proto.BuildBinaryFrame(id, true, nil))
 						}(init.TransferID)

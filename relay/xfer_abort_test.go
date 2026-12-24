@@ -80,8 +80,13 @@ func TestClientLeavingADownloadStopsTheAgentAndIsNotASuccess(t *testing.T) {
 	t.Cleanup(func() { metrics = oldMetrics })
 
 	_, srv := newUploadRelay(t)
-	payload := bytes.Repeat([]byte("DOWNLOAD-BODY-"), 1<<21) // 29MB:回环的套接字缓冲也吞不下,写会卡住直到客户端来读
+	// 64KB 一帧、连发不停(见 setStreamDownloads):传输一定停在半路。以前是「一次发 29MB、指望写卡在回环的
+	// 套接字缓冲上」——Windows 上内核缓冲有时把 29MB 整包收下,处理函数把数据写完、记成成功(从 Relay 这头看
+	// 确实传完了),单独循环 300 次里红 3 次(2026-12-24)。
+	payload := bytes.Repeat([]byte("DOWNLOAD-BODY-"), 1<<12)
 	agent := startHoldingAgent(t, srv, "dl-abort", payload, nil, nil)
+	stop := agent.setStreamDownloads()
+	t.Cleanup(func() { close(stop) })
 	waitAgentsOnline(t, srv, "dl-abort")
 
 	// 应答头要等第一笔数据才发得出去:请求放在另一个协程里,先让 Agent 开始发
@@ -112,8 +117,8 @@ func TestClientLeavingADownloadStopsTheAgentAndIsNotASuccess(t *testing.T) {
 			t.Fatalf("下载请求失败: %v", got.err)
 		}
 		resp = got.resp
-	case <-time.After(5 * time.Second):
-		t.Fatal("Agent 开始发之后 5 秒还没拿到应答头")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Agent 开始发之后 10 秒还没拿到应答头")
 	}
 	// 读一小段就把连接掐了
 	if n, err := io.ReadFull(resp.Body, make([]byte, 64<<10)); err != nil {
