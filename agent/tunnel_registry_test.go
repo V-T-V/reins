@@ -139,11 +139,22 @@ func TestTunnelDataArrivingRightAfterReadyIsDelivered(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("open 之后应拨一条连接")
 	}
-	defer remote.Close()
 	_ = remote.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, len("right-after-ready"))
 	if _, err := io.ReadFull(remote, buf); err != nil || string(buf) != "right-after-ready" {
 		t.Fatalf("ready 之后立刻到的数据应写到远端,实际 %q (err=%v)", buf, err)
+	}
+
+	// 关掉远端,等这条隧道自己的收尾(会话清掉、eof 的通知发出去)。不等的话,通知会落进下一条用例的记录里——
+	// 它是在读协程里发的,比这条用例结束晚一步(稳定性 30 遍里抓到 3 次)。
+	closes := captureCloses(t)
+	remote.Close()
+	got := waitCloses(t, closes, 1)
+	if len(got) != 1 || got[0].TunnelID != "t-early" || got[0].Reason != "eof" {
+		t.Fatalf("远端关了应发 t-early 的 tunnel_close(原因 eof),实际 %+v", got)
+	}
+	if tm.has("t-early") {
+		t.Fatal("远端关了之后会话应没了")
 	}
 }
 

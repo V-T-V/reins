@@ -6,7 +6,7 @@
 //   - 收到 TunnelOpen → net.Dial(target) → 回 TunnelReady
 //     (2026-12-25 起拨号在自己的协程里跑,不占读循环:见 HandleOpen)
 //   - 远端 conn → BuildTunnelFrame → WS 写(经 recvLoop 的 Write)
-//   - 收到隧道二进制帧 → 按 tunnelID 路由到对应 conn
+//   - 收到隧道二进制帧 → 按 tunnelID 排进对应隧道的发送队列,由它的写协程写远端(2026-12-25 起不占读循环:见 HandleData)
 //   - 任一方 EOF → 发 TunnelClose + 清理(2026-12-25 起远端关闭 / 写失败时 Agent 真的发 TunnelClose 给 Relay;
 //     此前只清本机的会话)
 //
@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
@@ -27,6 +28,15 @@ import (
 
 // tunnelDialTimeout 隧道目标一次拨号的上限。
 var tunnelDialTimeout = 10 * time.Second //nolint:gochecknoglobals // 测试要调短
+
+// tunnelWriteTimeout 一块数据写给远端的上限:超过就算写失败,关掉这条隧道。
+var tunnelWriteTimeout = 10 * time.Second //nolint:gochecknoglobals // 测试要调短
+
+// 一条隧道的发送队列:最多攒这么多块、每块这么大(第五轮第二十二批,见 HandleData)。
+const (
+	tunnelSendQueue = 256       // 块
+	tunnelSendPiece = 32 * 1024 // 字节
+)
 
 // TunnelManager 管理所有活跃隧道会话。
 type TunnelManager struct {
@@ -45,6 +55,12 @@ type tunnelSession struct {
 	id     string
 	conn   net.Conn
 	cancel context.CancelFunc
+	udp    bool // UDP 隧道:一帧就是一个数据报,排队时不切开
+
+	// 控制台 → 目标 的数据先排队(最多 tunnelSendQueue 块),由这条隧道自己的写协程写出去(第五轮第二十二批)。
+	sendq     chan []byte
+	done      chan struct{} // 这条隧道关了(写协程和在等队列的人靠它退出)
+	closeOnce sync.Once
 }
 
 // tunnels 全局实例。
@@ -99,7 +115,7 @@ func (tm *TunnelManager) dialTunnel(open proto.TunnelOpen, network string, dialN
 	// 先登记会话、再回 ready(2026-12-23 起顺序反过来):控制台拿到 ready 就可能发来数据,
 	// 会话还没登记的话这些帧按「隧道不存在」丢弃——对「客户端先说话」的协议,第一个请求就这么没了。
 	// 登记和「作废」的判定在同一把锁里:关闭要是赶在拨号完成之后、登记之前到,也不会漏成一条没人管的隧道。
-	sess, wanted := tm.settleDial(open.TunnelID, dialNo, conn)
+	sess, wanted := tm.settleDial(open.TunnelID, dialNo, conn, network)
 	if !wanted {
 		if conn != nil {
 			_ = conn.Close()
@@ -166,7 +182,7 @@ func (tm *TunnelManager) beginDial(tunnelID string) uint64 {
 // settleDial 拨号到此结束,一把锁里做完(和 Close / CloseAll 互斥):
 //   - 这一次拨号已经作废,或者 ID 上已经有会话:返回 false——连接不要(调用方关)、ready 不回;
 //   - 没作废:返回 true。拨号成功(conn 非 nil)时会话已登记,conn 是 nil 表示拨号失败(调用方回拒绝的 ready)。
-func (tm *TunnelManager) settleDial(tunnelID string, dialNo uint64, conn net.Conn) (*tunnelSession, bool) {
+func (tm *TunnelManager) settleDial(tunnelID string, dialNo uint64, conn net.Conn, network string) (*tunnelSession, bool) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if tm.opening[tunnelID] == dialNo {
@@ -179,7 +195,7 @@ func (tm *TunnelManager) settleDial(tunnelID string, dialNo uint64, conn net.Con
 	if conn == nil {
 		return nil, true
 	}
-	sess := &tunnelSession{id: tunnelID, conn: conn}
+	sess := &tunnelSession{id: tunnelID, conn: conn, udp: network == "udp"}
 	if !tm.addLocked(sess) {
 		return nil, false
 	}
@@ -202,7 +218,15 @@ func (tm *TunnelManager) addLocked(sess *tunnelSession) bool {
 	}
 	_, cancel := context.WithCancel(context.Background())
 	sess.cancel = cancel
+	if sess.sendq == nil {
+		sess.sendq = make(chan []byte, tunnelSendQueue)
+	}
+	if sess.done == nil {
+		sess.done = make(chan struct{})
+	}
 	tm.tunnels[sess.id] = sess
+	// 写远端在这条隧道自己的协程里做(见 HandleData)
+	go safeCall("tunnel_write", func() { tm.writeLoop(sess) })
 	return true
 }
 
@@ -214,7 +238,13 @@ func (tm *TunnelManager) has(tunnelID string) bool {
 	return exists
 }
 
-// HandleData 处理收到的隧道数据帧(WS → 远端 conn)。
+// HandleData 处理收到的隧道数据帧(WS → 远端 conn):数据排进这条隧道的发送队列就返回,写远端由写协程做
+// (2026-12-25 起;此前在这里同步写——目标暂时不读的时候,这一写要等到写超时才回,读循环跟着卡住,最长 10 秒:
+// 真机上往不读数据的目标灌 16MB,期间一条 echo 任务等了 10 秒多,对照 1 秒上下)。
+//
+// 队列(最多 tunnelSendQueue 块)满了才在这儿等:等的时候读循环是卡住的——没有流控时这就是背压,不然再多的数据
+// 只会把 Agent 的内存吃光。写协程那一头一块数据写超时就关掉隧道,这里的等待跟着结束。
+// 要做到队列不满也不卡,得让 Relay 暂停发数据(要新增一条控制消息,没做)。
 func (tm *TunnelManager) HandleData(tunnelID string, data []byte) {
 	tm.mu.Lock()
 	sess, ok := tm.tunnels[tunnelID]
@@ -222,10 +252,54 @@ func (tm *TunnelManager) HandleData(tunnelID string, data []byte) {
 	if !ok {
 		return // 隧道已关闭或不存在,丢弃
 	}
-	sess.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)) // W4:写远端 deadline
-	if _, err := sess.conn.Write(data); err != nil {
-		log.Printf("[tunnel] 远端写失败 %s: %v", tunnelID, err)
-		tm.closeSession(sess, "write error")
+	for _, piece := range piecesForSend(sess, data) {
+		select {
+		case sess.sendq <- piece:
+		case <-sess.done:
+			return
+		}
+	}
+}
+
+// piecesForSend 把一帧拷成排队用的块:数据是 WS 读缓冲里的,HandleData 返回之后下一次读可能就把它覆盖了,所以要拷。
+// 大于 tunnelSendPiece 的按块切开——队列按块数封顶,只有每块都不大,「最多攒这么多块」才真是「最多攒这么多字节」
+// (WS 单帧上限是 32MiB)。TCP 是字节流,切开只影响怎么写。UDP 隧道一帧就是一个数据报:整帧拷、不切。
+// 空的 TCP 帧没有块可排(写一个空字节流什么也不发生)。
+func piecesForSend(sess *tunnelSession, data []byte) [][]byte {
+	if sess.udp {
+		return [][]byte{bytes.Clone(data)}
+	}
+	var pieces [][]byte
+	for len(data) > 0 {
+		n := min(len(data), tunnelSendPiece)
+		piece := Get32K()[:n]
+		copy(piece, data[:n])
+		pieces = append(pieces, piece)
+		data = data[n:]
+	}
+	return pieces
+}
+
+// writeLoop 把发送队列里的数据一块块写给远端,跑在这条隧道自己的协程里。
+// 一块数据 tunnelWriteTimeout 写不出去(或者写出错)就关掉这条隧道——会话清掉、连接关掉、告诉 Relay,
+// 排着队还没写出去的数据随之作废。
+func (tm *TunnelManager) writeLoop(sess *tunnelSession) {
+	for {
+		select {
+		case data := <-sess.sendq:
+			_ = sess.conn.SetWriteDeadline(time.Now().Add(tunnelWriteTimeout)) // W4:写远端 deadline
+			_, err := sess.conn.Write(data)
+			if !sess.udp {
+				Put32K(data)
+			}
+			if err != nil {
+				log.Printf("[tunnel] 远端写失败 %s: %v", sess.id, err)
+				tm.closeSession(sess, "write error")
+				return
+			}
+		case <-sess.done:
+			return
+		}
 	}
 }
 
@@ -280,6 +354,7 @@ func wireReason(reason string) string {
 
 func (tm *TunnelManager) shutdown(sess *tunnelSession, reason string) {
 	sess.cancel()
+	sess.closeOnce.Do(func() { close(sess.done) })
 	sess.conn.Close()
 	log.Printf("[tunnel] 关闭 %s: %s", sess.id, reason)
 }
@@ -347,7 +422,7 @@ func swapTunnelCloseCb(cb func(proto.TunnelClose)) (old func(proto.TunnelClose))
 }
 
 // tellRelayClosed 隧道在 Agent 这头断了:经注入的回调发 TunnelClose 给 Relay。
-// 在自己的协程里发:调用方里有 recvLoop(写远端失败那一支),而写 WS 可能等到超时才回。
+// 在自己的协程里发:调用方是这条隧道的读 / 写协程,而写 WS 可能等到超时才回,别拖住它们。
 func (tm *TunnelManager) tellRelayClosed(tunnelID, reason string) {
 	tunnelCloseMu.Lock()
 	cb := tunnelCloseCb

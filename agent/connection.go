@@ -453,7 +453,9 @@ func (a *Agent) recvLoop(ctx context.Context, wc *wsConn) error {
 		// 二进制帧:文件上传数据 OR 隧道数据(阶段 1.2 帧扩展区分)
 		if msgType == websocket.MessageBinary {
 			if proto.IsTunnelFrame(data) {
-				// 隧道帧:同步路由到 TunnelManager(快,只是 conn.Write)
+				// 隧道帧:交给 TunnelManager 排进这条隧道的发送队列就返回,写远端在它自己的协程里
+				// (2026-12-25 起;此前在这里同步写远端——目标暂时不读的时候,读循环跟着卡住,最长 10 秒)。
+				// 顺序处理仍然必须:同一条隧道的数据按到达顺序排队。
 				tunnelID, _, _, payload, err := proto.ParseTunnelFrame(data)
 				if err == nil {
 					tunnelMgr.HandleData(tunnelID, payload)
