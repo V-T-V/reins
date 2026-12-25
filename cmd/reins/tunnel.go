@@ -132,6 +132,49 @@ func runTunnel(cfg config, agentID, localAddr, remoteTarget string) error {
 	}
 }
 
+// pumpPollToLocal 把轮询流(Agent → 本地)的数据写给本地连接,流结束才返回;流一结束就把本地连接的写方向关掉——
+// 远端关了连接(或者隧道断了),本地程序要能在自己的 socket 上读到 EOF(2026-12-25 起;此前只是不再往里写,
+// 等着读到 EOF 的程序——比如等响应体结束的 HTTP 客户端——要等到自己超时)。读方向不动:本地程序可能还有话没说完,
+// 主线程那条 POST 数据的请求会一直陪到它关连接。
+func pumpPollToLocal(src io.Reader, localConn net.Conn) {
+	_, _ = io.Copy(localConn, src)
+	halfCloseWrite(localConn)
+}
+
+// halfCloseWrite 关掉本地连接的写方向(不支持半关的连接什么都不做):本地程序读到 EOF,它那边还能接着写。
+func halfCloseWrite(localConn net.Conn) {
+	if cw, ok := localConn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
+// pollRemote 发轮询请求,把流里的数据(Agent → 本地)经 pumpPollToLocal 写给本地连接。返回时本地连接的写方向一定关了:
+// 这个函数返回之后不会再有目标发来的数据(流结束 / 轮询没成 / 请求没发出去都一样),本地程序读到 EOF 就知道对端不会再说了。
+//
+// 轮询不是 200 的时候,Relay 的错误体不是目标发来的数据,不往本地连接里写(2026-12-25 起;此前照样写进去——真机上
+// 目标一接受就关时,Agent 的关闭信令常比 CLI 的轮询请求先到,轮询当场回 404,本地程序收到了 54 字节的
+// {"error":"隧道 … 不存在或已关闭"},被当成了对端发来的头几个字节),原因打到终端上。
+func pollRemote(tunnelID string, req *http.Request, localConn net.Conn) {
+	resp, err := streamingClient.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ [%s] poll 请求失败: %v\n", tunnelID, err)
+		halfCloseWrite(localConn)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var failure struct {
+			Error string `json:"error"`
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = json.Unmarshal(body, &failure)
+		fmt.Fprintf(os.Stderr, "✗ [%s] poll 失败(HTTP %d): %s\n", tunnelID, resp.StatusCode, failure.Error)
+		halfCloseWrite(localConn)
+		return
+	}
+	pumpPollToLocal(resp.Body, localConn)
+}
+
 // handleTunnelConn 处理单个隧道连接。
 func handleTunnelConn(cfg config, agentID, tunnelID, target string, localConn net.Conn) {
 	// 1. 开隧道
@@ -186,12 +229,7 @@ func handleTunnelConn(cfg config, agentID, tunnelID, target string, localConn ne
 		if cfg.token != "" {
 			req.Header.Set("Authorization", "Bearer "+cfg.token)
 		}
-		resp, err := streamingClient.Do(req)
-		if err != nil {
-			return
-		}
-		defer resp.Body.Close()
-		io.Copy(localConn, resp.Body)
+		pollRemote(tunnelID, req, localConn)
 	}()
 
 	// 3. 主线程:本地→POST data 端点(写 Agent)

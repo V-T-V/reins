@@ -49,6 +49,7 @@ type holdingAgent struct {
 	lastFrames chan string                   // 收到 isLast 帧的 transfer_id(上传的数据已到齐,还没回 complete)
 	cancels    chan proto.FileTransferCancel // Relay 发来的取消信令(客户端的上传流断了)
 
+	tunnelFrames    chan string // 收到的隧道数据帧的内容(控制台经 Relay 发来的),按到达顺序;满了就丢
 	mu              sync.Mutex
 	holdReady       chan struct{}
 	holdTunnelReady chan struct{}
@@ -223,8 +224,8 @@ func startHoldingAgentWith(t *testing.T, srv *httptest.Server, agentID string, c
 		conn: conn, agentID: agentID,
 		downloadInits: make(chan string, 16), tunnelOpens: make(chan string, 16),
 		inits: make(chan string, 16), lastFrames: make(chan string, 16),
-		cancels: make(chan proto.FileTransferCancel, 16),
-		first:   make(chan struct{}), release: make(chan struct{}),
+		cancels: make(chan proto.FileTransferCancel, 16), tunnelFrames: make(chan string, 64),
+		first: make(chan struct{}), release: make(chan struct{}),
 		payload: payload, firstData: first, earlyData: early,
 	}
 	go func() {
@@ -344,6 +345,16 @@ func startHoldingAgentWith(t *testing.T, srv *httptest.Server, agentID string, c
 					}
 				}
 			case websocket.MessageBinary:
+				if proto.IsTunnelFrame(data) {
+					// 隧道数据帧(控制台经 Relay 发来的):只记内容。原先按文件帧去解析,解析不了就让读循环退出
+					if _, _, _, payload, terr := proto.ParseTunnelFrame(data); terr == nil {
+						select {
+						case h.tunnelFrames <- string(payload):
+						default:
+						}
+					}
+					continue
+				}
 				transferID, isLast, payload, perr := proto.ParseBinaryFrame(data)
 				if perr != nil {
 					return

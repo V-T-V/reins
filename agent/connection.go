@@ -262,6 +262,13 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		_ = wc.writeEnvelope(ctx, proto.TypeTunnelReady, "relay", ready)
 	})
 	defer swapTunnelReadyCb(oldReady)
+	// 注入「隧道在 Agent 这头断了」的回调(发 TunnelClose 给 Relay)。同样每次(重)连接换一次、收尾时换回。
+	oldClose := swapTunnelCloseCb(func(closeMsg proto.TunnelClose) {
+		cctx, ccancel := contextWithTimeout(5 * time.Second)
+		defer ccancel()
+		_ = wc.writeEnvelope(cctx, proto.TypeTunnelClose, "relay", closeMsg)
+	})
+	defer swapTunnelCloseCb(oldClose)
 
 	// 1. 发送 register
 	if err := a.sendRegister(connCtx, wc); err != nil {

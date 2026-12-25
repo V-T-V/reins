@@ -7,7 +7,8 @@
 //     (2026-12-25 起拨号在自己的协程里跑,不占读循环:见 HandleOpen)
 //   - 远端 conn → BuildTunnelFrame → WS 写(经 recvLoop 的 Write)
 //   - 收到隧道二进制帧 → 按 tunnelID 路由到对应 conn
-//   - 任一方 EOF → 发 TunnelClose + 清理
+//   - 任一方 EOF → 发 TunnelClose + 清理(2026-12-25 起远端关闭 / 写失败时 Agent 真的发 TunnelClose 给 Relay;
+//     此前只清本机的会话)
 //
 // 与文件传输/shell 的差异:隧道是双向无终止字节流,
 // 需要两个 goroutine(本地→远端 / 远端→本地)per tunnel。
@@ -253,6 +254,10 @@ func (tm *TunnelManager) Close(tunnelID, reason string) {
 
 // closeSession 关掉这一条会话:按会话本身,不按 ID——同一个 ID 可能已经被下一条隧道用上了
 // (上一条的读 goroutine 退出时来收尾,不能把新那条关掉,也不能把正在拨的那一次作废)。
+//
+// 走到这里的两种情形(远端把连接关了、写远端失败)都是隧道在 Agent 这头断的,要告诉 Relay(2026-12-25 起):
+// Relay 收到 tunnel_close 会把会话清掉——轮询流立刻结束,再来的数据请求回 404。此前只关本机的会话,
+// Relay 那边的会话还在:轮询流一直挂着(它让会话一直算「有人在读」,空闲清扫也不会清),之后的数据请求照样回 sent:true。
 func (tm *TunnelManager) closeSession(sess *tunnelSession, reason string) {
 	tm.mu.Lock()
 	if tm.tunnels[sess.id] != sess {
@@ -262,6 +267,15 @@ func (tm *TunnelManager) closeSession(sess *tunnelSession, reason string) {
 	delete(tm.tunnels, sess.id)
 	tm.mu.Unlock()
 	tm.shutdown(sess, reason)
+	tm.tellRelayClosed(sess.id, wireReason(reason))
+}
+
+// wireReason tunnel_close 的原因按协议里约定的写:远端关了是 eof,其余(写远端失败)是 error。
+func wireReason(reason string) string {
+	if reason == "eof" {
+		return "eof"
+	}
+	return "error"
 }
 
 func (tm *TunnelManager) shutdown(sess *tunnelSession, reason string) {
@@ -315,6 +329,33 @@ func swapTunnelReadyCb(cb func(proto.TunnelReady)) (old func(proto.TunnelReady))
 	defer tunnelReadyMu.Unlock()
 	old, tunnelReadyCb = tunnelReadyCb, cb
 	return old
+}
+
+// tunnelCloseCb 由 connectAndServe 在每次(重)连接时注入的回调:隧道在 Agent 这头断掉时用它告诉 Relay。
+// 换掉它的(重连)和读它的(读 goroutine / recvLoop)不在同一个协程:读写都过 tunnelCloseMu。
+var (
+	tunnelCloseMu sync.Mutex
+	tunnelCloseCb func(proto.TunnelClose)
+)
+
+// swapTunnelCloseCb 换上新的回调,交回旧的。
+func swapTunnelCloseCb(cb func(proto.TunnelClose)) (old func(proto.TunnelClose)) {
+	tunnelCloseMu.Lock()
+	defer tunnelCloseMu.Unlock()
+	old, tunnelCloseCb = tunnelCloseCb, cb
+	return old
+}
+
+// tellRelayClosed 隧道在 Agent 这头断了:经注入的回调发 TunnelClose 给 Relay。
+// 在自己的协程里发:调用方里有 recvLoop(写远端失败那一支),而写 WS 可能等到超时才回。
+func (tm *TunnelManager) tellRelayClosed(tunnelID, reason string) {
+	tunnelCloseMu.Lock()
+	cb := tunnelCloseCb
+	tunnelCloseMu.Unlock()
+	if cb == nil {
+		return
+	}
+	go safeCall("tunnel_close_notify", func() { cb(proto.TunnelClose{TunnelID: tunnelID, Reason: reason}) })
 }
 
 // available 隧道功能是否可用(始终可用,纯标准库)。

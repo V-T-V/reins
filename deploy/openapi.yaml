@@ -681,8 +681,9 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        "200": { description: 已转发 }
-        "404": { description: "隧道不存在或已关闭,或 Agent 不在线(2026-12-23 起;此前不查隧道在不在,照样往下发)" }
+        "200": { description: "请求体全部转交给了 Agent(响应体 sent:true)" }
+        "400": { description: "读请求体出错(2026-12-25 起;此前照样回已转发)" }
+        "404": { description: "隧道不存在或已关闭,或 Agent 不在线(2026-12-23 起;此前不查隧道在不在,照样往下发)。转发途中隧道在 Agent 那头断了也回 404,说明里带已转交的字节数(2026-12-25 起;此前照样回已转发)" }
         "502": { description: 帧发不出去 }
 
   /api/tunnel/poll:
