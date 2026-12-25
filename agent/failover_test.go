@@ -111,7 +111,6 @@ func TestAgentFailoverBetweenRelays(t *testing.T) {
 	r2 := newFakeRelay(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 
 	agentID := "failover-test-agent"
 	cfg := Config{
@@ -121,7 +120,7 @@ func TestAgentFailoverBetweenRelays(t *testing.T) {
 		Heartbeat: 15 * time.Second, // watchdog(2×心跳)不触发,断线由连接关闭即时感知
 	}
 	a := NewAgent(cfg, executors.New()) // 空 Dispatcher:无任务下发,仅连接/注册路径
-	go func() { _ = a.Run(ctx) }()
+	startAgentRun(t, ctx, cancel, a.Run)
 
 	// 阶段 1:连上主 Relay 并注册
 	if id := r1.waitRegister(t, 5*time.Second); id != agentID {
