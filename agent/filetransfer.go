@@ -53,6 +53,11 @@ type TransferEngine struct {
 	// 部署验证直连命中率与回落频率的观测面。
 	directBytes atomic.Int64
 	directCount atomic.Int64
+	// 续传 / 已满快路径前把已有的 .part 喂给哈希的字节数(累计;测试据此看一次续传重算了多少)。
+	hashFed atomic.Int64
+	// 只在测试里设:设了就把「把半截喂给哈希」这一步弄失败——参数是已经喂了多少字节,返回非 nil 就停
+	// (考半截读不了时的收尾、算到一半被打断时留下了什么)。
+	feedFail func(fed int64) error
 }
 
 // SetSendRateLimit 设置发送(下载方向)限速,bytesPerSec<=0 关闭。
@@ -136,14 +141,16 @@ func (te *TransferEngine) releasePath(path string) {
 // 成功后 .part 已清理(renamed),调用方需释放 pathInUse 并发 complete。
 // 失败时 .part 被删除(校验/rename 失败),返回 ("", false) 让调用方从头开始。
 func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partPath string, size int64) (string, bool) {
-	// 这条路径上 .part 无论成败都不在了(改名或删除):从「自己写过的半成品」里划掉
+	// 这条路径上 .part 无论成败都不在了(改名或删除):从「自己写过的半成品」里划掉,它的哈希检查点一起删
 	defer func() {
+		removeHashCheckpoint(partPath)
 		te.mu.Lock()
 		delete(te.ownedTemp, partPath)
 		te.mu.Unlock()
 	}()
 	h := sha256.New()
-	if err := feedExistingToHash(partPath, size, h); err != nil {
+	// 有哈希检查点就只补算检查点之后的那一截(2026-12-25);这里不落检查点——半截马上就改名或删除了
+	if _, err := te.feedPartToHash(partPath, size, h, false); err != nil {
 		log.Printf("[xfer] 已满快路径 hash 失败 %s: %v", init.TransferID, err)
 		os.Remove(partPath)
 		return "", false
@@ -208,6 +215,11 @@ type transferSession struct {
 	direct bool
 	// 有一条流正在发(2026-12-24):空闲清扫不碰它,这条流自己会收尾(EOF / 写失败 / 取消)。
 	streaming bool
+	// 哈希检查点(2026-12-25,见 xferhashck.go):带期望摘要的上传才落(hashCkPath 为空 = 不落)。
+	// resumeBase 是会话建立时半截已有的字节数——文件的偏移 = resumeBase + bytesDone;hashCkNext 是下一个该落检查点的偏移。
+	resumeBase int64
+	hashCkPath string
+	hashCkNext int64
 }
 
 // MarkDirect 把一个会话记成直连的(数据走 xfer_listen,不经过控制通道)。
@@ -302,7 +314,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// 文件;与声明等大的走下面的已满快路径——旧文件整个被当成品;两种都报成功。这种上传不续传:半成品丢掉,从头收。
 		if resumeOffset > 0 && init.SHA256 == "" {
 			log.Printf("[xfer] 丢弃无法核对的 .part %s(%d 字节):这次上传没带期望摘要,不能续传", partPath, resumeOffset)
-			os.Remove(partPath)
+			discardPart(partPath)
 			resumeOffset = 0
 		}
 		if resumeOffset > 0 {
@@ -318,7 +330,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// 留下的):以前条件是 >=,没带期望摘要时会把整个旧文件改名成目标并报成功。丢弃、从头传。
 		if init.Size > 0 && resumeOffset > init.Size {
 			log.Printf("[xfer] 丢弃过大的 .part %s: %d > 声明 %d(不是这次上传的半成品)", partPath, resumeOffset, init.Size)
-			os.Remove(partPath)
+			discardPart(partPath)
 			resumeOffset = 0
 		}
 		if init.Size > 0 && resumeOffset == init.Size {
@@ -349,13 +361,32 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// P0-D2 修复:续传时重算已有 .part 前 resumeOffset 字节的 hash
 		// 旧实现新建 hash 是空的,只算续传后追加部分 → SHA256 必然校验失败。
 		// 现在把已有 .part 内容喂给 hash,使最终 Sum 覆盖完整文件。
+		// 有哈希检查点就只补算检查点之后的那一截(2026-12-25,见 xferhashck.go):修前每次续传都从第 0 个字节算起,
+		// 半截大了 Relay 等 ready 等不到(30 秒,回 504),再大 Agent 的读循环一直卡在这里、自己的看门狗把连接掐掉。
+		// 只有带期望摘要的上传落检查点(这种上传才会续传);从头收的时候旧检查点一并清掉。
 		h := sha256.New()
+		checkpointed := init.SHA256 != ""
+		ckPath := ""
+		if checkpointed {
+			ckPath = hashCheckpointPath(partPath)
+		}
 		if resumeOffset > 0 {
-			if err := feedExistingToHash(partPath, resumeOffset, h); err != nil {
-				log.Printf("[xfer] 续传 hash 初始化失败 %s: %v(从头开始)", init.TransferID, err)
-				// hash 初始化失败:截断 .part 从头开始
+			startedAt, fedBefore := time.Now(), te.hashFed.Load()
+			used, ferr := te.feedPartToHash(partPath, resumeOffset, h, checkpointed)
+			if ferr == nil {
+				if used {
+					log.Printf("[xfer] 续传 %s: 哈希检查点可用,只补算了 %d 字节(%s)",
+						init.TransferID, te.hashFed.Load()-fedBefore, time.Since(startedAt).Truncate(time.Millisecond))
+				} else {
+					log.Printf("[xfer] 续传 %s: 没有可用的哈希检查点,半截 %d 字节整个算了一遍(%s)",
+						init.TransferID, resumeOffset, time.Since(startedAt).Truncate(time.Millisecond))
+				}
+			}
+			if ferr != nil {
+				log.Printf("[xfer] 续传 hash 初始化失败 %s: %v(从头开始)", init.TransferID, ferr)
+				// hash 初始化失败:半截读不了,丢掉它从头开始
 				f.Close()
-				os.Truncate(partPath, 0)
+				discardPart(partPath)
 				f, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 				if err != nil {
 					te.releasePath(init.Path)
@@ -364,6 +395,9 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 				h = sha256.New()
 				resumeOffset = 0
 			}
+		} else {
+			// 从头收:新半截的第一个字节还没写,旧检查点(如果有)说的是别的半截
+			removeHashCheckpoint(partPath)
 		}
 		te.mu.Lock()
 		te.sessions[init.TransferID] = &transferSession{
@@ -371,6 +405,9 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 			file: f, total: init.Size, startTime: time.Now(), lastProg: time.Now(),
 			expectedSHA256: init.SHA256,
 			hash:           h, // C2/P0-D2:增量 hash(续传时已喂入已有部分)
+			resumeBase:     resumeOffset,
+			hashCkPath:     ckPath, // 不落检查点时是空串
+			hashCkNext:     resumeOffset + hashCheckpointEvery,
 		}
 		te.mu.Unlock()
 		ready.Accepted = true
@@ -439,18 +476,32 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 	return ready
 }
 
-// feedExistingToHash 把 path 文件前 n 字节喂给 hasher(用于续传 hash 初始化)。
+// feedExistingToHash 把 path 文件从 from 起的 n 字节喂给 hasher(用于续传 hash 初始化)。
 // P0-D2 修复:续传时 hash 必须覆盖已有 .part 内容,否则最终 Sum 必然校验失败。
-func feedExistingToHash(path string, n int64, h hash.Hash) error {
+// 算了多少字节累加在 te.hashFed 上(测试据此看续传前重算了多少)。
+// ckpt 不是 nil 的时候,每算满 hashCheckpointEvery 字节调一次(参数是算到了文件的第几个字节)——用来落哈希检查点;
+// 写不写得出检查点不影响这里的结果。
+func (te *TransferEngine) feedExistingToHash(path string, from, n int64, h hash.Hash, ckpt func(offset int64)) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if from > 0 {
+		if _, err := f.Seek(from, io.SeekStart); err != nil {
+			return err
+		}
+	}
 	buf := Get64K()
 	defer Put64K(buf)
 	var read int64
+	next := from + hashCheckpointEvery
 	for read < n {
+		if te.feedFail != nil {
+			if err := te.feedFail(from + read); err != nil {
+				return err
+			}
+		}
 		want := int64(len(buf))
 		if read+want > n {
 			want = n - read
@@ -459,6 +510,11 @@ func feedExistingToHash(path string, n int64, h hash.Hash) error {
 		if nr > 0 {
 			h.Write(buf[:nr])
 			read += int64(nr)
+			te.hashFed.Add(int64(nr))
+			if ckpt != nil && from+read >= next {
+				ckpt(from + read)
+				next += hashCheckpointEvery
+			}
 		}
 		if err != nil {
 			if err == io.EOF && read == n {
@@ -505,6 +561,7 @@ func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLa
 		sess.hash.Write(data[:n]) // C2:流过即算,不再重读
 	}
 	sess.bytesDone += int64(n)
+	sess.maybeCheckpoint()
 
 	// 进度上报(500ms 限流)
 	now := time.Now()
@@ -556,6 +613,10 @@ func (te *TransferEngine) completeUpload(id string, success bool, bytes int64, h
 		delete(te.ownedTemp, sess.path+".part") // 半成品已改名或已删除:不再是自己写过的在途文件
 	}
 	te.mu.Unlock()
+	if hadSession && sess.direction == "upload" {
+		// 半成品已经改名(成功)或马上删除(失败):它的哈希检查点跟着走
+		removeHashCheckpoint(sess.path + ".part")
+	}
 	if !success && hadSession {
 		// M1 修复：上传失败删 .part 文件，防磁盘泄漏
 		partPath := sess.path + ".part"
@@ -744,6 +805,7 @@ func (te *TransferEngine) Cancel(transferID string) {
 		// upload 取消删 .part,防残留垃圾 + 防续传基于废数据
 		if sess.direction == "upload" {
 			os.Remove(sess.path + ".part")
+			removeHashCheckpoint(sess.path + ".part")
 		}
 	}
 	log.Printf("[xfer] 取消 %s", transferID)
@@ -968,6 +1030,7 @@ func (te *TransferEngine) sweepOrphanParts(threshold time.Duration) {
 			removed++
 			if !isPart {
 				removedTemps = append(removedTemps, fullPath)
+				removeHashCheckpoint(fullPath) // 半成品的哈希检查点跟着它走
 			}
 		}
 	}
