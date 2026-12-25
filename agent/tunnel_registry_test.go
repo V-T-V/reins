@@ -74,21 +74,25 @@ func newTunnelManager(t *testing.T) *TunnelManager {
 // TestTunnelManagerRefusesATunnelIDAlreadyInUse 同一个 tunnel_id 开第二次:拒绝(Accepted=false),不再拨连接、不顶掉第一条会话。
 //
 // 修前:第二次照常拨号、回 Accepted=true,并把第一条会话从表里顶掉——第一条连接从此没人管(泄漏),两个连接共用一个 ID 收数据。
+//
+// 第二次 open 当场被拒;第一次的 ready 要等拨号完成(拨号在自己的协程里,见 tunnel_dial_test.go)。
+// 等第一次拨完、会话登记上之后才开第二次:这时候挡住第二次的是「ID 上已有会话」这条检查
+// (第一次还在拨号时挡住它的是另一条,见 TestSecondOpenWithTheSameIDIsRefusedWhileTheFirstIsStillDialing)。
 func TestTunnelManagerRefusesATunnelIDAlreadyInUse(t *testing.T) {
 	addr, accepted := listenOnce(t)
 	readies := captureReadies(t, nil)
 	tm := newTunnelManager(t)
 	open := proto.TunnelOpen{TunnelID: "t-dup", Network: "tcp", Target: addr}
 	tm.HandleOpen(open, func([]byte) error { return nil })
-	tm.HandleOpen(open, func([]byte) error { return nil })
-
-	first, ok1 := readies.get(0)
-	second, ok2 := readies.get(1)
-	if !ok1 || !ok2 {
-		t.Fatalf("两次 open 应各发一个 ready,实际 %+v", readies.all)
-	}
+	waitReadies(t, readies, 1)
+	first, _ := readies.get(0)
 	if !first.Accepted {
 		t.Fatalf("第一次 open 应被接受,实际 %+v", first)
+	}
+	tm.HandleOpen(open, func([]byte) error { return nil })
+	second, ok := readies.get(1)
+	if !ok {
+		t.Fatalf("ID 上已有会话:第二次 open 应当场被拒,实际只收到 %+v", readies.snapshot())
 	}
 	if second.Accepted {
 		t.Fatalf("tunnel_id 已在使用:第二次 open 应被拒绝,实际 %+v", second)

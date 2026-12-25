@@ -24,6 +24,11 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
+// tunnelReadyTimeout 开隧道时等 Agent ready 的上限。要比 Agent 拨号的上限长(10 秒,agent 的 tunnelDialTimeout):
+// 目标不通的时候,客户端看到的才是 Agent 给的原因(「dial 失败: … i/o timeout」),不是 Relay 抢先回的 504。
+// 2026-12-25 前是 10 秒——和拨号的上限一样长,超时基本总是 Relay 这边先到。
+var tunnelReadyTimeout = 15 * time.Second //nolint:gochecknoglobals // 测试要调短
+
 // handleTunnelOpen POST /api/tunnel/open —— Console 开启隧道。
 // 请求体: proto.TunnelOpen{tunnel_id, network, target}
 // 流程: 找 Agent conn → 发 TunnelOpen → 等 TunnelReady → 返回 200(或 502 失败)。
@@ -33,6 +38,8 @@ import (
 //     直接丢弃;目标是「服务端先说话」的协议(SSH 横幅、SMTP / Redis 问候)时,隧道开头的数据就这么没了;
 //   - 开成功之后会话留着,由 /api/tunnel/close、Agent 侧的 TunnelClose、Agent 断线,或「长时间没有轮询流」来清。
 //     此前 open 一返回就清:用同一个 tunnel_id 再开一次,会把正在用的数据通道删掉;
+//   - 等不到 ready(超时,504)、或者客户端中途走了(502):除了回应客户端,还通知 Agent 把这条隧道关掉(2026-12-25 起)——
+//     Agent 那边的拨号可能还在进行;
 //   - tunnel_id 已在进行中:409(此前照常 200,再开的那一个和原来那个互相顶掉通道)。
 func (r *Relay) handleTunnelOpen(w http.ResponseWriter, req *http.Request) {
 	req, id, err := r.authenticateCtx(req)
@@ -118,10 +125,14 @@ func (r *Relay) handleTunnelOpen(w http.ResponseWriter, req *http.Request) {
 			"accepted":  ready.Accepted,
 			"reason":    ready.Reason,
 		})
-	case <-time.After(10 * time.Second):
+	case <-time.After(tunnelReadyTimeout):
 		writeJSON(w, http.StatusGatewayTimeout, errMap(fmt.Errorf("等待 Agent ready 超时")))
+		// Relay 不等了,通知 Agent 把这条隧道关掉(2026-12-25 起):它那边的拨号可能还在进行(上限 10 秒),不通知的话
+		// 拨出来的连接会留成一条没人用的隧道——Relay 这边没有会话,「长时间没人轮询就关」帮不上它。先回客户端,再通知。
+		conn.tellAgentTunnelClosed(body.TunnelID, "relay stopped waiting for ready")
 	case <-ctx.Done():
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("客户端断开")))
+		conn.tellAgentTunnelClosed(body.TunnelID, "client left before ready")
 	}
 }
 
