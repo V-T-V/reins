@@ -30,6 +30,8 @@ import (
 var tunnelDialTimeout = 10 * time.Second //nolint:gochecknoglobals // 测试要调短
 
 // tunnelWriteTimeout 一块数据写给远端的上限:超过就算写失败,关掉这条隧道。
+// 只在隧道建立的时候读一次、记到会话上(addLocked);写协程读会话自己的那一份,不读这个变量——
+// 测试收尾会把它改回去,那时候上一条用例的写协程可能还没退出(CI 的竞态检测逮到过,PR #47)。
 var tunnelWriteTimeout = 10 * time.Second //nolint:gochecknoglobals // 测试要调短
 
 // 一条隧道的发送队列:最多攒这么多块、每块这么大(第五轮第二十二批,见 HandleData)。
@@ -58,9 +60,11 @@ type tunnelSession struct {
 	udp    bool // UDP 隧道:一帧就是一个数据报,排队时不切开
 
 	// 控制台 → 目标 的数据先排队(最多 tunnelSendQueue 块),由这条隧道自己的写协程写出去(第五轮第二十二批)。
-	sendq     chan []byte
-	done      chan struct{} // 这条隧道关了(写协程和在等队列的人靠它退出)
-	closeOnce sync.Once
+	sendq chan []byte
+	done  chan struct{} // 这条隧道关了(写协程和在等队列的人靠它退出)
+	// 一块数据写出去的上限:隧道建立时从 tunnelWriteTimeout 定下来,之后只读这一份。
+	writeTimeout time.Duration
+	closeOnce    sync.Once
 }
 
 // tunnels 全局实例。
@@ -224,6 +228,7 @@ func (tm *TunnelManager) addLocked(sess *tunnelSession) bool {
 	if sess.done == nil {
 		sess.done = make(chan struct{})
 	}
+	sess.writeTimeout = tunnelWriteTimeout // 这一刻定下来;起写协程之前写,写协程那头看得到
 	tm.tunnels[sess.id] = sess
 	// 写远端在这条隧道自己的协程里做(见 HandleData)
 	go safeCall("tunnel_write", func() { tm.writeLoop(sess) })
@@ -281,13 +286,13 @@ func piecesForSend(sess *tunnelSession, data []byte) [][]byte {
 }
 
 // writeLoop 把发送队列里的数据一块块写给远端,跑在这条隧道自己的协程里。
-// 一块数据 tunnelWriteTimeout 写不出去(或者写出错)就关掉这条隧道——会话清掉、连接关掉、告诉 Relay,
-// 排着队还没写出去的数据随之作废。
+// 一块数据写超时(隧道建立时定下的 sess.writeTimeout)写不出去、或者写出错,就关掉这条隧道——会话清掉、
+// 连接关掉、告诉 Relay,排着队还没写出去的数据随之作废。
 func (tm *TunnelManager) writeLoop(sess *tunnelSession) {
 	for {
 		select {
 		case data := <-sess.sendq:
-			_ = sess.conn.SetWriteDeadline(time.Now().Add(tunnelWriteTimeout)) // W4:写远端 deadline
+			_ = sess.conn.SetWriteDeadline(time.Now().Add(sess.writeTimeout)) // W4:写远端 deadline
 			_, err := sess.conn.Write(data)
 			if !sess.udp {
 				Put32K(data)

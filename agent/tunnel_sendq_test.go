@@ -359,3 +359,41 @@ func TestTargetStalledPastTheWriteTimeoutClosesTheTunnel(t *testing.T) {
 		t.Fatalf("t-dead 的 tunnel_close 应正好 1 个,实际 %+v", got)
 	}
 }
+
+// swapWriteTimeout 直接换掉全局写超时,返回还原函数。只影响这之后建立的隧道(见下一条用例)。
+func swapWriteTimeout(d time.Duration) (restore func()) {
+	old := tunnelWriteTimeout
+	tunnelWriteTimeout = d
+	return func() { tunnelWriteTimeout = old }
+}
+
+// TestWriteTimeoutIsFixedWhenTheTunnelOpens 写超时在隧道建立时就定下来,写协程只读会话自己的那一份、不读全局变量。
+// 修前写协程每写一块都读全局变量:用例收尾把它改回去的时候,上一条隧道的写协程可能还没退出——CI 的竞态检测
+// 逮到过一次(PR #47)。这条用例从行为上盯着:隧道建立之后全局被改短,这条隧道不该跟着变。
+func TestWriteTimeoutIsFixedWhenTheTunnelOpens(t *testing.T) {
+	tm := newTunnelManager(t)
+	readies := captureReadies(t, nil)
+	closes := captureCloses(t)
+	d := newScriptedDial(t, tm)
+	shortenWriteTimeout(t, time.Minute)
+	peer := openReadyTunnel(t, tm, readies, d, "t-snap")
+	defer peer.Close()
+	// 隧道已经建立:这时候全局被改得很短(别的用例收尾时就会发生这样的事)
+	t.Cleanup(swapWriteTimeout(time.Millisecond))
+
+	chunk := bytes.Repeat([]byte("x"), tunnelSendPiece)
+	for i := 1; i <= tunnelSendQueue+1; i++ {
+		done := sendData(tm, "t-snap", chunk)
+		if !returnedWithin(done, 2*time.Second) {
+			t.Fatalf("第 %d 帧(队列还没满)不该等", i)
+		}
+	}
+	// 写协程卡在写上(对端不读)。这条隧道自己的写超时是建立时的 1 分钟,不该被关掉
+	time.Sleep(300 * time.Millisecond)
+	if got := closesFor(closes, "t-snap"); len(got) != 0 {
+		t.Fatalf("隧道建立之后改全局写超时,不该影响这条隧道(它自己的是 1 分钟),实际被关了: %+v", got)
+	}
+	if !tm.has("t-snap") {
+		t.Fatal("隧道不该因为后来改短的全局写超时被关掉")
+	}
+}
