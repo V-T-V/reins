@@ -215,13 +215,12 @@ func (sr *scriptedRelay) wait(t *testing.T, typ, taskID string, d time.Duration)
 	}
 }
 
-// startAgent 起 Agent 连到 scriptedRelay,等它注册。
+// startAgent 起 Agent 连到 scriptedRelay,等它注册。用例结束时主循环一定已经退出(见 startAgentRun)。
 func startAgent(t *testing.T, sr *scriptedRelay, agentID string, maxTasks int, disp *executors.Dispatcher) *Agent {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	a := NewAgent(Config{AgentID: agentID, RelayURL: sr.wsURL, Heartbeat: 15 * time.Second, MaxConcurrentTasks: maxTasks}, disp)
-	go func() { _ = a.Run(ctx) }()
+	startAgentRun(t, ctx, cancel, a.Run)
 	select {
 	case id := <-sr.registered:
 		if id != agentID {

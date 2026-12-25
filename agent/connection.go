@@ -728,13 +728,26 @@ func (a *Agent) handleTunnelOpen(ctx context.Context, wc *wsConn, env proto.Enve
 	tunnelMgr.HandleOpen(open, writeBin)
 }
 
-// handleTransferInit 处理 file_xfer_init。
+// handleTransferInit 处理 file_xfer_init:占住 transferID 就返回,准备文件在自己的协程里做,做完经 transferReady 发 ready。
+//
+// 准备文件可能很久(续传时重算半截的哈希、.part 已满时的快路径),以前在读循环里同步做(2026-12-26 之前)——
+// 算多久读循环卡多久,这个 Agent 上别的隧道、任务、文件传输全排在后面,再大一点自己的看门狗先把连接掐了。
 func (a *Agent) handleTransferInit(ctx context.Context, wc *wsConn, env proto.Envelope) {
 	var init proto.FileTransferInit
 	if err := env.Decode(&init); err != nil {
 		return
 	}
-	ready := transfers.HandleInit(init)
+	transfers.HandleInitAsync(init, func(ready proto.FileTransferReady) { a.transferReady(ctx, wc, init, ready) })
+}
+
+// transferReady 初始化做完了:发 ready;已满快路径直接发 complete;下载起流推数据。
+// 做到一半被取消 / 中断 / 断线作废的初始化不会走到这里(HandleInitAsync 不调它)。
+func (a *Agent) transferReady(ctx context.Context, wc *wsConn, init proto.FileTransferInit, ready proto.FileTransferReady) {
+	if ctx.Err() != nil {
+		// 连接已经没了:ready 发不出去,起了下载流也只会把一条没人等的「已取消」塞进补发队列
+		log.Printf("[xfer] %s 初始化做完时连接已断开,不发 ready", init.TransferID)
+		return
+	}
 	// 发 ready 回 Relay
 	_ = wc.writeEnvelope(ctx, proto.TypeFileTransferReady, "relay", ready)
 

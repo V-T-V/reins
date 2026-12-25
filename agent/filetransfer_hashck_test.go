@@ -347,7 +347,7 @@ func TestWholePartRehashLeavesCheckpointsAsItGoes(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := te.feedPartToHash(target+".part", int64(partLen), sha256.New(), true); err == nil {
+	if _, err := te.feedPartToHash(target+".part", int64(partLen), sha256.New(), true, nil); err == nil {
 		t.Fatal("注入的读错误没有生效")
 	}
 	te.feedFail = nil

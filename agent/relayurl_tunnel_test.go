@@ -18,10 +18,9 @@ import (
 func TestAgentKeepsItsConfiguredRelayURL(t *testing.T) {
 	r1, r2 := newFakeRelay(t), newFakeRelay(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	cfg := Config{AgentID: "failover-cfg-agent", RelayURL: r1.wsURL, RelayURLs: []string{r2.wsURL}, Heartbeat: 15 * time.Second}
 	a := NewAgent(cfg, executors.New())
-	go func() { _ = a.Run(ctx) }()
+	startAgentRun(t, ctx, cancel, a.Run)
 	if id := r1.waitRegister(t, 5*time.Second); id != cfg.AgentID {
 		t.Fatalf("relay1 收到的 agentID 不符: %s", id)
 	}
