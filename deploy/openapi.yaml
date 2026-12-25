@@ -395,7 +395,7 @@ paths:
                 target: { type: string }
       responses:
         "200":
-          description: 已向 Agent 发出开隧道请求(accepted=false 表示 Agent 拒绝,原因在 reason)。开成功之后要立刻开始 GET /api/tunnel/poll 轮询
+          description: 已向 Agent 发出开隧道请求(accepted=false 表示 Agent 拒绝,原因在 reason——目标拨不通时也是 200,原因形如「dial 失败 … i/o timeout」)。开成功之后要立刻开始 GET /api/tunnel/poll 轮询
           content:
             application/json:
               schema:
@@ -406,8 +406,8 @@ paths:
                   reason: { type: string }
         "404": { description: Agent 不在线 }
         "409": { description: "tunnel_id 已在使用(2026-12-23 起;此前照常 200,并顶掉原来那条隧道的数据通道)" }
-        "502": { description: "Agent 在回 ready 之前断线,或 TunnelOpen 发不出去" }
-        "504": { description: 等待 Agent ready 超时(10 秒)
+        "502": { description: "Agent 在回 ready 之前断线,TunnelOpen 发不出去,或等 ready 期间客户端断开" }
+        "504": { description: "等待 Agent ready 超时(15 秒;2026-12-25 前是 10 秒——和 Agent 拨号的上限一样长,目标拨不通时回的就是它;现在 Agent 拨号 10 秒超时的结果先到,回 200 accepted=false)。等不到 ready 或客户端中途走了,Relay 都会通知 Agent 把这条隧道关掉" }
 
   /api/power:
     post:
