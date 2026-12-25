@@ -8,13 +8,19 @@ package main
 //      以前不发取消(Agent 把剩下的整个文件发完),只要写出过字节就记成功。
 //   3. Agent 在下载途中断线(第五轮第十六批):客户端这头必须是错误。以前 Relay 把缓冲里的发完就让应答
 //      正常收尾,客户端看到的是正常的 EOF——整文件下载把半截文件落盘、报成功。
+//   4. Relay 放弃一次传输时让 Agent 一起收尾(第五轮第十八批)。会话在 Agent 回 ready 之前就建好了、占着目标
+//      路径:Relay 只回错误、不发取消,那头的会话一直占到空闲清扫(2 分钟),期间同一个文件重传被
+//      「路径被占用」拒绝。第 1 条修的只是正式传数据时断线的那一处;这几处是同一种漏洞的另外几个阶段——
+//      上传:续传跳字节失败 / 等 ready 超时 / 等 ready 时客户端走了;下载:后两处。
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,8 +44,13 @@ func (zeroReader) Read(b []byte) (int, error) {
 // postInterruptedUpload 发一次上传:先发 300KB(不止一帧),然后请求体出错、连接随之断开。
 // 不等应答(客户端这边拿到的是错误)。
 func postInterruptedUpload(srvURL, transferID string) {
-	q := "agent_id=abort-agent&path=ws%2Fblob.bin&transfer_id=" + transferID + "&size=1000000"
-	req, err := http.NewRequest(http.MethodPost, srvURL+"/api/transfer/upload?"+q, io.MultiReader(
+	postInterruptedUploadWithQuery(srvURL,
+		"agent_id=abort-agent&path=ws%2Fblob.bin&transfer_id="+transferID+"&size=1000000")
+}
+
+// postInterruptedUploadWithQuery 同 postInterruptedUpload,查询串由调用方给。
+func postInterruptedUploadWithQuery(srvURL, query string) {
+	req, err := http.NewRequest(http.MethodPost, srvURL+"/api/transfer/upload?"+query, io.MultiReader(
 		io.LimitReader(zeroReader{}, 300<<10),
 		failingReader{err: io.ErrUnexpectedEOF},
 	))
@@ -77,6 +88,232 @@ func TestInterruptedUploadTellsTheAgentToKeepTheReceivedPart(t *testing.T) {
 			t.Errorf("第 %d 次:上传中断之后 Agent 没收到取消信令(Relay 那头的会话一直占到空闲清扫)", i+1)
 		}
 	}
+}
+
+// expectXferCancel 等 Relay 让 Agent 收掉这次传输;keepPartial 说的是取消信令该不该带 keep_partial。
+func expectXferCancel(t *testing.T, agent *holdingAgent, what, transferID string, keepPartial bool) {
+	t.Helper()
+	select {
+	case cancel := <-agent.cancels:
+		if cancel.TransferID != transferID {
+			t.Errorf("%s:取消信令应针对这次传输 %s,实际 %q", what, transferID, cancel.TransferID)
+		}
+		if cancel.KeepPartial != keepPartial {
+			t.Errorf("%s:取消信令的 keep_partial 应为 %v,实际 %v", what, keepPartial, cancel.KeepPartial)
+		}
+	case <-time.After(3 * time.Second):
+		t.Errorf("%s:Relay 放弃了这次传输,Agent 没收到取消信令(会话占到空闲清扫,期间同一个文件重传被「路径被占用」拒绝)", what)
+	}
+}
+
+// holdReadyUntilDone 拖住假 Agent 的 ready 到用例结束。Relay 早已不等了,收尾时放行的迟到 ready 没人接。
+func holdReadyUntilDone(t *testing.T, agent *holdingAgent) {
+	t.Helper()
+	gate := agent.setHoldReady()
+	t.Cleanup(func() { close(gate) })
+}
+
+// freeHeldDownloadAtCleanup 用例结束时放行假 Agent 里等着 release 的下载发送协程(免得留到进程结束)。
+// 用例自己不关 release 的时候才用。
+func freeHeldDownloadAtCleanup(t *testing.T, agent *holdingAgent) {
+	t.Helper()
+	t.Cleanup(func() { close(agent.release) })
+}
+
+// 续传跳字节(第五轮第十八批):Agent 报了续传偏移,Relay 要把请求体的前 N 字节丢掉。
+//   - 请求体比 N 短:磁盘上的半截比这次的文件大,这次又没带 size(Agent 无从据大小丢弃它)——发这种请求的只有
+//     直接调接口的调用方(CLI 带 sha256 的上传一定带 size);
+//   - 跳到一半客户端的流断了:这一段客户端在满速上传,断线概率与正式传一样。
+//
+// 修前只回 400、不发取消。keep_partial 必须是 true:这一次没往 Agent 的半成品里写过,已有的 .part 原样留着。
+func TestUploadThatCannotSkipToItsResumeOffsetReleasesTheAgent(t *testing.T) {
+	_, srv := newUploadRelay(t)
+	agent := startHoldingAgent(t, srv, "skip-fail", nil, nil, nil)
+	agent.setResumeOffset(1 << 20)
+	waitAgentsOnline(t, srv, "skip-fail")
+
+	t.Run("请求体比续传偏移短", func(t *testing.T) {
+		got := postUploadResult(srv, "skip-fail", "skip-1", []byte("only ten  "))
+		if got.code != http.StatusBadRequest {
+			t.Fatalf("请求体比续传偏移短应回 400,实际 %+v", got)
+		}
+		expectXferCancel(t, agent, "请求体比续传偏移短", "skip-1", true)
+	})
+	t.Run("跳到一半客户端的流断了", func(t *testing.T) {
+		// 300KB 之后请求体出错:离 1MB 的续传偏移还差得远
+		postInterruptedUploadWithQuery(srv.URL,
+			"agent_id=skip-fail&path=ws%2Fblob.bin&transfer_id=skip-2&size=4000000&sha256="+strings.Repeat("a", 64))
+		expectXferCancel(t, agent, "跳到一半客户端的流断了", "skip-2", true)
+	})
+}
+
+// 等 ready 的时候客户端走了(第五轮第十八批)。Agent 可能还在准备(路径检查、打开文件、已满快路径算哈希),
+// 准备完会话就建起来——没人通知它,会话一直占到空闲清扫。请求不带请求体:带的话服务端要等请求体读完
+// 才开始监听连接,察觉不到客户端走了。
+func TestUploadWhoseClientLeavesBeforeReadyReleasesTheAgent(t *testing.T) {
+	_, srv := newUploadRelay(t)
+	agent := startHoldingAgent(t, srv, "gone-early", nil, nil, nil)
+	holdReadyUntilDone(t, agent)
+	waitAgentsOnline(t, srv, "gone-early")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		srv.URL+"/api/transfer/upload?agent_id=gone-early&path=ws%2Fblob.bin&transfer_id=gone-1&size=10", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		resp, derr := (&http.Client{}).Do(req) //nolint:bodyclose // 请求被取消:拿不到应答,拿到了也只读完就关
+		if derr == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case id := <-agent.inits:
+		if id != "gone-1" {
+			t.Fatalf("上传 init 的 transfer_id 应是 gone-1,实际 %q", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Agent 没收到上传 init")
+	}
+	cancel() // 客户端走了
+	expectXferCancel(t, agent, "等 ready 时客户端走了", "gone-1", true)
+}
+
+// 等 ready 超时(第五轮第十八批)。真 Agent 的读循环被别的事占着时才会这么慢——比如已满快路径在读循环里
+// 算一个几 GB 的 .part 的哈希。超时之后 Agent 迟早回 ready、建起会话,得有人让它收掉。
+func TestUploadThatTimesOutWaitingForReadyReleasesTheAgent(t *testing.T) {
+	oldTimeout := xferReadyTimeout
+	xferReadyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { xferReadyTimeout = oldTimeout })
+	_, srv := newUploadRelay(t)
+	agent := startHoldingAgent(t, srv, "slow-ready", nil, nil, nil)
+	holdReadyUntilDone(t, agent)
+	waitAgentsOnline(t, srv, "slow-ready")
+
+	got := postUploadResult(srv, "slow-ready", "slow-1", []byte("0123456789"))
+	if got.code != http.StatusGatewayTimeout {
+		t.Fatalf("Agent 一直不回 ready 应回 504,实际 %+v", got)
+	}
+	expectXferCancel(t, agent, "等 ready 超时", "slow-1", true)
+}
+
+// pauseReader 读第一笔之前先停一会儿。
+type pauseReader struct {
+	after time.Duration
+	next  io.Reader
+	once  bool
+}
+
+func (p *pauseReader) Read(b []byte) (int, error) {
+	if !p.once {
+		p.once = true
+		time.Sleep(p.after)
+	}
+	return p.next.Read(b)
+}
+
+// postUploadBody 同 postUploadResult,请求体由调用方给(不给 size:长度未知的请求体走 chunked)。
+func postUploadBody(srv *httptest.Server, agentID, transferID string, body io.Reader) xferResult {
+	req, err := http.NewRequest(http.MethodPost,
+		srv.URL+"/api/transfer/upload?agent_id="+agentID+"&path=ws%2Fblob.bin&transfer_id="+transferID, body)
+	if err != nil {
+		return xferResult{err: err}
+	}
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		return xferResult{err: err}
+	}
+	defer resp.Body.Close()
+	b, rerr := io.ReadAll(resp.Body)
+	return xferResult{code: resp.StatusCode, body: string(b), err: rerr}
+}
+
+// Relay 中途送不出数据帧了(第五轮第十八批):数据面连接断了,或者这次传输的总超时到了。修前只回 502,
+// Agent 那头的会话开着等后面的数据,占到空闲清扫。这里用总超时来造:请求体发完第一笔之后停一会儿,
+// 等超时过了再往下发——之后每一帧都写不出去。半成品留着(keep_partial):已经写到 Agent 上的都是这个文件的前缀。
+func TestUploadThatRelayStopsForwardingReleasesTheAgent(t *testing.T) {
+	oldTimeout := xferTransferTimeout
+	xferTransferTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { xferTransferTimeout = oldTimeout })
+	_, srv := newUploadRelay(t)
+	agent := startHoldingAgent(t, srv, "no-forward", nil, nil, nil)
+	waitAgentsOnline(t, srv, "no-forward")
+
+	t.Run("数据帧写不出去", func(t *testing.T) {
+		body := io.MultiReader(io.LimitReader(zeroReader{}, 300<<10), // 先发 300KB(不止一帧),写得出
+			&pauseReader{after: 700 * time.Millisecond, next: io.LimitReader(zeroReader{}, 300<<10)}) // 停到超时过了再发
+		got := postUploadBody(srv, "no-forward", "nf-1", body)
+		if got.code != http.StatusBadGateway {
+			t.Fatalf("数据帧写不出去应回 502,实际 %+v", got)
+		}
+		expectXferCancel(t, agent, "数据帧写不出去", "nf-1", true)
+	})
+	t.Run("isLast 帧写不出去", func(t *testing.T) {
+		body := io.MultiReader(io.LimitReader(zeroReader{}, 300<<10),
+			&pauseReader{after: 700 * time.Millisecond, next: strings.NewReader("")}) // 停到超时过了才报 EOF
+		got := postUploadBody(srv, "no-forward", "nf-2", body)
+		if got.code != http.StatusBadGateway {
+			t.Fatalf("isLast 帧写不出去应回 502,实际 %+v", got)
+		}
+		expectXferCancel(t, agent, "isLast 帧写不出去", "nf-2", true)
+	})
+}
+
+// 下载方向:等 ready 的时候客户端走了(第五轮第十八批)。修前这里连请求的 ctx 都没监听——客户端走了,
+// Relay 还干等 30 秒才回 504;Agent 回了 ready 就开始往外发,整个文件白发(keep_partial 对下载没有意义,不查)。
+func TestDownloadWhoseClientLeavesBeforeReadyStopsWaitingAndReleasesTheAgent(t *testing.T) {
+	_, srv := newUploadRelay(t)
+	agent := startHoldingAgent(t, srv, "dl-gone", bytes.Repeat([]byte("NEVER-SENT-"), 1<<10), nil, nil)
+	holdReadyUntilDone(t, agent)
+	freeHeldDownloadAtCleanup(t, agent)
+	waitAgentsOnline(t, srv, "dl-gone")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		srv.URL+"/api/transfer/download?agent_id=dl-gone&path=ws%2Fbig.bin&transfer_id=dl-gone-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		resp, derr := (&http.Client{}).Do(req) //nolint:bodyclose // 请求被取消:拿不到应答,拿到了也只读完就关
+		if derr == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case id := <-agent.downloadInits:
+		if id != "dl-gone-1" {
+			t.Fatalf("下载 init 的 transfer_id 应是 dl-gone-1,实际 %q", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Agent 没收到下载 init")
+	}
+	cancel() // 客户端走了
+	// 3 秒之内要收到:修前要等满 30 秒的超时
+	expectXferCancel(t, agent, "下载等 ready 时客户端走了", "dl-gone-1", true)
+}
+
+// 下载方向:等 ready 超时(第五轮第十八批)。Agent 迟到的 ready 之后跟着的是整个文件,得让它停下。
+func TestDownloadThatTimesOutWaitingForReadyReleasesTheAgent(t *testing.T) {
+	oldTimeout := xferReadyTimeout
+	xferReadyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { xferReadyTimeout = oldTimeout })
+	_, srv := newUploadRelay(t)
+	agent := startHoldingAgent(t, srv, "dl-slow", bytes.Repeat([]byte("NEVER-SENT-"), 1<<10), nil, nil)
+	holdReadyUntilDone(t, agent)
+	freeHeldDownloadAtCleanup(t, agent)
+	waitAgentsOnline(t, srv, "dl-slow")
+
+	got := postDownload(srv, "dl-slow", "dl-slow-1")
+	if got.err != nil || got.code != http.StatusGatewayTimeout {
+		t.Fatalf("Agent 一直不回 ready 应回 504,实际 %+v", got)
+	}
+	expectXferCancel(t, agent, "下载等 ready 超时", "dl-slow-1", true)
 }
 
 func TestClientLeavingADownloadStopsTheAgentAndIsNotASuccess(t *testing.T) {
