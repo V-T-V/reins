@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1186-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1194-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -511,6 +511,7 @@ reins dag list
 | 哈希检查点 | 带期望摘要的上传每写满 64MiB 把哈希的中间状态存到 `<目标>.part.hashck`;续传时只补算检查点之后的那一截(修前每次续传把整个半截重算一遍——半截大到算不完 30 秒就永远续不上,再大 Agent 还可能断线重连);旧版本留下的半截第一次续传仍要整个算一遍,第二次起只补算尾巴;检查点跟着 `.part` 走,上传结束、校验失败、取消时一起删 |
 | 隧道拨号不占读循环 | 开隧道的拨号在自己的协程里跑(修前跑在读循环里——目标不通时拨号要等满 10 秒,这期间该 Agent 上别的隧道、任务、文件传输全排队;真机上另一条可达的隧道等了 8.42 秒、一条 echo 任务 9.47 秒);拨号期间收到关闭或断线,拨出来的连接直接丢;Relay 等不到 ready 或客户端中途走了会通知 Agent 关隧道;Relay 等隧道 ready 的上限 10 → 15 秒,目标不通时拿到的是 Agent 给的原因(`accepted:false`「dial 失败: …」)而不是 504 |
 | 隧道断开的通知 | 隧道在 Agent 那头断掉(远端关了连接、写远端失败)时 Agent 发 `tunnel_close` 给 Relay(修前只在本机关会话,Relay 不知道——轮询流一直挂着,之后往这条隧道 POST 数据照样回 `sent:true`);Relay 的轮询流立刻结束,转发途中的数据请求停下并回 404、带上已转交的字节数;CLI `tunnel -L` 把「对端已关闭」传给本地程序(轮询流结束就半关本地连接;轮询不是 200 时 Relay 的错误体不会混进本地程序收到的数据) |
+| 隧道写远端不占读循环 | Agent 收到隧道数据后先排进这条隧道的发送队列(最多 8MiB)、由它自己的写协程写远端,读循环立刻回去收下一条消息(修前在读循环里同步写:目标暂时不读时最长卡 10 秒,这个 Agent 上别的隧道、任务全排队;实测往不读数据的目标灌 4MiB,期间一条任务 10.2 秒 → 0.62 秒)。队列满了还是要等(没有流控时的背压);一块数据 10 秒写不出去照旧关隧道 |
 | 死连接 watchdog | 半开连接(NAT 超时)2×心跳无收包则强制重连,秒级恢复 |
 | 能力协商 | 分片下载需 Agent `xfer_offset` 能力,旧 Agent 显式拒绝 |
 
@@ -661,12 +662,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 389 |
-| 代码行 | 41,000+(非测试 .go,`wc -l`,2026-12-25 实测) |
+| Go 文件 | 390 |
+| 代码行 | 41,100+(非测试 .go,`wc -l`,2026-12-25 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1186(`^func Test` 全仓口径,2026-12-25) |
+| 测试用例 | 1194(`^func Test` 全仓口径,2026-12-25) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
