@@ -54,6 +54,7 @@ type holdingAgent struct {
 	holdTunnelReady chan struct{}
 	holdComplete    chan struct{}
 	dropAfterData   chan struct{}            // 下载的数据帧发完之后等它关闭,然后断线、不发 isLast(见 setDropAfterData)
+	resumeOffset    int64                    // 上传方向的 ready 报的续传偏移(见 setResumeOffset)
 	closed          []string                 // Relay 让它关掉的 tunnel_id
 	refuse          *proto.FileTransferReady // 设了之后的传输 init 一律回这份 ready(拒绝场景;TransferID 按实际的填)
 	// streamDownloads 下载的数据连发不停(见 setStreamDownloads)。
@@ -96,6 +97,19 @@ func (h *holdingAgent) setDropAfterData() chan struct{} {
 
 func (h *holdingAgent) dropGate() chan struct{} {
 	return h.gateOf(&h.dropAfterData)
+}
+
+// setResumeOffset 之后上传方向的 ready 报这个续传偏移(像磁盘上已有半成品的样子)。
+func (h *holdingAgent) setResumeOffset(n int64) {
+	h.mu.Lock()
+	h.resumeOffset = n
+	h.mu.Unlock()
+}
+
+func (h *holdingAgent) readyResume() int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.resumeOffset
 }
 
 // setRefuse 之后的传输 init 不回「接受」,回这份 ready——考「Agent 拒绝时 Relay 回什么状态码」。
@@ -240,13 +254,17 @@ func startHoldingAgentWith(t *testing.T, srv *httptest.Server, agentID string, c
 						_ = conn.Write(ctx, websocket.MessageText, mustJSON(readyEnv))
 						break
 					}
-					// 下载方向的 ready 带上文件大小(真 Agent 报的是整个文件的大小;这里就是 payload 的长度)
-					readySize := int64(0)
+					// 下载方向的 ready 带上文件大小(真 Agent 报的是整个文件的大小;这里就是 payload 的长度);
+					// 上传方向带上设过的续传偏移
+					readySize, readyResume := int64(0), int64(0)
 					if init.Direction == "download" {
 						readySize = int64(len(h.payload))
+					} else {
+						readyResume = h.readyResume()
 					}
 					sendReady := func(id string) {
-						readyEnv, _ := proto.NewEnvelope(proto.TypeFileTransferReady, agentID, "relay", proto.FileTransferReady{TransferID: id, Accepted: true, Size: readySize})
+						readyEnv, _ := proto.NewEnvelope(proto.TypeFileTransferReady, agentID, "relay", proto.FileTransferReady{
+							TransferID: id, Accepted: true, Size: readySize, ResumeOffset: readyResume})
 						_ = conn.Write(ctx, websocket.MessageText, mustJSON(readyEnv))
 					}
 					if gate := h.readyGate(); gate != nil {

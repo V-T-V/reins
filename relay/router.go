@@ -1643,6 +1643,30 @@ func hexDigit(c byte) bool {
 	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
+// xferReadyTimeout 传输(上传 / 下载)等 Agent 回 ready 的上限;测试里调短。
+// 慢 Agent 初始化、已满快路径算整文件哈希都算在这 30 秒里。
+var xferReadyTimeout = 30 * time.Second //nolint:gochecknoglobals // 测试要调短
+
+// xferTransferTimeout 一次中继传输(上传 / 下载)从头到尾的上限;测试里调短。
+var xferTransferTimeout = 30 * time.Minute //nolint:gochecknoglobals // 测试要调短
+
+// tellAgentToStopXfer Relay 放弃一次传输时让 Agent 一起收尾(2026-12-25)。会话在 Agent 回 ready 之前就建好了、
+// 占着目标路径:Relay 这头只回错误就走了,那头的会话一直占到空闲清扫(2 分钟),期间同一个文件重传被
+// 「路径被占用」拒绝;下载的话 Agent 回了 ready 就开始往外发,整个文件白发。
+// Agent 的读循环按顺序处理信令:取消排在 init 后面,一定在建会话之后被处理——哪怕取消发出时 init 还没处理完。
+// keep_partial:收到的部分是完整文件的前缀,Agent 留着它续传;false 走「取消」,上传连 .part 一起删。
+func tellAgentToStopXfer(conn *wsConn, agentID, transferID, reason string, keepPartial bool) {
+	cancelEnv, err := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
+		proto.FileTransferCancel{TransferID: transferID, Reason: reason, KeepPartial: keepPartial})
+	if err != nil {
+		return
+	}
+	// 不能拿请求的 ctx 写:连接断了它已经取消,多半写不出去(实测 30 次里丢 13 次)
+	notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer notifyCancel()
+	conn.writeJSON(notifyCtx, cancelEnv)
+}
+
 // handleTransferUpload 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
 //
 // Console 用 multipart 或 raw body 上传文件。Relay 做 stream-through：
@@ -1716,7 +1740,7 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		SHA256:     sha256sum,
 	}
 	initEnv, _ := proto.NewEnvelope(proto.TypeFileTransferInit, "relay", agentID, init)
-	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(req.Context(), xferTransferTimeout)
 	defer cancel()
 	if err := conn.writeJSON(ctx, initEnv); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("发送 init 失败: %w", err)))
@@ -1741,15 +1765,22 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		// A6 修复:续传偏移——丢弃 HTTP body 前 N 字节
 		if ready.ResumeOffset > 0 {
 			if _, err := io.CopyN(io.Discard, req.Body, ready.ResumeOffset); err != nil {
+				// 请求体比续传偏移短,或者跳到一半客户端的流断了(这一段客户端在满速上传,断线概率与正式传一样)。
+				// 这一次没往 Agent 的半成品里写过:已有的 .part 原样留着(keep_partial)。
+				log.Printf("[xfer] 续传 %s: 跳过前 %d 字节时请求体断了: %v", transferID, ready.ResumeOffset, err)
+				tellAgentToStopXfer(conn, agentID, transferID, "resume skip failed: "+err.Error(), true)
 				writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("续传 seek 失败: %w", err)))
 				return
 			}
 			log.Printf("[xfer] 续传 %s: 跳过 %d 字节", transferID, ready.ResumeOffset)
 		}
-	case <-time.After(30 * time.Second): // S5:10s→30s,慢 Agent 初始化/已满快路径算 hash
+	case <-time.After(xferReadyTimeout): // S5:10s→30s,慢 Agent 初始化/已满快路径算 hash
+		// Agent 迟早回 ready、建起会话(比如已满快路径的哈希还在算):得有人让它收掉
+		tellAgentToStopXfer(conn, agentID, transferID, "relay stopped waiting for ready", true)
 		writeJSON(w, http.StatusGatewayTimeout, errMap(fmt.Errorf("等待 Agent ready 超时")))
 		return
 	case <-ctx.Done():
+		tellAgentToStopXfer(conn, agentID, transferID, "client left before ready", true)
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("客户端断开等待 ready")))
 		return
 	}
@@ -1775,6 +1806,9 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		if n > 0 {
 			frame := proto.BuildBinaryFrame(transferID, false, buf[:n])
 			if err := writeFrame(frame); err != nil {
+				// 数据帧送不到 Agent 了(数据面连接断了 / 这次传输的总超时到了):会话开着等后面的数据——
+				// 让它收尾。已经写过去的都是这个文件的前缀,留着续传。
+				tellAgentToStopXfer(conn, agentID, transferID, "relay could not forward the data: "+err.Error(), true)
 				writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("WS写失败: %w", err)))
 				return
 			}
@@ -1792,13 +1826,8 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 						Detail: fmt.Sprintf("%s aborted after %d bytes", transferID, totalSent)})
 				}
 				// keep_partial:收到的部分是完整文件的前缀,Agent 留着它续传(以前走「取消」,连 .part 一起删)。
-				cancelEnv, _ := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
-					proto.FileTransferCancel{TransferID: transferID, Reason: "client aborted: " + readErr.Error(), KeepPartial: true})
-				// 不能拿请求的 ctx 写:连接断了它已经取消,多半写不出去(实测 30 次里丢 13 次),Agent 那头的
-				// 会话一直占到空闲清扫、同一个文件马上重传被「路径被占用」拒绝。
-				notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				conn.writeJSON(notifyCtx, cancelEnv)
-				notifyCancel()
+				// 取消信令拿单独的短 ctx 写,理由见 tellAgentToStopXfer。
+				tellAgentToStopXfer(conn, agentID, transferID, "client aborted: "+readErr.Error(), true)
 			}
 			break
 		}
@@ -1810,6 +1839,8 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		frame := proto.BuildBinaryFrame(transferID, true, nil)
 		// H-5:isLast 写错检查(原 ignoring 让 Agent 悬挂→Relay 卡 completeCh 至 30 分钟)
 		if wErr := writeFrame(frame); wErr != nil {
+			// isLast 没送到:Agent 不知道已经传完,会话开着等后面的数据——同上,让它收尾(半成品是完整的前缀)
+			tellAgentToStopXfer(conn, agentID, transferID, "relay could not deliver the last frame: "+wErr.Error(), true)
 			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("isLast 帧写失败: %w", wErr)))
 			return
 		}
@@ -1932,7 +1963,7 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 		return
 	}
 	initEnv, _ := proto.NewEnvelope(proto.TypeFileTransferInit, "relay", agentID, init)
-	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(req.Context(), xferTransferTimeout)
 	defer cancel()
 	if err := conn.writeJSON(ctx, initEnv); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("发送 init 失败: %w", err)))
@@ -1956,8 +1987,15 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 			writeJSON(w, proto.RefusalHTTPStatus(ready.Refuse, ready.Reason), errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
 			return
 		}
-	case <-time.After(30 * time.Second): // S5:10s→30s
+	case <-time.After(xferReadyTimeout): // S5:10s→30s
+		// Agent 迟到的 ready 之后跟着的是整个文件:得让它停下(理由见 tellAgentToStopXfer)
+		tellAgentToStopXfer(conn, agentID, transferID, "relay stopped waiting for ready", true)
 		writeJSON(w, http.StatusGatewayTimeout, errMap(fmt.Errorf("等待 Agent 就绪超时")))
+		return
+	case <-ctx.Done():
+		// 客户端走了就别干等了(2026-12-25;此前要等满上面的超时才收尾)
+		tellAgentToStopXfer(conn, agentID, transferID, "client left before ready", true)
+		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("客户端断开等待 ready")))
 		return
 	}
 
