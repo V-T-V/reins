@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -142,6 +143,7 @@ func (r *Relay) handleTunnelOpen(w http.ResponseWriter, req *http.Request) {
 // Relay 读 body 转为隧道二进制帧发给 Agent。
 // Agent→Console 方向用 GET /api/tunnel/poll 读。
 // 隧道不存在(没开过 / 已关闭)回 404(2026-12-23 起;此前照样往下发,Agent 那边按「隧道不存在」丢弃)。
+// 转发途中隧道关了也回 404、带上已转交的字节数(2026-12-25 起;此前把请求体读完、全部转交之后回 sent:true)。
 func (r *Relay) handleTunnelData(w http.ResponseWriter, req *http.Request) {
 	req, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -162,30 +164,71 @@ func (r *Relay) handleTunnelData(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("agent 不在线")))
 		return
 	}
-	if !conn.xferExists(tunnelID) {
+	// 隧道的数据通道是开隧道时就登记好的;拿它的会话——下面转发的时候要等「隧道还在不在」
+	sess, ok := conn.xferSession(tunnelID)
+	if !ok {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("隧道 %s 不存在或已关闭", tunnelID)))
 		return
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Minute)
 	defer cancel()
 
-	// 读 HTTP body → 隧道二进制帧发给 Agent
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := req.Body.Read(buf)
-		if n > 0 {
-			frame := proto.BuildTunnelFrame(proto.ChanTypeTunnelData, tunnelID, 0, buf[:n])
-			werr := conn.writeBinaryData(ctx, frame)
-			if werr != nil {
-				writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("WS写失败: %w", werr)))
+	// 允许边读请求体边写回应答:HTTP/1 的服务器默认要等请求体读完(或读的那一步松手)才写响应头——
+	// 下面读请求体的协程阻塞在等客户端的下一块时,「隧道已关闭」的 404 就写不出去。
+	_ = http.NewResponseController(w).EnableFullDuplex()
+
+	// 读请求体放到自己的协程里,一块一块递给下面的循环:隧道在 Agent 那头关了(远端关闭 / 写失败)的时候,
+	// 这里多半正等在请求体上,只有把「请求体」「隧道还在不在」「客户端还在不在」放在一起等才醒得过来(2026-12-25 起)。
+	// 此前只在函数开头查一次隧道在不在,之后一直读到请求体结束、全部转交(到了 Agent 那头按「隧道不存在」丢掉),
+	// 最后回 sent:true。
+	chunks := make(chan []byte)
+	bodyErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := req.Body.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				select {
+				case chunks <- chunk:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				bodyErr <- err
 				return
 			}
 		}
-		if err != nil {
-			break
+	}()
+
+	forwarded := 0
+	for {
+		select {
+		case chunk := <-chunks:
+			frame := proto.BuildTunnelFrame(proto.ChanTypeTunnelData, tunnelID, 0, chunk)
+			if werr := conn.writeBinaryData(ctx, frame); werr != nil {
+				writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("WS写失败: %w", werr)))
+				return
+			}
+			forwarded += len(chunk)
+		case err := <-bodyErr:
+			if err == io.EOF {
+				writeJSON(w, http.StatusOK, map[string]any{"tunnel_id": tunnelID, "sent": true})
+			} else {
+				writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("读请求体失败: %w", err)))
+			}
+			return
+		case <-sess.done:
+			// 隧道在转发途中关了:Agent 那头的远端关闭 / 写失败、控制台调了 close、长时间没人轮询。
+			// 剩下的请求体不再转交——回 404 并说明转交了多少,调用方不会把没送到的数据当成已发送。
+			writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("隧道 %s 已关闭(转发途中,已转交 %d 字节)", tunnelID, forwarded)))
+			return
+		case <-ctx.Done():
+			return // 客户端走了:没有人收回应
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tunnel_id": tunnelID, "sent": true})
 }
 
 // handleTunnelPoll GET /api/tunnel/poll —— 拉 Agent→Console 方向的隧道数据。
