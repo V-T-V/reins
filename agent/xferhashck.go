@@ -101,7 +101,8 @@ func (sess *transferSession) maybeCheckpoint() {
 // feedPartToHash 把半截的前 n 字节喂进 hasher:有可用的检查点就只补算检查点之后的那一截,否则从头算。
 // writeCheckpoints 时边算边落检查点,算完把检查点挪到半截的末尾(下一次续传不用补算)。
 // 返回这一次是否用上了检查点。检查点写不了只记日志——下一次续传多算一截,不影响这里算出来的摘要。
-func (te *TransferEngine) feedPartToHash(partPath string, n int64, h hash.Hash, writeCheckpoints bool) (bool, error) {
+// abandoned 不是 nil 的时候算哈希的每一块之前问一次(初始化作废了就回 errInitAbandoned,见 feedExistingToHash)。
+func (te *TransferEngine) feedPartToHash(partPath string, n int64, h hash.Hash, writeCheckpoints bool, abandoned func() bool) (bool, error) {
 	from, used := loadHashCheckpoint(partPath, n, h)
 	if !used {
 		from = 0
@@ -116,7 +117,7 @@ func (te *TransferEngine) feedPartToHash(partPath string, n int64, h hash.Hash, 
 			}
 		}
 	}
-	if err := te.feedExistingToHash(partPath, from, n-from, h, ckpt); err != nil {
+	if err := te.feedExistingToHash(partPath, from, n-from, h, ckpt, abandoned); err != nil {
 		return used, err
 	}
 	if writeCheckpoints && n > 0 {

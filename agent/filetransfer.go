@@ -140,9 +140,15 @@ func (te *TransferEngine) releasePath(path string) {
 // 直接算 hash → 校验 → rename 成正式文件,返回 (sha256Hex, 是否成功)。
 // 成功后 .part 已清理(renamed),调用方需释放 pathInUse 并发 complete。
 // 失败时 .part 被删除(校验/rename 失败),返回 ("", false) 让调用方从头开始。
-func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partPath string, size int64) (string, bool) {
-	// 这条路径上 .part 无论成败都不在了(改名或删除):从「自己写过的半成品」里划掉,它的哈希检查点一起删
+// abandoned 返回 true = 这次初始化已经作废(连接断了):算到哪算哪,.part 原样留着就返回 ("", false),由调用方收手。
+func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partPath string, size int64, abandoned func() bool) (string, bool) {
+	// 这条路径上 .part 无论成败都不在了(改名或删除):从「自己写过的半成品」里划掉,它的哈希检查点一起删。
+	// 半路作废的例外:.part 还在,两样都留着。
+	kept := false
 	defer func() {
+		if kept {
+			return
+		}
 		removeHashCheckpoint(partPath)
 		te.mu.Lock()
 		delete(te.ownedTemp, partPath)
@@ -150,9 +156,18 @@ func (te *TransferEngine) tryCompleteFullPart(init proto.FileTransferInit, partP
 	}()
 	h := sha256.New()
 	// 有哈希检查点就只补算检查点之后的那一截(2026-12-25);这里不落检查点——半截马上就改名或删除了
-	if _, err := te.feedPartToHash(partPath, size, h, false); err != nil {
+	if _, err := te.feedPartToHash(partPath, size, h, false, abandoned); err != nil {
+		if errors.Is(err, errInitAbandoned) {
+			kept = true
+			return "", false
+		}
 		log.Printf("[xfer] 已满快路径 hash 失败 %s: %v", init.TransferID, err)
 		os.Remove(partPath)
+		return "", false
+	}
+	// 检查点就在末尾、一块都不用算的时候上面问不到:改名之前再看一眼
+	if abandoned != nil && abandoned() {
+		kept = true
 		return "", false
 	}
 	hashHex := hex.EncodeToString(h.Sum(nil))
@@ -220,6 +235,10 @@ type transferSession struct {
 	resumeBase int64
 	hashCkPath string
 	hashCkNext int64
+	// 「初始化中」的占位会话(direction == "init",2026-12-26):准备文件还没做完,准备的动作在自己的协程里。
+	// 这期间到了的取消 / 中断记在 initAbort 上("cancel" / "interrupt"),做完再照办;path 是它占着的上传路径
+	// (空 = 没占)。两个都由 te.mu 保护。
+	initAbort string
 }
 
 // MarkDirect 把一个会话记成直连的(数据走 xfer_listen,不经过控制通道)。
@@ -236,33 +255,166 @@ func (te *TransferEngine) MarkDirect(transferID string) {
 // 同一个 transferID 的会话还在时拒绝（2026-12-24）。以前是无条件覆盖：旧会话的文件句柄没人关、
 // 它占着的路径要到重连才清（旧会话收尾时放的是新会话登记的路径）。Relay 那头重复的 ID 本来就回 409，
 // 这里的重复只可能是重放或缺陷。
+//
+// 这里是同步做完的版本(测试在用);读循环走 HandleInitAsync、直连监听走 HandleInitDirect(2026-12-26 起)。
 func (te *TransferEngine) HandleInit(init proto.FileTransferInit) proto.FileTransferReady {
-	ready := proto.FileTransferReady{TransferID: init.TransferID}
+	placeholder, refuse := te.claimInit(&init, false)
+	if refuse != nil {
+		return *refuse
+	}
+	ready, _ := te.finishInit(init, placeholder)
+	return ready
+}
 
+// HandleInitDirect 直连监听用的版本:同步做完,占位从一开始就是直连的——控制通道重连(CloseAll)不撤它。
+// 直连的初始化走的是另一条连接,不该跟着控制通道一起作废。
+func (te *TransferEngine) HandleInitDirect(init proto.FileTransferInit) proto.FileTransferReady {
+	placeholder, refuse := te.claimInit(&init, true)
+	if refuse != nil {
+		return *refuse
+	}
+	ready, _ := te.finishInit(init, placeholder)
+	return ready
+}
+
+// HandleInitAsync 读循环用的版本:占住 transferID 就返回,准备文件在自己的协程里做,做完经 done 交回 ready。
+//
+// 准备文件可能很久:续传时要把已有的 .part 读一遍喂给 SHA-256(旧版本 Agent 留下的半截没有哈希检查点,
+// 整个算一遍)、.part 已满时的快路径也是整文件算一遍。以前都在读循环里同步做——算多久读循环卡多久,
+// 这个 Agent 上别的隧道、任务、文件传输全排在后面(同第五轮第二十批的隧道拨号)。
+// 做到一半被取消 / 中断 / 断线作废的,不调 done:没有人等它的 ready 了。
+func (te *TransferEngine) HandleInitAsync(init proto.FileTransferInit, done func(proto.FileTransferReady)) {
+	placeholder, refuse := te.claimInit(&init, false)
+	if refuse != nil {
+		done(*refuse)
+		return
+	}
+	go safeCall("xfer_init_prepare", func() {
+		defer te.dropPlaceholder(placeholder) // 半路 panic 留下的占位从这里撤(正常返回时它已经不在表里)
+		if ready, live := te.finishInit(init, placeholder); live {
+			done(ready)
+		}
+	})
+}
+
+// xferInitHook 测试用:占住 transferID 之后、耗时部分开始之前调一次(测试拿它把初始化卡住)。生产里是 nil。
+var xferInitHook func(transferID string) //nolint:gochecknoglobals // 测试用
+
+func callXferInitHook(transferID string) {
+	if xferInitHook != nil {
+		xferInitHook(transferID)
+	}
+}
+
+// initAbandonedReason 初始化做到一半连接断了:这次不算数(见 finishInit)。
+const initAbandonedReason = "初始化已作废(连接已断开)"
+
+// errInitAbandoned 初始化做到一半作废了(连接断了),算哈希的那段半路停下。
+var errInitAbandoned = errors.New("初始化已作废")
+
+// claimInit 解析路径、占住 transferID:放进一个「初始化中」的占位会话(查与占在同一段锁里:并发的两个 init
+// 建不出两个会话)。ID 已有会话返回拒绝的 ready。
+func (te *TransferEngine) claimInit(init *proto.FileTransferInit, direct bool) (placeholder *transferSession, refuse *proto.FileTransferReady) {
 	// FT 修复:相对路径解析到 workspace(而非 SYSTEM 的 CWD C:\Windows\System32)。
 	// 之前相对路径 "foo.zip" 会落到 SYSTEM 的 CWD,导致文件散落在系统目录。
 	// 现在统一 join 到 workspace(Agent 启动时配置),与路径策略 Check 的行为一致。
 	init.Path = resolveToWorkspace(init.Path)
 
-	// 先把这个 ID 占上(查与占在同一段锁里:并发的两个 init 建不出两个会话);没建成会话的话收尾时撤掉。
-	placeholder := &transferSession{id: init.TransferID, direction: "init", startTime: time.Now(), lastProg: time.Now()}
+	placeholder = &transferSession{id: init.TransferID, direction: "init", direct: direct, startTime: time.Now(), lastProg: time.Now()}
 	te.mu.Lock()
 	if _, live := te.sessions[init.TransferID]; live {
 		te.mu.Unlock()
 		log.Printf("[xfer] 拒绝重复的 transferID %s", init.TransferID)
-		return refused(&ready, proto.RefuseBusy, "传输 ID 已在进行中")
+		ready := refused(&proto.FileTransferReady{TransferID: init.TransferID}, proto.RefuseBusy, "传输 ID 已在进行中")
+		return nil, &ready
 	}
 	te.sessions[init.TransferID] = placeholder
 	te.mu.Unlock()
+	return placeholder, nil
+}
 
-	ready = te.handleInitClaimed(init, ready)
-
+// finishInit 占住 transferID 之后的准备动作与收尾。live = 这个结果还算数(没被取消 / 中断 / 断线作废)。
+//
+// 准备动作跑在自己的协程里,这期间别的消息照样在读循环里处理,所以 Cancel / Interrupt / CloseAll 可能赶在它做完之前到:
+//   - 取消 / 中断记在占位会话上(initAbort),做完再照办——这会儿就把占位撤掉的话,同一个 ID 的另一次初始化
+//     能挤进来,两次初始化同时动一个 .part;
+//   - 断线(CloseAll)会把占位从表里撤掉:准备动作半路收手(handleInitClaimed),这里什么都不登记、什么都不回。
+func (te *TransferEngine) finishInit(init proto.FileTransferInit, placeholder *transferSession) (ready proto.FileTransferReady, live bool) {
+	callXferInitHook(init.TransferID)
+	ready, sess := te.handleInitClaimed(init, placeholder)
 	te.mu.Lock()
-	if te.sessions[init.TransferID] == placeholder {
+	abort := placeholder.initAbort
+	cur := te.sessions[init.TransferID]
+	switch {
+	case cur == placeholder:
 		delete(te.sessions, init.TransferID) // 被拒 / 已满快路径:没建会话
+		live = true
+	case sess != nil && cur == sess:
+		live = true
+	default:
+		live = false // 占位已经不在表里:初始化做到一半连接断了
 	}
 	te.mu.Unlock()
-	return ready
+	if !live {
+		return refused(&proto.FileTransferReady{TransferID: init.TransferID}, proto.RefuseBusy, initAbandonedReason), false
+	}
+	switch abort {
+	case "cancel":
+		log.Printf("[xfer] 初始化 %s 做完,期间到了取消:不回 ready", init.TransferID)
+		te.Cancel(init.TransferID) // 做完再取消:会话撤掉、.part 删掉
+		return ready, false
+	case "interrupt":
+		log.Printf("[xfer] 初始化 %s 做完,期间到了中断:不回 ready", init.TransferID)
+		te.Interrupt(init.TransferID) // 做完再中断:会话撤掉,.part 留着续传
+		return ready, false
+	}
+	return ready, true
+}
+
+// initDead 这次初始化是不是已经作废:占位不在表里了。做完之前只有 CloseAll 会撤占位(Cancel / Interrupt 把话
+// 留给 initAbort,空闲清扫跳过它)。
+func (te *TransferEngine) initDead(placeholder *transferSession) bool {
+	te.mu.Lock()
+	defer te.mu.Unlock()
+	return te.sessions[placeholder.id] != placeholder
+}
+
+// releaseClaimedPath 放掉占位会话占着的上传路径(初始化被拒 / 收手 / 快路径不建会话)。
+func (te *TransferEngine) releaseClaimedPath(placeholder *transferSession) {
+	te.mu.Lock()
+	defer te.mu.Unlock()
+	if placeholder.path != "" {
+		delete(te.pathInUse, placeholder.path)
+		placeholder.path = ""
+	}
+}
+
+// abandonInit 收手:初始化做到一半连接断了,这次不算数。关掉打开的文件、放掉路径占用,回一条「作废」的拒绝。
+//
+// 路径占到这一刻才放:CloseAll 撤占位时特意留着它——收手之前,重连后的新传输动不了正在被读的半截。
+// 以前没有这一步(初始化在读循环里同步做,断线后照样登记会话、回 ready):死连接上留下一个没人管的会话,
+// 它登记的路径也没在 pathInUse 里,同一文件能再起一次上传。
+func (te *TransferEngine) abandonInit(placeholder *transferSession, f *os.File) proto.FileTransferReady {
+	if f != nil {
+		f.Close()
+	}
+	te.releaseClaimedPath(placeholder)
+	log.Printf("[xfer] 初始化 %s 作废:连接已断开", placeholder.id)
+	return refused(&proto.FileTransferReady{TransferID: placeholder.id}, proto.RefuseBusy, initAbandonedReason)
+}
+
+// dropPlaceholder 占位还在表里就撤掉,路径占用跟着放(初始化半路 panic 时留下的)。
+func (te *TransferEngine) dropPlaceholder(placeholder *transferSession) {
+	te.mu.Lock()
+	defer te.mu.Unlock()
+	if te.sessions[placeholder.id] != placeholder {
+		return
+	}
+	delete(te.sessions, placeholder.id)
+	if placeholder.path != "" {
+		delete(te.pathInUse, placeholder.path)
+		placeholder.path = ""
+	}
 }
 
 // refused 填一条拒绝:原因给人看,种类给 Relay 与直连监听定 HTTP 状态码(2026-12-24)。
@@ -275,12 +427,18 @@ func refused(ready *proto.FileTransferReady, kind, reason string) proto.FileTran
 }
 
 // handleInitClaimed 占住 transferID 之后的准备动作:路径策略、续传、打开文件、登记会话。
-// 建成的会话覆盖 HandleInit 放进去的占位;没建成的由 HandleInit 收尾时撤掉占位。
-func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready proto.FileTransferReady) proto.FileTransferReady {
+// 建成的会话覆盖占位,经 sess 交回;没建成的(被拒 / 已满快路径 / 中途作废)sess 为 nil,占位由 finishInit 收尾时撤掉。
+//
+// 准备动作可能很久(重算半截),做的同时这条连接可能已经断了:占路径、算哈希的每一块之前、登记会话时都看一眼
+// 占位还在不在(initDead),不在就收手(abandonInit)。登记那一关和查占位在同一段锁里——收手之后才断的,
+// 会话由 CloseAll 撤;断了之后才登记的,不存在。
+func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, placeholder *transferSession) (ready proto.FileTransferReady, sess *transferSession) {
+	ready = proto.FileTransferReady{TransferID: init.TransferID}
+	abandoned := func() bool { return te.initDead(placeholder) }
 	// B3 修复：路径穿越校验（upload 和 download 都校验）
 	if te.policy != nil && te.policy.check != nil {
 		if err := te.policy.check(init.Path); err != nil {
-			return refused(&ready, proto.RefusePolicy, "路径策略拒绝: "+err.Error())
+			return refused(&ready, proto.RefusePolicy, "路径策略拒绝: "+err.Error()), nil
 		}
 	}
 
@@ -290,12 +448,17 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// CLI 重试换新 transferID 但相同 path,两个 session 同时 O_APPEND 同一 .part →
 		// 数据双写 → SHA256 不匹配 → HTTP 500。这里用 pathInUse 拒绝并发同 path。
 		te.mu.Lock()
+		if te.sessions[init.TransferID] != placeholder {
+			te.mu.Unlock() // 已经断了:路径还没占,什么都不用放
+			return refused(&ready, proto.RefuseBusy, initAbandonedReason), nil
+		}
 		if _, inUse := te.pathInUse[init.Path]; inUse {
 			te.mu.Unlock()
 			log.Printf("[xfer] 拒绝并发同 path %s(被占用)", init.Path)
-			return refused(&ready, proto.RefuseBusy, "该路径正在被另一个传输占用,请稍后重试")
+			return refused(&ready, proto.RefuseBusy, "该路径正在被另一个传输占用,请稍后重试"), nil
 		}
 		te.pathInUse[init.Path] = struct{}{}
+		placeholder.path = init.Path // 这条路径是占位会话占的:CloseAll 撤它时留着,收手 / 被拒时由它放
 		// 这一片所属的家族此刻有动静:孤儿清扫据此放过同一次上传里早已传完的分片(见 sweepOrphanParts)
 		if family, ok := partFamily(filepath.Base(init.Path)); ok {
 			te.noteLocked(&te.familySeen, family)
@@ -334,15 +497,18 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 			resumeOffset = 0
 		}
 		if init.Size > 0 && resumeOffset == init.Size {
-			actualSHA, ok := te.tryCompleteFullPart(init, partPath, resumeOffset)
+			actualSHA, ok := te.tryCompleteFullPart(init, partPath, resumeOffset, abandoned)
+			if !ok && abandoned() {
+				return te.abandonInit(placeholder, nil), nil // 算到一半连接断了:.part 原样留着
+			}
 			if ok {
-				te.releasePath(init.Path) // 已满快路径不建 session,手动释放
+				te.releaseClaimedPath(placeholder) // 已满快路径不建 session,手动释放
 				ready.Accepted = true
 				ready.ResumeOffset = resumeOffset
 				ready.Size = init.Size
 				ready.Reason = "ALREADY_COMPLETE:" + actualSHA // 约定前缀,携带 SHA
 				log.Printf("[xfer] 已满快路径 %s: .part=%d 直接完成 sha256=%s", init.TransferID, resumeOffset, actualSHA[:16])
-				return ready
+				return ready, nil
 			}
 			// 快路径失败(hash 校验失败等):.part 已被清理,从头开始
 			resumeOffset = 0
@@ -351,8 +517,8 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// 打开/创建 .part 文件(追加模式)
 		f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
-			te.releasePath(init.Path)
-			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error())
+			te.releaseClaimedPath(placeholder)
+			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error()), nil
 		}
 		// 记下这是本进程自己写的半成品:孤儿清扫只删记过的 .part(用户自己的 *.part 文件不碰)
 		te.mu.Lock()
@@ -363,6 +529,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		// 现在把已有 .part 内容喂给 hash,使最终 Sum 覆盖完整文件。
 		// 有哈希检查点就只补算检查点之后的那一截(2026-12-25,见 xferhashck.go):修前每次续传都从第 0 个字节算起,
 		// 半截大了 Relay 等 ready 等不到(30 秒,回 504),再大 Agent 的读循环一直卡在这里、自己的看门狗把连接掐掉。
+		// 读循环那一半 2026-12-26 修掉:这段计算在自己的协程里(HandleInitAsync),连接断了算到当前这一块就收手。
 		// 只有带期望摘要的上传落检查点(这种上传才会续传);从头收的时候旧检查点一并清掉。
 		h := sha256.New()
 		checkpointed := init.SHA256 != ""
@@ -372,7 +539,10 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		}
 		if resumeOffset > 0 {
 			startedAt, fedBefore := time.Now(), te.hashFed.Load()
-			used, ferr := te.feedPartToHash(partPath, resumeOffset, h, checkpointed)
+			used, ferr := te.feedPartToHash(partPath, resumeOffset, h, checkpointed, abandoned)
+			if errors.Is(ferr, errInitAbandoned) {
+				return te.abandonInit(placeholder, f), nil // 算到一半连接断了:半截原样留着
+			}
 			if ferr == nil {
 				if used {
 					log.Printf("[xfer] 续传 %s: 哈希检查点可用,只补算了 %d 字节(%s)",
@@ -389,8 +559,8 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 				discardPart(partPath)
 				f, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 				if err != nil {
-					te.releasePath(init.Path)
-					return refused(&ready, proto.RefuseIO, "重置续传文件失败: "+err.Error())
+					te.releaseClaimedPath(placeholder)
+					return refused(&ready, proto.RefuseIO, "重置续传文件失败: "+err.Error()), nil
 				}
 				h = sha256.New()
 				resumeOffset = 0
@@ -399,16 +569,22 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 			// 从头收:新半截的第一个字节还没写,旧检查点(如果有)说的是别的半截
 			removeHashCheckpoint(partPath)
 		}
-		te.mu.Lock()
-		te.sessions[init.TransferID] = &transferSession{
+		sess = &transferSession{
 			id: init.TransferID, direction: "upload", path: init.Path,
 			file: f, total: init.Size, startTime: time.Now(), lastProg: time.Now(),
 			expectedSHA256: init.SHA256,
 			hash:           h, // C2/P0-D2:增量 hash(续传时已喂入已有部分)
+			direct:         placeholder.direct,
 			resumeBase:     resumeOffset,
 			hashCkPath:     ckPath, // 不落检查点时是空串
 			hashCkNext:     resumeOffset + hashCheckpointEvery,
 		}
+		te.mu.Lock()
+		if te.sessions[init.TransferID] != placeholder {
+			te.mu.Unlock()
+			return te.abandonInit(placeholder, f), nil
+		}
+		te.sessions[init.TransferID] = sess
 		te.mu.Unlock()
 		ready.Accepted = true
 		ready.ResumeOffset = resumeOffset
@@ -419,19 +595,19 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		info, err := os.Stat(init.Path)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return refused(&ready, proto.RefuseNotFound, "文件不存在: "+err.Error())
+				return refused(&ready, proto.RefuseNotFound, "文件不存在: "+err.Error()), nil
 			}
-			return refused(&ready, proto.RefuseIO, "读取文件信息失败: "+err.Error())
+			return refused(&ready, proto.RefuseIO, "读取文件信息失败: "+err.Error()), nil
 		}
 		// R5+Q5:offset 边界检查。
 		// offset 超过文件大小直接拒绝(用 >= 而非 >,offset==size 是空下载,静默成功易误导)。
 		if init.Offset > 0 && init.Offset >= info.Size() {
 			return refused(&ready, proto.RefuseInvalid,
-				fmt.Sprintf("offset %d 超过或等于文件大小 %d(无数据可读)", init.Offset, info.Size()))
+				fmt.Sprintf("offset %d 超过或等于文件大小 %d(无数据可读)", init.Offset, info.Size())), nil
 		}
 		f, err := os.Open(init.Path)
 		if err != nil {
-			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error())
+			return refused(&ready, proto.RefuseIO, "打开文件失败: "+err.Error()), nil
 		}
 		// O3+R5:分片下载支持 + limit 收敛。
 		// - Offset > 0 时 Seek 到指定偏移开始读
@@ -450,7 +626,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 				if limit == 0 {
 					f.Close()
 					return refused(&ready, proto.RefuseInvalid,
-						fmt.Sprintf("offset %d + limit %d 越界(文件大小 %d),无可读数据", init.Offset, init.Size, info.Size()))
+						fmt.Sprintf("offset %d + limit %d 越界(文件大小 %d),无可读数据", init.Offset, init.Size, info.Size())), nil
 				}
 				log.Printf("[xfer] limit 收敛 %s: offset=%d + limit=%d > size=%d → limit=%d",
 					init.TransferID, init.Offset, init.Size, info.Size(), limit)
@@ -459,21 +635,27 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 		if init.Offset > 0 {
 			if _, err := f.Seek(init.Offset, 0); err != nil {
 				f.Close()
-				return refused(&ready, proto.RefuseIO, "Seek 失败: "+err.Error())
+				return refused(&ready, proto.RefuseIO, "Seek 失败: "+err.Error()), nil
 			}
 		}
-		te.mu.Lock()
-		te.sessions[init.TransferID] = &transferSession{
+		sess = &transferSession{
 			id: init.TransferID, direction: "download", path: init.Path,
 			file: f, total: info.Size(), limit: limit, startTime: time.Now(), lastProg: time.Now(),
+			direct: placeholder.direct,
 		}
+		te.mu.Lock()
+		if te.sessions[init.TransferID] != placeholder {
+			te.mu.Unlock()
+			return te.abandonInit(placeholder, f), nil
+		}
+		te.sessions[init.TransferID] = sess
 		te.mu.Unlock()
 		ready.Accepted = true
 		ready.Size = info.Size()
 		log.Printf("[xfer] 下载会话 %s 就绪: path=%s size=%d offset=%d limit=%d", init.TransferID, init.Path, info.Size(), init.Offset, limit)
 	}
 
-	return ready
+	return ready, sess
 }
 
 // feedExistingToHash 把 path 文件从 from 起的 n 字节喂给 hasher(用于续传 hash 初始化)。
@@ -481,7 +663,8 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, ready p
 // 算了多少字节累加在 te.hashFed 上(测试据此看续传前重算了多少)。
 // ckpt 不是 nil 的时候,每算满 hashCheckpointEvery 字节调一次(参数是算到了文件的第几个字节)——用来落哈希检查点;
 // 写不写得出检查点不影响这里的结果。
-func (te *TransferEngine) feedExistingToHash(path string, from, n int64, h hash.Hash, ckpt func(offset int64)) error {
+// abandoned 不是 nil 的时候,每块之前问一次;它说作废了就立刻回 errInitAbandoned(这一块不读不算)。
+func (te *TransferEngine) feedExistingToHash(path string, from, n int64, h hash.Hash, ckpt func(offset int64), abandoned func() bool) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -497,6 +680,9 @@ func (te *TransferEngine) feedExistingToHash(path string, from, n int64, h hash.
 	var read int64
 	next := from + hashCheckpointEvery
 	for read < n {
+		if abandoned != nil && abandoned() {
+			return errInitAbandoned
+		}
 		if te.feedFail != nil {
 			if err := te.feedFail(from + read); err != nil {
 				return err
@@ -532,13 +718,17 @@ func (te *TransferEngine) feedExistingToHash(path string, from, n int64, h hash.
 // P0-D1 修复:整个函数体在 sess.mu.Lock 内串行执行,
 // 保证 file.Write + hash.Write + bytesDone 的顺序一致(多 goroutine 并发调用时)。
 //
-// 返回 false = 会话已经不在(超时清扫 / 取消 / 前一段数据已经出了终态):这一段什么都没写,
+// 返回 false = 会话已经不在(超时清扫 / 取消 / 前一段数据已经出了终态),或者它还在初始化、文件还没打开
+// (2026-12-26):这一段什么都没写,
 // 也没有发终态——调用方别接着喂、干等终态(2026-12-24)。
 func (te *TransferEngine) ReceiveUploadData(transferID string, data []byte, isLast bool, progressCb func(proto.FileTransferProgress), completeCb func(proto.FileTransferComplete)) bool {
 	te.mu.Lock()
 	sess, ok := te.sessions[transferID]
 	te.mu.Unlock()
-	if !ok {
+	if !ok || sess.direction == "init" {
+		// 会话不在,或者只是「初始化中」的占位(文件还没打开):ready 都没回,这帧数据来早了。
+		// 占位的 file 是 nil——不拦的话 os.File 对 nil 写回 invalid argument,被当成写失败:发一条终态、
+		// 撤掉还在初始化的占位。当作会话不在,什么都不写。
 		return false
 	}
 
@@ -768,6 +958,12 @@ func (te *TransferEngine) dropSession(transferID string, sess *transferSession) 
 func (te *TransferEngine) Interrupt(transferID string) {
 	te.mu.Lock()
 	sess, ok := te.sessions[transferID]
+	if ok && sess.direction == "init" {
+		sess.initAbort = "interrupt" // 还在初始化:记下,做完再照办。占位留着,同一个 ID 的另一次初始化挤不进来
+		te.mu.Unlock()
+		log.Printf("[xfer] %s 还在初始化,中断留到它做完", transferID)
+		return
+	}
 	if ok {
 		delete(te.sessions, transferID)
 		if sess.path != "" {
@@ -791,6 +987,12 @@ func (te *TransferEngine) Interrupt(transferID string) {
 func (te *TransferEngine) Cancel(transferID string) {
 	te.mu.Lock()
 	sess, ok := te.sessions[transferID]
+	if ok && sess.direction == "init" {
+		sess.initAbort = "cancel" // 还在初始化:记下,做完再照办。占位留着,同一个 ID 的另一次初始化挤不进来
+		te.mu.Unlock()
+		log.Printf("[xfer] 取消 %s(还在初始化,留到它做完)", transferID)
+		return
+	}
 	if ok {
 		delete(te.sessions, transferID)
 		if sess.path != "" {
@@ -814,6 +1016,9 @@ func (te *TransferEngine) Cancel(transferID string) {
 // CloseAll 关闭所有中继会话（连接断开时）。
 // 直连会话不在此列(2026-12-24):它们的数据走 xfer_listen、不经过这条连接。以前是一起关——
 // 控制通道重连一下,局域网里正在传的那一条跟着失败;它们占着的路径也一起被清空。
+//
+// 还在初始化的占位会话(2026-12-26)照撤——连接都没了,它的 ready 没处发;但它在读的半截所在的路径先占着,
+// 等它自己收手时放(abandonInit)。这会儿就放的话,重连后的新传输马上能来动同一个 .part。
 func (te *TransferEngine) CloseAll() {
 	te.mu.Lock()
 	kept := make(map[string]*transferSession)
@@ -830,6 +1035,9 @@ func (te *TransferEngine) CloseAll() {
 		if s.file != nil {
 			s.file.Close()
 		}
+		if s.direction == "init" && s.path != "" {
+			keptPaths[s.path] = struct{}{}
+		}
 		ids = append(ids, id)
 	}
 	te.sessions = kept
@@ -845,11 +1053,13 @@ func (te *TransferEngine) CloseAll() {
 // "路径被占用"永久拒绝)。活动会话每 500ms 刷新 lastProg,不受影响。
 // 正在发的下载也不受影响(2026-12-24):进度回调 500ms 才发一次,慢链路上两块之间可以隔很久,
 // 按上一次进度的时刻算会把它当空闲掐掉;这类会话自己会收尾。
+// 「初始化中」的占位也不碰(2026-12-26):它还没有进度可记,占着的路径要等初始化自己收手时放——这里撤掉它,
+// 那条路径就没人放了;初始化做完也会发现自己被撤、白白作废。
 func (te *TransferEngine) sweepIdleSessions(threshold time.Duration) int {
 	te.mu.Lock()
 	var freed []string
 	for id, s := range te.sessions {
-		if s.streaming {
+		if s.streaming || s.direction == "init" {
 			continue
 		}
 		if time.Since(s.lastProg) > threshold {

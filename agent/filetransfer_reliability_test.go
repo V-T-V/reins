@@ -78,7 +78,7 @@ func TestTryCompleteFullPartSuccess(t *testing.T) {
 	sha, ok := te.tryCompleteFullPart(proto.FileTransferInit{
 		TransferID: "full-1", Direction: "upload", Path: target,
 		Size: int64(len(content)), SHA256: expectedSHA,
-	}, partPath, int64(len(content)))
+	}, partPath, int64(len(content)), nil)
 
 	if !ok {
 		t.Fatal("已满快路径应成功")
@@ -116,7 +116,7 @@ func TestTryCompleteFullPartHashMismatch(t *testing.T) {
 	_, ok := te.tryCompleteFullPart(proto.FileTransferInit{
 		TransferID: "bad-1", Path: target, Size: int64(len(content)),
 		SHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-	}, partPath, int64(len(content)))
+	}, partPath, int64(len(content)), nil)
 
 	if ok {
 		t.Error("hash 不匹配应返回 false")

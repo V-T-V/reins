@@ -338,7 +338,8 @@ func (s *xferDirectServer) handleBegin(w http.ResponseWriter, r *http.Request) {
 	if body.Direction == "download" && body.Limit > 0 {
 		init.Size = body.Limit // 与中继分片下载同约定:分片模式下 Size 复用为 limit
 	}
-	ready := transfers.HandleInit(init)
+	// 占位从一开始就是直连的:初始化做到一半赶上控制通道重连,不被 CloseAll 撤掉(2026-12-26)
+	ready := transfers.HandleInitDirect(init)
 	if ready.Accepted {
 		transfers.MarkDirect(init.TransferID)
 	}
