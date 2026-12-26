@@ -136,6 +136,21 @@ func (te *TransferEngine) releasePath(path string) {
 	te.mu.Unlock()
 }
 
+// sessionHoldsPath 这条会话有没有在它的路径上占位。路径占用只有上传会去占(初始化中的占位是替上传占的);
+// 下载不查也不占——它读的是正式文件,上传写的是 .part。
+func sessionHoldsPath(s *transferSession) bool { return s.path != "" && s.direction != "download" }
+
+// releaseSessionPathLocked 会话退出时放掉它占着的路径(调用方持有 te.mu)。
+// 只放自己占过的(2026-12-26 起,第五轮第二十五批):此前不分方向,下载的收尾(读完 / 取消 / 中断 / 空闲清扫)照样
+// delete(pathInUse, 自己的路径)——删掉的是同一条路径上正在进行的上传占的那一份,之后第二次上传就被接受了,
+// 还被当成第一次的续传(真机上:第二个会话从第一个已写的字节接着写)。两个会话往同一个 .part 里写,落盘的内容是
+// 两边交错出来的,而上传的摘要只对各自收到的字节算、不重读磁盘——报成功的未必是一份好文件。
+func (te *TransferEngine) releaseSessionPathLocked(s *transferSession) {
+	if sessionHoldsPath(s) {
+		delete(te.pathInUse, s.path)
+	}
+}
+
 // tryCompleteFullPart 是 R2 已满快路径:当 .part 文件已达到声明大小,
 // 直接算 hash → 校验 → rename 成正式文件,返回 (sha256Hex, 是否成功)。
 // 成功后 .part 已清理(renamed),调用方需释放 pathInUse 并发 complete。
@@ -799,7 +814,7 @@ func (te *TransferEngine) completeUpload(id string, success bool, bytes int64, h
 	sess, hadSession := te.sessions[id]
 	delete(te.sessions, id)
 	if hadSession && sess.path != "" {
-		delete(te.pathInUse, sess.path)         // R1:释放 path 占用
+		te.releaseSessionPathLocked(sess)       // R1:释放 path 占用(只有占过的才放)
 		delete(te.ownedTemp, sess.path+".part") // 半成品已改名或已删除:不再是自己写过的在途文件
 	}
 	te.mu.Unlock()
@@ -946,9 +961,7 @@ func (te *TransferEngine) dropSession(transferID string, sess *transferSession) 
 	te.mu.Lock()
 	if te.sessions[transferID] == sess {
 		delete(te.sessions, transferID)
-		if sess.path != "" {
-			delete(te.pathInUse, sess.path)
-		}
+		te.releaseSessionPathLocked(sess)
 	}
 	te.mu.Unlock()
 }
@@ -966,9 +979,7 @@ func (te *TransferEngine) Interrupt(transferID string) {
 	}
 	if ok {
 		delete(te.sessions, transferID)
-		if sess.path != "" {
-			delete(te.pathInUse, sess.path) // R1:释放 path 占用
-		}
+		te.releaseSessionPathLocked(sess) // R1:释放 path 占用(只有占过的才放)
 	}
 	te.mu.Unlock()
 	if !ok {
@@ -995,9 +1006,7 @@ func (te *TransferEngine) Cancel(transferID string) {
 	}
 	if ok {
 		delete(te.sessions, transferID)
-		if sess.path != "" {
-			delete(te.pathInUse, sess.path) // R1:释放 path 占用
-		}
+		te.releaseSessionPathLocked(sess) // R1:释放 path 占用(只有占过的才放)
 	}
 	te.mu.Unlock()
 	if ok {
@@ -1027,8 +1036,8 @@ func (te *TransferEngine) CloseAll() {
 	for id, s := range te.sessions {
 		if s.direct {
 			kept[id] = s
-			if s.path != "" {
-				keptPaths[s.path] = struct{}{}
+			if sessionHoldsPath(s) {
+				keptPaths[s.path] = struct{}{} // 直连的上传(和初始化中的占位)占着的路径照旧留着;下载不占路径,别替它记上
 			}
 			continue
 		}
@@ -1066,9 +1075,7 @@ func (te *TransferEngine) sweepIdleSessions(threshold time.Duration) int {
 			if s.file != nil {
 				s.file.Close()
 			}
-			if s.path != "" {
-				delete(te.pathInUse, s.path)
-			}
+			te.releaseSessionPathLocked(s)
 			delete(te.sessions, id)
 			freed = append(freed, id)
 		}
