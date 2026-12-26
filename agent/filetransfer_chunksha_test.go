@@ -20,7 +20,7 @@ func runSingleChunkUpload(t *testing.T, tmp, name string, content []byte, expect
 	t.Helper()
 	target := filepath.Join(tmp, name)
 	te := &TransferEngine{
-		sessions: make(map[string]*transferSession), pathInUse: make(map[string]struct{}),
+		sessions: make(map[string]*transferSession), pathInUse: make(map[string]string),
 		policy: &fileTransferPolicy{check: allowAllPaths}, workspace: tmp,
 	}
 	init := proto.FileTransferInit{

@@ -404,7 +404,7 @@ func TestCloseAllKeepsDirectSessions(t *testing.T) {
 	if _, live := te.session("direct-up"); !live {
 		t.Fatal("直连上传会话被 CloseAll 掐掉了")
 	}
-	if _, busy := te.pathInUse[up]; !busy {
+	if _, busy := te.pathInUse[pathKey(up)]; !busy {
 		t.Error("直连上传会话还活着,它占着的路径不该被放掉(否则两个会话写同一个 .part)")
 	} else if ready := te.HandleInit(proto.FileTransferInit{TransferID: "other-up", Direction: "upload", Path: up, Size: 1}); ready.Accepted {
 		t.Error("同一个路径还有一个直连上传在传,不该再开一个")

@@ -16,7 +16,7 @@ func newDupTestEngine(t *testing.T) (*TransferEngine, string) {
 	tmp := t.TempDir()
 	return &TransferEngine{
 		sessions:  make(map[string]*transferSession),
-		pathInUse: make(map[string]struct{}),
+		pathInUse: make(map[string]string),
 		policy:    &fileTransferPolicy{check: allowAllPaths},
 		workspace: tmp,
 	}, tmp
@@ -103,7 +103,7 @@ func TestTransferInitRejectsDuplicateUploadIDAndKeepsThePathClaim(t *testing.T) 
 
 	te.Cancel("dup-2") // 旧会话结束
 	te.mu.Lock()
-	_, stuck := te.pathInUse[targetA]
+	_, stuck := te.pathInUse[pathKey(targetA)]
 	te.mu.Unlock()
 	if stuck {
 		t.Error("旧会话结束了,它占着的路径没放掉(以后往这个路径的上传会一直被拒)")

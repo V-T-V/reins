@@ -25,7 +25,7 @@ func sweepEngine(t *testing.T) *TransferEngine {
 	t.Helper()
 	te := &TransferEngine{
 		sessions:  make(map[string]*transferSession),
-		pathInUse: make(map[string]struct{}),
+		pathInUse: make(map[string]string),
 		policy:    &fileTransferPolicy{check: allowAllPaths},
 		workspace: t.TempDir(),
 	}
