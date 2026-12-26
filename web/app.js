@@ -1141,8 +1141,15 @@
       state.auditLoaded = true;
       state.auditOffset = offset || 0;
       state.auditTotal = data.total || 0;
+      // 匹配的记录超过单次可翻页的上限(第五轮第三十五批起 Relay 用 truncated 说明):给出提示,分页条的总数带「+」
+      var note = document.getElementById("audit-note");
+      if (note) {
+        note.innerHTML = data.truncated
+          ? '<span style="color:#d29922">⚠ 匹配的记录超过 ' + esc(String(data.total)) + " 条,只能翻看最新的 " + esc(String(data.total)) + " 条;更早的请缩小时间范围,或按事件 / Agent 筛选</span>"
+          : "";
+      }
       renderAuditRows(data.entries || []);
-      renderPager("audit", state.auditOffset, data.count || 0, data.total || 0);
+      renderPager("audit", state.auditOffset, data.count || 0, data.total || 0, !!data.truncated);
     } catch (e) {
       if (!silent) alert("审计加载失败: " + e.message);
     }
@@ -1208,7 +1215,8 @@
   };
 
   // --- 分页条渲染(hist/audit 共用) ---
-  function renderPager(prefix, offset, count, total) {
+  // more = 总数只是下限(审计查询被截断):写成「共 20000+ 条」
+  function renderPager(prefix, offset, count, total, more) {
     var info = document.getElementById(prefix + "-pageinfo");
     var prev = document.getElementById(prefix + "-prev");
     var next = document.getElementById(prefix + "-next");
@@ -1218,7 +1226,7 @@
     } else {
       var page = Math.floor(offset / PAGE_SIZE) + 1;
       var pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-      info.textContent = "第 " + page + "/" + pages + " 页 · 共 " + total + " 条";
+      info.textContent = "第 " + page + "/" + pages + " 页 · 共 " + total + (more ? "+" : "") + " 条";
     }
     if (prev) prev.disabled = offset <= 0;
     if (next) next.disabled = offset + count >= total;
