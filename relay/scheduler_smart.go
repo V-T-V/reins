@@ -54,6 +54,7 @@ func parseMonitorLoad(msg string) (cpu, memPct float64, ok bool) {
 //  2. 排序:负载综合分 CPU*0.4 + Mem*0.3 + 在途任务数*10 升序(任务权重最高——
 //     一个在途任务(10 分)重于 25% CPU 差距;CPU/内存来自 monitor 采样缓存,
 //     TTL 内的采样参与评分,过期/无采样按 0 处理=无数据不阻塞调度)
+//     同分时取 Agent ID 最小的那台(候选按 ID 升序 + 稳定排序;第五轮第三十三批——此前同分等于随机挑一台)
 //  3. 返回最优
 func (r *Relay) SelectBestAgent(tag, taskType string) (string, error) {
 	return r.SelectBestAgentForTenant(tag, taskType, "")

@@ -250,7 +250,9 @@ func printDiagResults(results map[string]*diagResult) {
 		}
 	}
 	textf("汇总: ✅ %d 健康 | ⚠️ %d 告警 | ❌ %d 异常\n\n", healthy, warning, critical)
-	for _, r := range results {
+	// 结果块按 Agent ID 排序(第五轮第三十三批——此前按 map 的遍历序,每台的结果块每次运行的先后都不同)
+	for _, aid := range sortedKeys(results) {
+		r := results[aid]
 		status := "✅"
 		if !r.Online || !r.Healthy {
 			status = "❌"

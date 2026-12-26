@@ -158,16 +158,26 @@ func tagList(cfg config, args []string) error {
 	return nil
 }
 
-// formatTags 把标签按名字排序拼成 k=v,k=v。
-func formatTags(tags map[string]string) string {
-	keys := make([]string, 0, len(tags))
-	for k := range tags {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+// formatTags 把标签按名字排序拼成 k=v,k=v(agent list / tag list 文本模式共用)。
+func formatTags(tags map[string]string) string { return strings.Join(sortedTagPairs(tags), ",") }
+
+// sortedTagPairs 把标签按名字排序,每个拼成 k=v。
+// inventory 的 csv 也从这里取:各处标签不再各自按 map 的遍历序拼(第五轮第三十三批)。
+func sortedTagPairs(tags map[string]string) []string {
+	keys := sortedKeys(tags)
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
 		parts = append(parts, k+"="+tags[k])
 	}
-	return strings.Join(parts, ",")
+	return parts
+}
+
+// sortedKeys map 的键按名字排序——按 map 的遍历序出清单 / 拼输出的地方都经它(遍历序每次都不同)。
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
