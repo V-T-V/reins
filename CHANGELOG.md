@@ -2,6 +2,60 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-26 task result --watch / batch watch：失败和中断都退出 0，JSON 里混着一行文本（测试 1251 → 1261）
+
+第五轮第三十批，接 #53。CLI 里「等结果」的命令有四个：`task run`、`dag status -w`、`task result <id> --watch`、`batch watch <id>`。前两个早已按结局定退出码（任务失败 2「任务执行失败」、等待被中断或超时 3），后两个一直是「不管结局如何都退出 0」。真机复现（修前 = 主线 290396c 的 CLI）：
+
+- **任务失败了，`task result --watch` 退出 0。** 任务以 `exit 3` 收尾，命令照样返回 0、stderr 是空的。脚本里 `reins task result <id> --watch && 下一步` 接不住失败的任务。
+- **跟踪被 Ctrl+C 中断（或等到 1 小时上限），也是退出 0。** 任务可能还在跑，调用方无从知道没等到结局。
+- **`-o json` 下 stdout 不是合法 JSON。** JSON 模式先打一行 `跟踪 task=… (Ctrl+C 中止)...`，再输出结果文档——整段交给 `jq` / `ConvertFrom-Json` 直接报错（真机：`Unexpected token '跟'`）。
+- **`batch watch` 同样一律退出 0。** 批次里有目标投递失败也返回 0。
+
+### 修复（`cmd/reins/main.go`、`cmd/reins/batch.go`）
+
+- `task result <id> --watch`：任务失败 → 报错「任务执行失败」、退出码 2；跟踪被中断或超时 → 退出码 3，错误里写明任务可能仍在运行、可用 `reins task result <id>` 稍后查询；成功 → 0。和 `task run` 等同一个任务时逐条一致（任务被取消仍退出 0）。
+- `task result --watch -o json`：stdout 只留结果文档（「跟踪 …」那一行只在文本模式打）。
+- `batch watch <id>`：批次终态里有目标投递失败 → 退出码 2，错误是「批次 <id> 有目标投递失败:投递成功 X / 投递失败 Y / 共 Z(批次只统计投递,执行结果要另查 task result)」；跟踪被中断 → 退出码 3；否则 0。
+- 不带 `--watch` 的单次查询、`batch status <id>` 仍只是查询，不评判成败。文本照常打印完，错误在 stderr；JSON 模式 stdout 仍是那一份文档。
+- `batch watch` 的 JSON 模式没变——它本来就不打「跟踪」那一行。
+
+### ★ 真机对照时撞出来的：批次的「成功率」数的是投递，不是执行结果
+
+脚本按「批次里的命令失败 → 批次失败 → 退出码 2」写的预期，五项全红。查下去才发现：Relay 的批次引擎在 `dispatchFn` 不报错时就把目标记成 `succeeded`——`dispatchFn` 做的是「落盘 + 把任务帧写给 Agent」，任务后来的执行结果从没回流到批次。真机（修前修后一样）：批次里唯一的目标跑 `Start-Sleep 2; exit 3`，Relay 在**下发它的同一毫秒**就记了「批次结束：成功率 100%」，`GET /api/batch/{id}` 是 `status=finished succeeded=1 failed=0`，`batch watch` 打印「✅ 完成 1/1 成功 1 | 失败 0 … 成功率 100%」并退出 0；四秒后问同一个任务，Relay 的记录是 `task=failed success=false exit_code=3`。
+
+这件事文档里从没写过，只有 `batch_endpoint.go` 里一行注释（「投递层聚合;任务执行结果经 task result 查询」）；而 `succeeded / failed / success_rate`、CLI 的「✅ 完成」「成功率」、README 的「结果聚合」「实时跟踪到终态」读起来全都是执行结果。
+
+这一批没有动它——所以 `batch watch` 的退出码 2 只对「投递失败」生效，报错文案里写明了。让批次按任务的执行结果计数（含超时兜底、控制台与 CLI 文案）改动面在 Relay，单独立一批（第三十一批）。
+
+### 验证
+
+- 新增 10 个测试函数（`task_result_watch_test.go`、`batch_watch_test.go`；cmd/reins：286 → 296），全仓 1251 → 1261。
+  - `task result --watch`：任务失败退出码 2 / 成功 0 / 被中断退出码 3 / JSON 模式恰是一份文档且退出码 2 / 不带 `--watch` 不评判。
+  - `batch watch`：有目标投递失败退出码 2 / 全部成功 0 / 被中断退出码 3 / JSON 模式一份文档且退出码 2 / `batch status` 单次快照不评判。
+  - 修前（只把两个命令的主体抽成带 ctx 的函数、行为不动）：六条红——两个命令的失败 / 中断 / JSON 三条都返回 nil、退出码 0；另外四条修前就是绿的，是守卫。
+- 真机端到端（修前 = 主线 290396c 的 CLI，修后 = 工作树；Windows，真实 Relay + Agent + CLI，全 loopback；脚本在仓外 `D:/Temp/reins-r3/tools/e2e-b30.sh`；12 轮）：
+  - `task result --watch`、任务 `Start-Sleep 2; exit 3`：修前退出 0、stderr 是空的；修后退出 2，stderr 是 `reins: 任务执行失败`。成功任务两边都退出 0。
+  - `task result --watch -o json`、失败任务：修前退出 0，stdout 第一行是「跟踪 task=…」，不是合法 JSON；修后退出 2，stdout 是一份 `status=failed` 的结果文档。
+  - `batch watch`、批次里的命令失败：修前修后都退出 0，批次都报 `succeeded=1 failed=0`，而同一个任务四秒后的记录是 `task=failed success=false exit_code=3`（上面那一段的证据，两边各记一遍）。
+  - `batch watch` 全部成功：两边都退出 0；`-o json` 两边都是恰好一份文档。
+  - 修后硬断言 13 项全过；修前带 10 项基线断言（把旧样子各记一遍），也都过。
+- 变异体 14 个全部被杀：`task result --watch`——被中断照常退出 0（修前的样子）/ 任务失败也退出 0（修前的样子）/ 任务失败用退出码 1 而不是 2 / 被中断用退出码 1 而不是 3 / JSON 模式也打「跟踪」那一行（修前的样子）/ 不带 `--watch` 的单次查询也跟踪并评判；`batch watch`——投递失败照常退出 0（修前的样子）/ 被中断照常退出 0（修前的样子）/ 投递失败用退出码 1 而不是 2 / 被中断用退出码 1 而不是 3 / JSON 模式也打「跟踪」那一行 / 全部投递成功也按失败收尾 / JSON 模式每次轮询都输出 / 批次还在跑就收尾。其中「不带 `--watch` 也跟踪」是靠用例超时被逮的（变异后既有用例里查一个不存在的任务变成死等，2 分钟超时）。
+- 两个命令的用例连跑 30 遍，全绿（11 条（用例连同子用例）× 30 = 330）。
+- 门禁：Windows 全量测试 1248 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）。Linux 原生测试与竞态检测没在本地跑（WSL 仍卡着），以 PR 的 CI 为准。
+
+### 行为变更
+
+- `task result <id> --watch`：任务失败时退出码 0 → 2；跟踪被中断或超时时 0 → 3。`-o json` 的 stdout 少了开头那一行文本。
+- `batch watch <id>`：有目标投递失败时退出码 0 → 2；跟踪被中断时 0 → 3。
+- 靠「失败也退出 0」的脚本要改。
+
+### 边界（如实）
+
+- **批次只数投递**（见上）——命令在目标上执行失败，`batch watch` 仍退出 0。第三十一批去修。
+- 中断（退出码 3）只在包内用例里验过（带一个已取消的 ctx）；真机没有发 Ctrl+C。「投递失败 → 退出码 2」同样只有包内用例（真机里没法确定性地造出来：要 Agent 在选出目标之后、下发之前掉线）。
+- `task result --watch` 的等待上限写死 1 小时，到了按超时退出 3；`batch watch` 没有上限（批次由 Relay 在下发完的那一刻标成 finished）。
+- 任务被取消时 `task result --watch` 仍退出 0（和 `task run` 一致，没动）。
+
 ## [未发布] — 2026-12-26 dag status -w：文档里的写法以前根本不等，编排失败也退出 0（测试 1244 → 1251）
 
 第五轮第二十九批，接 #52。`reins dag status <dag_id> -w` 是「提交编排之后等它跑完」的命令——README、CLI 的用法说明、`dag apply` 打印的提示（`跟踪: reins dag status <id> -w`）全是这个写法。三条问题，都在真机上复现了（修前 = 主线 e498f88 的 CLI）：
