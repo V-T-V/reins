@@ -33,7 +33,10 @@ type TransferEngine struct {
 	sessions  map[string]*transferSession
 	policy    *fileTransferPolicy // B3 修复：路径校验
 	workspace string              // FT:相对路径解析基准(避免落到 SYSTEM CWD)
-	pathInUse map[string]struct{} // R1 修复:upload path 互斥,防并发同 path 双写 .part
+	// R1 修复:upload path 互斥,防并发同 path 双写 .part。
+	// 键是 pathKey(路径)——同一个文件不管怎么写,键都一样(2026-12-26 起,第五轮第二十六批:此前按原始字符串算,
+	// 大小写不同、经由符号链接 / 目录联接的另一条写法能绕过互斥);值是占它的那条上传写出来的原始路径(孤儿清扫按它比对)。
+	pathInUse map[string]string
 	// 孤儿分片清扫的两条依据(2026-12-25,见 sweepOrphanParts):
 	//   familySeen——每个分片家族(名字去掉 .ftpartNNNN[.part] 之后的基名)最近一次有分片开始接收的时刻。
 	//     清扫据此放过「同一次上传里早已传完、只是放了超过阈值」的分片。
@@ -76,7 +79,7 @@ type fileTransferPolicy struct {
 // 全局实例。
 var transfers = &TransferEngine{
 	sessions:  make(map[string]*transferSession),
-	pathInUse: make(map[string]struct{}),
+	pathInUse: make(map[string]string),
 	policy:    &fileTransferPolicy{check: allowAllPaths}, // 默认放行，由 Agent 初始化时注入
 }
 
@@ -145,9 +148,11 @@ func sessionHoldsPath(s *transferSession) bool { return s.path != "" && s.direct
 // delete(pathInUse, 自己的路径)——删掉的是同一条路径上正在进行的上传占的那一份,之后第二次上传就被接受了,
 // 还被当成第一次的续传(真机上:第二个会话从第一个已写的字节接着写)。两个会话往同一个 .part 里写,落盘的内容是
 // 两边交错出来的,而上传的摘要只对各自收到的字节算、不重读磁盘——报成功的未必是一份好文件。
+// 按占的时候记下的键放,不现算(现算要做几次 stat,这里持着锁;占的时候目标多半还不存在、放的时候已经在了,
+// 两次算出来的也不保证是同一个——目标自己是个符号链接时就不是)。占路径和记键在同一处一起做。
 func (te *TransferEngine) releaseSessionPathLocked(s *transferSession) {
 	if sessionHoldsPath(s) {
-		delete(te.pathInUse, s.path)
+		delete(te.pathInUse, s.heldKey)
 	}
 }
 
@@ -224,10 +229,90 @@ func resolveToWorkspace(path string) string {
 	return filepath.Join(ws, path)
 }
 
+// pathKey 路径占用的键:同一个文件不管怎么写,键都一样(2026-12-26 起,第五轮第二十六批)。
+//   - 符号链接:解析到真实位置。上传的目标这会儿多半还不存在,解析不了就解析它所在的目录、
+//     目录里的名字照抄——和「文件已经在那儿」时解析出来的多半是同一个键(目标自己是个符号链接时例外,
+//     所以占的时候算一次记在会话上,放的时候按记下的那个放);
+//   - Windows 的目录联接:它不算符号链接,filepath.EvalSymlinks 不跟它,另外解析(pastJunctions);
+//   - Windows 的文件名不分大小写:统一小写(按 Unicode 小写,NTFS 自己的对照表在个别非 ASCII 字符上可能不同);
+//   - 斜杠方向、多余的点和 ..:filepath.Clean 已经归一;长路径前缀 \\?\ 去掉。
+//
+// 解析不了(目录也不在了)就按绝对路径算。8.3 短名、映射盘符和它背后的 UNC 路径这些不处理。
+// 会做几次 stat,别在 te.mu 里调。
+func pathKey(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		dir, base := filepath.Split(abs)
+		if rd, derr := filepath.EvalSymlinks(filepath.Clean(dir)); derr == nil {
+			real = filepath.Join(rd, base)
+		} else {
+			real = abs
+		}
+	}
+	if runtime.GOOS == "windows" {
+		real = pastJunctions(real)
+	}
+	real = strings.TrimPrefix(real, `\\?\`)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(real)
+	}
+	return real
+}
+
+// pastJunctions Windows 的目录联接(mount point)是「名字替代」的重解析点,却不算符号链接:filepath.EvalSymlinks 不跟它,
+// 经由它的路径(下面的文件已经在也一样)反而整条解析不了。os.Readlink 读得出它的目标。从里往外找祖先里的联接,
+// 换成它的目标再解析一遍(目标里可能还有符号链接或联接;文件还不存在就只解析目录那部分)。
+// 换过之后回到开头再找:最多 32 次,联接互相指成环时到顶就停。
+func pastJunctions(path string) string {
+	for hops := 0; hops < 32; hops++ {
+		next, found := swapJunction(path)
+		if !found {
+			return path
+		}
+		if real, err := filepath.EvalSymlinks(next); err == nil {
+			path = real
+		} else if rd, derr := filepath.EvalSymlinks(filepath.Dir(next)); derr == nil {
+			path = filepath.Join(rd, filepath.Base(next))
+		} else {
+			path = next
+		}
+	}
+	return path
+}
+
+// swapJunction 从里往外找第一个读得出目标的祖先目录(符号链接上一步已经解析掉了,读得出目标的就是目录联接),
+// 返回换成它的目标之后的路径(联接下面那几层原样带上)。没找到时 found=false。
+// 只换成真实存在的目标:卷挂载点也是这种重解析点,读出来的「目标」是 Volume{…}\——不是路径;悬空的链接也一样,
+// 换过去就是换到一个到不了的位置,不如保留原来的写法。
+func swapJunction(path string) (string, bool) {
+	rest := filepath.Base(path)
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if target, err := os.Readlink(dir); err == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(dir), target)
+			}
+			if _, err := os.Stat(target); err == nil {
+				return filepath.Join(target, rest), true
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return path, false
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
 type transferSession struct {
-	id             string
-	direction      string // upload / download
-	path           string
+	id        string
+	direction string // upload / download
+	path      string
+	// 这条会话占路径时用的键(pathKey(path) 算的那一个;上传和替上传占位的初始化占位才有)。放的时候按它放,
+	// 不重算——占的时候目标多半还不存在,放的时候已经在了,两次算出来的不保证是同一个(目标自己是符号链接时就不是)。
+	heldKey        string
 	file           *os.File
 	hash           hash.Hash // C2:增量 SHA256(每次 Write 时更新,isLast 时直接 Sum)
 	bytesDone      int64
@@ -399,8 +484,9 @@ func (te *TransferEngine) releaseClaimedPath(placeholder *transferSession) {
 	te.mu.Lock()
 	defer te.mu.Unlock()
 	if placeholder.path != "" {
-		delete(te.pathInUse, placeholder.path)
+		delete(te.pathInUse, placeholder.heldKey)
 		placeholder.path = ""
+		placeholder.heldKey = ""
 	}
 }
 
@@ -427,8 +513,9 @@ func (te *TransferEngine) dropPlaceholder(placeholder *transferSession) {
 	}
 	delete(te.sessions, placeholder.id)
 	if placeholder.path != "" {
-		delete(te.pathInUse, placeholder.path)
+		delete(te.pathInUse, placeholder.heldKey)
 		placeholder.path = ""
+		placeholder.heldKey = ""
 	}
 }
 
@@ -461,19 +548,22 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, placeho
 	case "upload":
 		// R1 修复:path 互斥。session map 以 transferID 为 key,但 .part 文件以 path 为 key。
 		// CLI 重试换新 transferID 但相同 path,两个 session 同时 O_APPEND 同一 .part →
-		// 数据双写 → SHA256 不匹配 → HTTP 500。这里用 pathInUse 拒绝并发同 path。
+		// 数据双写。这里用 pathInUse 拒绝并发同 path——键是 pathKey(同一个文件的另一种写法也算同一条,2026-12-26)。
+		// pathKey 会做 stat,不在锁里算。
+		key := pathKey(init.Path)
 		te.mu.Lock()
 		if te.sessions[init.TransferID] != placeholder {
 			te.mu.Unlock() // 已经断了:路径还没占,什么都不用放
 			return refused(&ready, proto.RefuseBusy, initAbandonedReason), nil
 		}
-		if _, inUse := te.pathInUse[init.Path]; inUse {
+		if _, inUse := te.pathInUse[key]; inUse {
 			te.mu.Unlock()
 			log.Printf("[xfer] 拒绝并发同 path %s(被占用)", init.Path)
 			return refused(&ready, proto.RefuseBusy, "该路径正在被另一个传输占用,请稍后重试"), nil
 		}
-		te.pathInUse[init.Path] = struct{}{}
+		te.pathInUse[key] = init.Path
 		placeholder.path = init.Path // 这条路径是占位会话占的:CloseAll 撤它时留着,收手 / 被拒时由它放
+		placeholder.heldKey = key
 		// 这一片所属的家族此刻有动静:孤儿清扫据此放过同一次上传里早已传完的分片(见 sweepOrphanParts)
 		if family, ok := partFamily(filepath.Base(init.Path)); ok {
 			te.noteLocked(&te.familySeen, family)
@@ -585,7 +675,7 @@ func (te *TransferEngine) handleInitClaimed(init proto.FileTransferInit, placeho
 			removeHashCheckpoint(partPath)
 		}
 		sess = &transferSession{
-			id: init.TransferID, direction: "upload", path: init.Path,
+			id: init.TransferID, direction: "upload", path: init.Path, heldKey: placeholder.heldKey,
 			file: f, total: init.Size, startTime: time.Now(), lastProg: time.Now(),
 			expectedSHA256: init.SHA256,
 			hash:           h, // C2/P0-D2:增量 hash(续传时已喂入已有部分)
@@ -1031,13 +1121,13 @@ func (te *TransferEngine) Cancel(transferID string) {
 func (te *TransferEngine) CloseAll() {
 	te.mu.Lock()
 	kept := make(map[string]*transferSession)
-	keptPaths := make(map[string]struct{})
+	keptPaths := make(map[string]string)
 	var ids []string
 	for id, s := range te.sessions {
 		if s.direct {
 			kept[id] = s
 			if sessionHoldsPath(s) {
-				keptPaths[s.path] = struct{}{} // 直连的上传(和初始化中的占位)占着的路径照旧留着;下载不占路径,别替它记上
+				keptPaths[s.heldKey] = s.path // 直连的上传(和初始化中的占位)占着的路径照旧留着;下载不占路径,别替它记上
 			}
 			continue
 		}
@@ -1045,7 +1135,7 @@ func (te *TransferEngine) CloseAll() {
 			s.file.Close()
 		}
 		if s.direction == "init" && s.path != "" {
-			keptPaths[s.path] = struct{}{}
+			keptPaths[s.heldKey] = s.path
 		}
 		ids = append(ids, id)
 	}
@@ -1185,8 +1275,9 @@ func (te *TransferEngine) sweepOrphanParts(threshold time.Duration) {
 	cutoff := time.Now().Add(-threshold)
 	// 活跃 path、各家族最近一次有动静的时刻、自己写过的 .part,在同一把锁下取快照
 	te.mu.Lock()
+	// pathInUse 的值是占路径的那条上传写出来的原始路径(键是规范键,Windows 上是小写的,拿来和目录里的文件名比对会对不上)
 	activePaths := make(map[string]struct{}, len(te.pathInUse))
-	for p := range te.pathInUse {
+	for _, p := range te.pathInUse {
 		activePaths[p] = struct{}{}
 	}
 	for family, seen := range te.familySeen {

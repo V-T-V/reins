@@ -19,7 +19,7 @@ func newIntegrityEngine(t *testing.T) (*TransferEngine, string) {
 	tmp := t.TempDir()
 	return &TransferEngine{
 		sessions:  make(map[string]*transferSession),
-		pathInUse: make(map[string]struct{}),
+		pathInUse: make(map[string]string),
 		policy:    &fileTransferPolicy{check: allowAllPaths},
 		workspace: tmp,
 	}, tmp
@@ -28,7 +28,7 @@ func newIntegrityEngine(t *testing.T) (*TransferEngine, string) {
 func pathLocked(te *TransferEngine, path string) bool {
 	te.mu.Lock()
 	defer te.mu.Unlock()
-	_, ok := te.pathInUse[path]
+	_, ok := te.pathInUse[pathKey(path)]
 	return ok
 }
 
