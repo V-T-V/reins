@@ -841,7 +841,7 @@ paths:
           in: query
           schema: { type: integer, default: 50, minimum: 1, maximum: 500 }
       responses:
-        "200": { description: "entries/count=本页,total=匹配总数(含 hash chain 字段)" }
+        "200": { description: "entries/count=本页(新的在前,含 hash chain 字段),total=可翻的匹配条数,offset/limit=分页参数;truncated=true 表示匹配的记录超过单次可翻页的上限(20000):只能翻最新的 20000 条、offset ≥ 20000 是空页、total 只是下限——更早的收窄时间窗(since 传毫秒时间戳)或按事件 / Agent 筛选,要整段拿用 /api/audit/export" }
         "400": { description: "since / offset / limit 写错(应答里说明怎么写)" }
         "503": { description: 审计未启用 }
 

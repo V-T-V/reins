@@ -350,11 +350,11 @@ func TestAuditTenantFilterAndChainCompat(t *testing.T) {
 	if got := readAuditEntries(newPath, 0, 100, ""); len(got) != 5 {
 		t.Errorf("admin 导出应全量 5 条(含旧记录),得到 %d", len(got))
 	}
-	if got := queryAuditFile(newPath, auditQueryFilter{Tenant: "globex"}); len(got) != 1 || got[0].Event != "e2" {
+	if got, _ := queryAuditFile(newPath, auditQueryFilter{Tenant: "globex"}); len(got) != 1 || got[0].Event != "e2" {
 		t.Errorf("查询 tenant=globex = %+v,期望仅 e2", got)
 	}
 	// 过滤与其它条件叠加
-	if got := queryAuditFile(newPath, auditQueryFilter{Tenant: "acme", Events: []string{"e2"}}); len(got) != 0 {
+	if got, _ := queryAuditFile(newPath, auditQueryFilter{Tenant: "acme", Events: []string{"e2"}}); len(got) != 0 {
 		t.Errorf("tenant=acme + event=e2 应为空,得到 %+v", got)
 	}
 }

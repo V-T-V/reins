@@ -124,7 +124,7 @@ const STATIC_IDS = ["setup-overlay", "install-cmd", "relay-ip", "agent-count", "
   "shell-open-btn", "shell-panel", "terminal", "xfer-upload-path", "xfer-file-input", "xfer-download-path",
   "xfer-progress", "page-history", "hist-status", "hist-type", "hist-agent", "hist-agent-list", "hist-table",
   "hist-tbody", "hist-prev", "hist-pageinfo", "hist-next", "page-audit", "audit-since", "audit-event",
-  "audit-agent", "audit-tbody", "audit-prev", "audit-pageinfo", "audit-next"];
+  "audit-agent", "audit-tbody", "audit-prev", "audit-pageinfo", "audit-next", "audit-note"];
 const byId = (id) => registry.get(id) || null;
 STATIC_IDS.forEach((id) => makeEl("div", id));
 const placeholder = makeEl("div", "");
@@ -498,6 +498,35 @@ async function main() {
   if (!arows.length) violations.push({ phase, rule: "harness", detail: "审计日志没有渲染出行" });
   else guard("展开审计行", () => arows[0].onclick());
   await flush();
+
+  // ---- 审计查询超过单次可翻页的上限(第五轮第三十五批):Relay 说 truncated=true 时要有提示、分页条的总数带「+」;
+  //      不截断时没有提示;total 被写成带标记的串(敌意数据)时提示里只能出现转义后的文本 ----
+  setPhase("audit-truncated");
+  routes.set("/api/audit/query", { total: 20000, count: 1, truncated: true,
+    entries: [{ ts: NOW, event: TAG("boomTruncEvent"), agent_id: "a", task_id: "t" }] });
+  guard("__loadAudit(截断)", () => sandbox.__loadAudit(0));
+  await flush();
+  if (!byId("audit-note").innerHTML.includes("只能翻看最新的 20000 条")) {
+    violations.push({ phase, rule: "harness", detail: "审计查询被截断时没有提示: " + JSON.stringify(byId("audit-note").innerHTML).slice(0, 120) });
+  }
+  if (!byId("audit-pageinfo").textContent.includes("共 20000+ 条")) {
+    violations.push({ phase, rule: "harness", detail: "截断时分页条的总数应带「+」: " + byId("audit-pageinfo").textContent });
+  }
+  routes.set("/api/audit/query", { total: 7, count: 1, truncated: false, entries: [{ ts: NOW, event: "e", agent_id: "a", task_id: "t" }] });
+  guard("__loadAudit(不截断)", () => sandbox.__loadAudit(0));
+  await flush();
+  if (byId("audit-note").innerHTML !== "") {
+    violations.push({ phase, rule: "harness", detail: "没截断时不该有提示: " + byId("audit-note").innerHTML.slice(0, 120) });
+  }
+  if (!byId("audit-pageinfo").textContent.includes("共 7 条") || byId("audit-pageinfo").textContent.includes("+")) {
+    violations.push({ phase, rule: "harness", detail: "没截断时分页条的总数不该带「+」: " + byId("audit-pageinfo").textContent });
+  }
+  routes.set("/api/audit/query", { total: TAG("boomTruncTotal"), count: 0, truncated: true, entries: [] });
+  guard("__loadAudit(敌意 total)", () => sandbox.__loadAudit(0));
+  await flush();
+  if (!byId("audit-note").innerHTML.includes("&lt;img")) {
+    violations.push({ phase, rule: "harness", detail: "截断提示里的 total 没有按文本转义: " + byId("audit-note").innerHTML.slice(0, 120) });
+  }
 
   // ---- SSE 断线重连:新连接必须带着全部监听器 ----
   setPhase("reconnect");
