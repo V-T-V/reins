@@ -147,30 +147,30 @@ func printRulesBanner(agentID string, files []struct {
 	Content string `json:"content"`
 }, ack string) {
 	line := strings.Repeat("═", 56)
-	fmt.Println(line)
-	fmt.Printf(" 📋 项目规则 (agent: %s) — 操作前必须加载并遵守\n", agentID)
-	fmt.Println(line)
+	textln(line)
+	textf(" 📋 项目规则 (agent: %s) — 操作前必须加载并遵守\n", agentID)
+	textln(line)
 	if len(files) == 0 {
-		fmt.Println(" 未发现任何项目规则文件(.reins/rules.md)")
-		fmt.Println(" → 该机器未定义项目规则;如需定制,在项目根创建 .reins/rules.md")
-		fmt.Println(line)
+		textln(" 未发现任何项目规则文件(.reins/rules.md)")
+		textln(" → 该机器未定义项目规则;如需定制,在项目根创建 .reins/rules.md")
+		textln(line)
 		return
 	}
 	for i, f := range files {
-		fmt.Printf("\n [%d] %s", i+1, f.Path)
+		textf("\n [%d] %s", i+1, f.Path)
 		if !f.Exists {
-			fmt.Printf("  ✗ %s\n", f.Error)
+			textf("  ✗ %s\n", f.Error)
 			continue
 		}
-		fmt.Printf("  (%d B, sha256_16=%s)\n %s\n", f.Bytes, f.SHA16, strings.Repeat("─", 54))
-		fmt.Println(f.Content)
-		fmt.Println(strings.Repeat("─", 54))
+		textf("  (%d B, sha256_16=%s)\n %s\n", f.Bytes, f.SHA16, strings.Repeat("─", 54))
+		textln(f.Content)
+		textln(strings.Repeat("─", 54))
 	}
 	if ack != "" {
-		fmt.Printf("\n RULES_ACK: %s  (已缓存,后续 task run/exec/deploy 自动携带;\n", ack)
-		fmt.Println("            规则文件变更后失效,需重新 rules read)")
+		textf("\n RULES_ACK: %s  (已缓存,后续 task run/exec/deploy 自动携带;\n", ack)
+		textln("            规则文件变更后失效,需重新 rules read)")
 	}
-	fmt.Println(line)
+	textln(line)
 }
 
 // --- ack 缓存(按 agent 维度,存用户缓存目录) ---

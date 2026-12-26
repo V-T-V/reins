@@ -231,11 +231,15 @@ func netPing(cfg config, args []string) error {
 	if err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netPingPS(host, count), netPingSh(host, count), 30)
+	res, err := runOpsDialectFull(cfg, agentID, netPingPS(host, count), netPingSh(host, count), 30)
 	if err != nil {
 		return fmt.Errorf("ping %s 失败: %w", target, err)
 	}
-	fmt.Println(stdout)
+	if jsonMode {
+		outputOpsJSON(res)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -257,15 +261,19 @@ func netDNS(cfg config, args []string) error {
 	if err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netDNSPS(host), netDNSSh(host), 15)
+	res, err := runOpsDialectFull(cfg, agentID, netDNSPS(host), netDNSSh(host), 15)
 	if err != nil {
 		return fmt.Errorf("解析 %s 失败: %w", domain, err)
 	}
-	if strings.TrimSpace(stdout) == "" {
-		fmt.Printf("(%s 没有解析到 A 记录)\n", domain)
+	if jsonMode {
+		outputOpsJSON(res) // 没有解析到记录时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if strings.TrimSpace(res.Stdout) == "" {
+		textf("(%s 没有解析到 A 记录)\n", domain)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -287,11 +295,15 @@ func netTrace(cfg config, args []string) error {
 	if err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netTracePS(host), netTraceSh(host), 60)
+	res, err := runOpsDialectFull(cfg, agentID, netTracePS(host), netTraceSh(host), 60)
 	if err != nil {
 		return fmt.Errorf("traceroute %s 失败: %w", target, err)
 	}
-	fmt.Println(stdout)
+	if jsonMode {
+		outputOpsJSON(res)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -318,15 +330,19 @@ func netPorts(cfg config, args []string) error {
 		sort.Strings(known)
 		return fmt.Errorf("--state 只认 %s,实际 %q", strings.Join(known, " | "), a.Get("--state"))
 	}
-	stdout, err := runOpsDialect(cfg, agentID, netPortsPS(names[0]), netPortsSh(names[1]), 15)
+	res, err := runOpsDialectFull(cfg, agentID, netPortsPS(names[0]), netPortsSh(names[1]), 15)
 	if err != nil {
 		return fmt.Errorf("查看端口失败: %w", err)
 	}
-	if strings.TrimSpace(stdout) == "" {
-		fmt.Printf("(没有状态为 %s 的连接)\n", state)
+	if jsonMode {
+		outputOpsJSON(res) // 没有这种状态的连接时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if strings.TrimSpace(res.Stdout) == "" {
+		textf("(没有状态为 %s 的连接)\n", state)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -358,7 +374,7 @@ func netCheck(cfg config, args []string) error {
 		fmt.Println(string(data))
 		return nil
 	}
-	fmt.Printf("TCP 连通性检测: Agent → %s\n", target)
-	fmt.Println(stdout)
+	textf("TCP 连通性检测: Agent → %s\n", target)
+	textln(stdout)
 	return nil
 }

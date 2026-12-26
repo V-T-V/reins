@@ -29,6 +29,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/V-T-V/reins/proto"
 )
 
 // PlayBook 部署编排描述。
@@ -171,22 +173,26 @@ func deployValidate(cfg config, args []string) error {
 	if problems := validatePlaybook(pb); len(problems) > 0 {
 		return playbookProblemsError(problems)
 	}
-	fmt.Printf("✅ playbook 校验通过\n")
-	fmt.Printf("   名称: %s\n", pb.Name)
-	fmt.Printf("   目标: %s\n", pb.Target)
-	if pb.Workspace != "" {
-		fmt.Printf("   workspace: %s\n", pb.Workspace)
+	if jsonMode {
+		outputJSON(map[string]any{"valid": true, "playbook": pb})
+		return nil
 	}
-	fmt.Printf("   步骤: %d 步\n", len(pb.Steps))
+	textf("✅ playbook 校验通过\n")
+	textf("   名称: %s\n", pb.Name)
+	textf("   目标: %s\n", pb.Target)
+	if pb.Workspace != "" {
+		textf("   workspace: %s\n", pb.Workspace)
+	}
+	textf("   步骤: %d 步\n", len(pb.Steps))
 	for i, s := range pb.Steps {
-		fmt.Printf("     %d. [%s] %s", i+1, s.Action, s.Name)
+		textf("     %d. [%s] %s", i+1, s.Action, s.Name)
 		if s.Timeout > 0 {
-			fmt.Printf(" (timeout=%ds)", s.Timeout)
+			textf(" (timeout=%ds)", s.Timeout)
 		}
 		if s.Retry > 0 {
-			fmt.Printf(" (retry=%d)", s.Retry)
+			textf(" (retry=%d)", s.Retry)
 		}
-		fmt.Println()
+		textln()
 	}
 	return nil
 }
@@ -211,8 +217,8 @@ func deployRun(cfg config, args []string) error {
 		return playbookProblemsError(problems)
 	}
 
-	fmt.Printf("🚀 部署: %s (dry-run=%v)\n", pb.Name, dryRun)
-	fmt.Printf("   目标: %s\n", pb.Target)
+	textf("🚀 部署: %s (dry-run=%v)\n", pb.Name, dryRun)
+	textf("   目标: %s\n", pb.Target)
 
 	// 部署是最高风险的变更操作:开始前加载项目规则(本地 .reins/rules.md
 	// 打印全文进上下文,或 rules read 缓存 ack),后续所有步骤统一携带。
@@ -232,22 +238,56 @@ func deployRun(cfg config, args []string) error {
 
 	// 串行执行步骤
 	startTime := time.Now()
+	// 每一步的结局(JSON 模式输出用;文本模式的打印照旧逐行走)
+	type stepOutcome struct {
+		Index    int    `json:"index"`
+		Name     string `json:"name"`
+		Action   string `json:"action"`
+		Status   string `json:"status"` // completed / failed / dry-run
+		Attempts int    `json:"attempts,omitempty"`
+		TaskID   string `json:"task_id,omitempty"`
+		Stdout   string `json:"stdout,omitempty"`
+		Stderr   string `json:"stderr,omitempty"`
+		Error    string `json:"error,omitempty"`
+	}
+	var outcomes []stepOutcome
+	out := map[string]any{"name": pb.Name, "target": pb.Target, "dry_run": dryRun, "status": "completed"}
+	// 输出结果文档。中止时也输出(已经跑过的步骤和失败原因都在里面),退出码另算。
+	emit := func() {
+		if jsonMode {
+			out["steps"] = outcomes
+			out["duration_ms"] = time.Since(startTime).Milliseconds()
+			outputJSON(out)
+		}
+	}
+	// JSON 模式下各步骤的任务结果收进上面的 outcomes,不再每步各打一份文档(见 resultSink)
+	var cur *stepOutcome
+	prevSink := resultSink
+	resultSink = func(taskID string, res *proto.TaskResult) {
+		if cur != nil && res != nil {
+			cur.TaskID, cur.Stdout, cur.Stderr = taskID, res.Stdout, res.Stderr
+		}
+	}
+	defer func() { resultSink = prevSink }()
 	for i, step := range pb.Steps {
 		stepNum := i + 1
+		oc := stepOutcome{Index: i, Name: step.Name, Action: step.Action, Status: "completed"}
 		// 变量替换
 		cmd := substituteVars(step.Cmd, vars)
 		script := substituteVars(step.Script, vars)
 		dst := substituteVars(step.Dst, vars)
 
-		fmt.Printf("\n[%d/%d] %s (%s)\n", stepNum, len(pb.Steps), step.Name, step.Action)
+		textf("\n[%d/%d] %s (%s)\n", stepNum, len(pb.Steps), step.Name, step.Action)
 		if dryRun {
+			oc.Status = "dry-run"
+			outcomes = append(outcomes, oc)
 			switch step.Action {
 			case "upload", "file":
-				fmt.Printf("  (dry-run) upload %s → %s\n", step.Src, dst)
+				textf("  (dry-run) upload %s → %s\n", step.Src, dst)
 			case "exec", "run":
-				fmt.Printf("  (dry-run) exec: %s\n", cmd)
+				textf("  (dry-run) exec: %s\n", cmd)
 			case "script":
-				fmt.Printf("  (dry-run) script %s (%s)\n", script, step.Lang)
+				textf("  (dry-run) script %s (%s)\n", script, step.Lang)
 			}
 			continue
 		}
@@ -256,12 +296,14 @@ func deployRun(cfg config, args []string) error {
 		var stepErr error
 		maxAttempt := step.Retry + 1
 		delay := parseDelay(step.Delay)
+		cur = &oc
 		for attempt := 1; attempt <= maxAttempt; attempt++ {
 			if attempt > 1 {
-				fmt.Printf("  重试 %d/%d (等待 %v)...\n", attempt-1, step.Retry, delay)
+				textf("  重试 %d/%d (等待 %v)...\n", attempt-1, step.Retry, delay)
 				time.Sleep(delay)
 			}
 			stepErr = execPlayStep(cfg, *pb, step, cmd, script, dst)
+			oc.Attempts = attempt
 			if stepErr == nil {
 				break
 			}
@@ -270,13 +312,19 @@ func deployRun(cfg config, args []string) error {
 			}
 		}
 		if stepErr != nil {
+			oc.Status, oc.Error = "failed", stepErr.Error()
+			outcomes = append(outcomes, oc)
+			out["status"] = "aborted"
 			fmt.Fprintf(os.Stderr, "\n❌ 步骤 [%s] 失败,部署中止: %v\n", step.Name, stepErr)
+			emit()
 			return errTaskFailed(fmt.Sprintf("步骤 %s 失败: %v", step.Name, stepErr))
 		}
-		fmt.Printf("  ✅ 完成\n")
+		outcomes = append(outcomes, oc)
+		textf("  ✅ 完成\n")
 	}
 
-	fmt.Printf("\n🎉 部署完成: %s (耗时 %v)\n", pb.Name, time.Since(startTime).Round(time.Second))
+	emit()
+	textf("\n🎉 部署完成: %s (耗时 %v)\n", pb.Name, time.Since(startTime).Round(time.Second))
 	return nil
 }
 

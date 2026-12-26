@@ -131,8 +131,9 @@ func cmdEvents(cfg config, args []string) error {
 		if filter != "" && ev.event != filter {
 			continue
 		}
-		// 输出
-		if jsonOut {
+		// 输出。全局的 -o json 和这里的 --json 同义:修前 `-o json events` 照打彩色文字(在 stdout 上),
+		// 2026-12-26 起文字走 stderr、每条事件一行 JSON。
+		if jsonOut || jsonMode {
 			fmt.Println(string(marshalEvent(ev, time.Now().Format(time.RFC3339))))
 		} else {
 			printEvent(ev.event, ev.data)
@@ -157,10 +158,10 @@ func printEvent(event string, data []byte) {
 			Caps     []string `json:"capabilities"`
 		}
 		json.Unmarshal(outer.Data, &reg)
-		fmt.Printf("%s 🟢 %s 上线 (%s)\n", ts, outer.AgentID, reg.Hostname)
+		textf("%s 🟢 %s 上线 (%s)\n", ts, outer.AgentID, reg.Hostname)
 
 	case "agent_offline":
-		fmt.Printf("%s 🔴 %s 离线\n", ts, outer.AgentID)
+		textf("%s 🔴 %s 离线\n", ts, outer.AgentID)
 
 	case "task_progress":
 		var p struct {
@@ -170,7 +171,7 @@ func printEvent(event string, data []byte) {
 			Percent int    `json:"percent"`
 		}
 		json.Unmarshal(outer.Data, &p)
-		fmt.Printf("%s ⏳ [%s] %s %d%%\n", ts, shorten(p.TaskID, 12), p.Message, p.Percent)
+		textf("%s ⏳ [%s] %s %d%%\n", ts, shorten(p.TaskID, 12), p.Message, p.Percent)
 
 	case "task_result":
 		var r struct {
@@ -184,16 +185,16 @@ func printEvent(event string, data []byte) {
 			status = "❌"
 		}
 		stdout := preview(r.Stdout, 200)
-		fmt.Printf("%s %s [%s] %s\n", ts, status, shorten(r.TaskID, 12), stdout)
+		textf("%s %s [%s] %s\n", ts, status, shorten(r.TaskID, 12), stdout)
 
 	case "shell_output":
-		fmt.Printf("%s 💬 %s: shell 输出\n", ts, outer.AgentID)
+		textf("%s 💬 %s: shell 输出\n", ts, outer.AgentID)
 
 	case "task_blocked":
-		fmt.Printf("%s 🚫 策略拦截: %s\n", ts, string(outer.Data))
+		textf("%s 🚫 策略拦截: %s\n", ts, string(outer.Data))
 
 	default:
 		// 其他事件类型
-		fmt.Printf("%s 📋 %s: %s\n", ts, event, preview(string(data), 120))
+		textf("%s 📋 %s: %s\n", ts, event, preview(string(data), 120))
 	}
 }

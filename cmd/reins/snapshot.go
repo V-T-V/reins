@@ -132,15 +132,11 @@ func snapshotTake(cfg config, args []string) error {
 		return err
 	}
 
-	stdout, err := runOpsDialect(cfg, agentID, snapshotTakePS(), snapshotTakeSh(), 60)
+	res, err := runOpsDialectFull(cfg, agentID, snapshotTakePS(), snapshotTakeSh(), 60)
 	if err != nil {
 		return fmt.Errorf("采集快照失败: %w", err)
 	}
-	if jsonMode {
-		fmt.Println(stdout)
-		return nil
-	}
-
+	stdout := res.Stdout
 	var snap map[string]any
 	if err := json.Unmarshal([]byte(stdout), &snap); err != nil {
 		return fmt.Errorf("远端返回的不是快照 JSON: %v\n%s", err, stdout)
@@ -151,17 +147,26 @@ func snapshotTake(cfg config, args []string) error {
 		return err
 	}
 
-	fmt.Printf("📸 系统快照: %s\n", name)
-	fmt.Printf("   主机: %v\n", snap["hostname"])
-	fmt.Printf("   系统: %v\n", snap["os"])
-	fmt.Printf("   时间: %v\n", snap["ts"])
-	fmt.Printf("   已安装软件: %d 个\n", countItems(snap["installed"]))
-	fmt.Printf("   自动启动服务: %d 个\n", countItems(snap["services"]))
-	fmt.Printf("   监听端口: %d 个\n", countItems(snap["ports"]))
-	fmt.Printf("   运行进程: %d 个\n", countItems(snap["processes"]))
-	fmt.Printf("   本地用户: %v\n", snap["users"])
-	fmt.Printf("   已保存: %s\n", path)
-	fmt.Printf("   比较: reins snapshot diff %s <另一个快照>\n", name)
+	if jsonMode {
+		// 输出的就是快照本身(照旧,`> a.json` 之后可以拿去 snapshot diff)。修前这条分支在这里直接
+		// return:快照没有落盘——同一个命令换个输出格式就不保存了,snapshot list 里看不到它(2026-12-26)。
+		// 落盘位置走 stderr,stdout 只有 JSON。
+		fmt.Fprintf(os.Stderr, "已保存: %s (%s)\n", name, path)
+		outputJSON(snap)
+		return nil
+	}
+
+	textf("📸 系统快照: %s\n", name)
+	textf("   主机: %v\n", snap["hostname"])
+	textf("   系统: %v\n", snap["os"])
+	textf("   时间: %v\n", snap["ts"])
+	textf("   已安装软件: %d 个\n", countItems(snap["installed"]))
+	textf("   自动启动服务: %d 个\n", countItems(snap["services"]))
+	textf("   监听端口: %d 个\n", countItems(snap["ports"]))
+	textf("   运行进程: %d 个\n", countItems(snap["processes"]))
+	textf("   本地用户: %v\n", snap["users"])
+	textf("   已保存: %s\n", path)
+	textf("   比较: reins snapshot diff %s <另一个快照>\n", name)
 	return nil
 }
 
@@ -239,7 +244,10 @@ func snapshotList(cfg config, args []string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("读取快照目录失败: %w", err)
 	}
-	type saved struct{ name, meta string }
+	type saved struct {
+		name string
+		snap map[string]any
+	}
 	var list []saved
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
@@ -249,16 +257,24 @@ func snapshotList(cfg config, args []string) error {
 		if err != nil {
 			continue
 		}
-		list = append(list, saved{strings.TrimSuffix(e.Name(), ".json"), fmt.Sprintf("主机=%v 时间=%v", snap["hostname"], snap["ts"])})
-	}
-	if len(list) == 0 {
-		fmt.Printf("Agent %s 还没有快照(用 snapshot take 采集)\n", agentID)
-		return nil
+		list = append(list, saved{strings.TrimSuffix(e.Name(), ".json"), snap})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].name < list[j].name })
-	fmt.Printf("Agent %s 的快照(%d):\n", agentID, len(list))
+	if jsonMode {
+		items := make([]map[string]any, 0, len(list))
+		for _, s := range list {
+			items = append(items, map[string]any{"name": s.name, "hostname": s.snap["hostname"], "ts": s.snap["ts"]})
+		}
+		outputJSON(map[string]any{"agent_id": agentID, "snapshots": items, "count": len(items)})
+		return nil
+	}
+	if len(list) == 0 {
+		textf("Agent %s 还没有快照(用 snapshot take 采集)\n", agentID)
+		return nil
+	}
+	textf("Agent %s 的快照(%d):\n", agentID, len(list))
 	for _, s := range list {
-		fmt.Printf("   %-40s %s\n", s.name, s.meta)
+		textf("   %-40s 主机=%v 时间=%v\n", s.name, s.snap["hostname"], s.snap["ts"])
 	}
 	return nil
 }
@@ -281,11 +297,25 @@ func snapshotDiff(cfg config, args []string) error {
 		return err
 	}
 
-	fmt.Println("=== 快照差异 ===")
-	fmt.Printf("A: %v @ %v\nB: %v @ %v\n", s1["hostname"], s1["ts"], s2["hostname"], s2["ts"])
-	for _, f := range []struct{ field, label string }{
+	fields := []struct{ field, label string }{
 		{"installed", "已安装软件"}, {"services", "自动启动服务"}, {"ports", "监听端口"}, {"processes", "运行进程"}, {"users", "本地用户"},
-	} {
+	}
+	if jsonMode {
+		changes := map[string]any{}
+		for _, f := range fields {
+			added, removed := snapshotFieldDiff(s1, s2, f.field)
+			changes[f.field] = map[string]any{"added": added, "removed": removed}
+		}
+		outputJSON(map[string]any{
+			"a":       map[string]any{"hostname": s1["hostname"], "ts": s1["ts"]},
+			"b":       map[string]any{"hostname": s2["hostname"], "ts": s2["ts"]},
+			"changes": changes,
+		})
+		return nil
+	}
+	textln("=== 快照差异 ===")
+	textf("A: %v @ %v\nB: %v @ %v\n", s1["hostname"], s1["ts"], s2["hostname"], s2["ts"])
+	for _, f := range fields {
 		compareSnapshotField(s1, s2, f.field, f.label)
 	}
 	return nil
@@ -329,14 +359,14 @@ func parseSnapshot(name, data string) (map[string]any, error) {
 	return snap, nil
 }
 
-// compareSnapshotField 比较快照的某字段,输出按名字排序。
-func compareSnapshotField(s1, s2 map[string]any, field, label string) {
+// snapshotFieldDiff 比较快照的某个列表字段:B 有、A 没有的(added)和 A 有、B 没有的(removed),都按名字排序。
+func snapshotFieldDiff(s1, s2 map[string]any, field string) (added, removed []string) {
 	v1, _ := s1[field].(string)
 	v2, _ := s2[field].(string)
 	set1 := stringToSet(v1)
 	set2 := stringToSet(v2)
 
-	var added, removed []string
+	added, removed = []string{}, []string{}
 	for k := range set2 {
 		if !set1[k] {
 			added = append(added, k)
@@ -349,17 +379,23 @@ func compareSnapshotField(s1, s2 map[string]any, field, label string) {
 	}
 	sort.Strings(added)
 	sort.Strings(removed)
+	return added, removed
+}
+
+// compareSnapshotField 比较快照的某字段,输出按名字排序。
+func compareSnapshotField(s1, s2 map[string]any, field, label string) {
+	added, removed := snapshotFieldDiff(s1, s2, field)
 
 	if len(added) == 0 && len(removed) == 0 {
-		fmt.Printf("✅ %s: 无变化\n", label)
+		textf("✅ %s: 无变化\n", label)
 		return
 	}
-	fmt.Printf("📝 %s:\n", label)
+	textf("📝 %s:\n", label)
 	for _, a := range added {
-		fmt.Printf("   + %s\n", a)
+		textf("   + %s\n", a)
 	}
 	for _, r := range removed {
-		fmt.Printf("   - %s\n", r)
+		textf("   - %s\n", r)
 	}
 }
 

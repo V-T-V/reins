@@ -41,36 +41,49 @@ func cmdUpdate(cfg config, args []string) error {
 	}
 }
 
-// updateUpload 上传新版本到 Relay 仓库。
-func updateUpload(cfg config, args []string) error {
-	_, err := uploadVersion(cfg, args)
-	return err
+// uploadInfo 是版本仓库对一次上传的答复。
+type uploadInfo struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	Message string `json:"message"`
 }
 
-// uploadVersion 上传新版本到 Relay 仓库,返回仓库里记下的版本号(没给 --version 时是 Relay 自动生成的)。
-func uploadVersion(cfg config, args []string) (string, error) {
+// updateUpload 上传新版本到 Relay 仓库。
+func updateUpload(cfg config, args []string) error {
+	info, err := uploadVersion(cfg, args)
+	if err != nil {
+		return err
+	}
+	if jsonMode {
+		outputJSON(info)
+	}
+	return nil
+}
+
+// uploadVersion 上传新版本到 Relay 仓库,返回仓库记下的版本号等信息(没给 --version 时是 Relay 自动生成的)。
+func uploadVersion(cfg config, args []string) (uploadInfo, error) {
 	a, err := parseArgs(&cfg, args, "-f", "--version")
 	if err != nil {
-		return "", err
+		return uploadInfo{}, err
 	}
 	if len(a.pos) > 0 {
-		return "", fmt.Errorf("update upload 不接位置参数(文件用 -f;多余的是: %s)", strings.Join(a.pos, " "))
+		return uploadInfo{}, fmt.Errorf("update upload 不接位置参数(文件用 -f;多余的是: %s)", strings.Join(a.pos, " "))
 	}
 	filePath, version := a.Get("-f"), a.Get("--version")
 	if filePath == "" {
-		return "", fmt.Errorf("用法: reins update upload -f <agent.exe> [--version v1.2.0]")
+		return uploadInfo{}, fmt.Errorf("用法: reins update upload -f <agent.exe> [--version v1.2.0]")
 	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		return "", fmt.Errorf("打开文件失败: %w", err)
+		return uploadInfo{}, fmt.Errorf("打开文件失败: %w", err)
 	}
 	defer f.Close()
 
 	// 算本地 SHA256(显示用)
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("计算 SHA256 失败: %w", err)
+		return uploadInfo{}, fmt.Errorf("计算 SHA256 失败: %w", err)
 	}
 	localSHA := hex.EncodeToString(h.Sum(nil))
 	f.Seek(0, io.SeekStart)
@@ -81,38 +94,34 @@ func uploadVersion(cfg config, args []string) (string, error) {
 		q.Set("version", version)
 	}
 	uploadURL := cfg.relay + "/api/updates/upload?" + q.Encode()
-	fmt.Printf("上传 %s → Relay 版本仓库 (version=%s, sha256=%s)\n", filePath, version, localSHA[:16])
+	textf("上传 %s → Relay 版本仓库 (version=%s, sha256=%s)\n", filePath, version, localSHA[:16])
 
 	req, err := http.NewRequest("POST", uploadURL, f)
 	if err != nil {
-		return "", err
+		return uploadInfo{}, err
 	}
 	if cfg.token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.token)
 	}
 	resp, err := streamingClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("上传失败: %w", err)
+		return uploadInfo{}, fmt.Errorf("上传失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("上传失败: %s", readError(resp.Body))
+		return uploadInfo{}, fmt.Errorf("上传失败: %s", readError(resp.Body))
 	}
-	var result struct {
-		Version string `json:"version"`
-		SHA256  string `json:"sha256"`
-		Message string `json:"message"`
-	}
+	var result uploadInfo
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("上传响应解析失败: %w", err)
+		return uploadInfo{}, fmt.Errorf("上传响应解析失败: %w", err)
 	}
-	fmt.Printf("✅ %s\n", result.Message)
-	fmt.Printf("   版本: %s\n", result.Version)
-	fmt.Printf("   SHA256: %s\n", result.SHA256)
+	textf("✅ %s\n", result.Message)
+	textf("   版本: %s\n", result.Version)
+	textf("   SHA256: %s\n", result.SHA256)
 	if result.Version == "" {
-		return "", fmt.Errorf("上传成功,但响应里没有版本号(sha256=%s)", result.SHA256)
+		return uploadInfo{}, fmt.Errorf("上传成功,但响应里没有版本号(sha256=%s)", result.SHA256)
 	}
-	return result.Version, nil
+	return result, nil
 }
 
 // updateList 列出 Relay 仓库的可用版本。
@@ -137,24 +146,28 @@ func updateList(cfg config, args []string) error {
 	if err := apiGet(cfg, "/api/updates", &resp); err != nil {
 		return err
 	}
+	if jsonMode {
+		outputJSON(resp) // 仓库没启用 / 没有版本也照样给(enabled / count 说明了原因)
+		return nil
+	}
 	if !resp.Enabled {
-		fmt.Println("版本仓库未启用")
+		textln("版本仓库未启用")
 		return nil
 	}
 	if resp.Count == 0 {
-		fmt.Println("仓库无可用版本,用 update upload 上传")
+		textln("仓库无可用版本,用 update upload 上传")
 		return nil
 	}
-	fmt.Printf("可用版本 (%d):\n", resp.Count)
-	fmt.Printf("%-20s %-16s %-12s %s\n", "VERSION", "SHA256", "SIZE", "CREATED")
-	fmt.Printf("%s\n", repeat("-", 70))
+	textf("可用版本 (%d):\n", resp.Count)
+	textf("%-20s %-16s %-12s %s\n", "VERSION", "SHA256", "SIZE", "CREATED")
+	textf("%s\n", repeat("-", 70))
 	for _, v := range resp.Versions {
 		ts := time.UnixMilli(v.CreatedAt).Format("2006-01-02 15:04")
 		sha := v.SHA256
 		if len(sha) > 16 {
 			sha = sha[:16]
 		}
-		fmt.Printf("%-20s %-16s %-12s %s\n", v.Version, sha, formatSize(v.Size), ts)
+		textf("%-20s %-16s %-12s %s\n", v.Version, sha, formatSize(v.Size), ts)
 	}
 	return nil
 }
@@ -181,12 +194,12 @@ func updatePush(cfg config, args []string) error {
 	if filePath != "" {
 		// 直接推文件模式:先 upload 到仓库,再 apply。版本号取上传响应里的那个——没给 --version 时是
 		// Relay 自动生成的;修前传完再去拉版本列表、取第一项,列表拉失败也不报错。
-		fmt.Printf("推送本地文件 %s → Agent %s\n", filePath, agentID)
-		saved, err := uploadVersion(cfg, []string{"-f", filePath, "--version", version})
+		textf("推送本地文件 %s → Agent %s\n", filePath, agentID)
+		uploaded, err := uploadVersion(cfg, []string{"-f", filePath, "--version", version})
 		if err != nil {
 			return err
 		}
-		version = saved
+		version = uploaded.Version
 	}
 
 	if version == "" {
@@ -214,15 +227,26 @@ func updatePush(cfg config, args []string) error {
 		OldVersion string `json:"old_version"`
 		Message    string `json:"message"`
 	}
-	fmt.Printf("触发 Agent %s 更新到 %s...\n", agentID, version)
+	textf("触发 Agent %s 更新到 %s...\n", agentID, version)
 	if err := apiPost(cfg, "/api/updates/apply", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("✅ %s\n", resp.Message)
-	fmt.Printf("   Agent: %s\n", resp.AgentID)
-	fmt.Printf("   旧版本: %s → 新版本: %s\n", resp.OldVersion, resp.Version)
-	fmt.Printf("   task_id: %s\n", resp.TaskID)
-	fmt.Printf("\nAgent 将在几秒内自更新并重启,用 agent list 查看 version 变化\n")
+	if jsonMode {
+		out := map[string]any{
+			"agent_id": resp.AgentID, "task_id": resp.TaskID, "version": resp.Version,
+			"old_version": resp.OldVersion, "message": resp.Message, "force": force, "mode": body["mode"],
+		}
+		if filePath != "" {
+			out["file"] = filePath
+		}
+		outputJSON(out)
+		return nil
+	}
+	textf("✅ %s\n", resp.Message)
+	textf("   Agent: %s\n", resp.AgentID)
+	textf("   旧版本: %s → 新版本: %s\n", resp.OldVersion, resp.Version)
+	textf("   task_id: %s\n", resp.TaskID)
+	textf("\nAgent 将在几秒内自更新并重启,用 agent list 查看 version 变化\n")
 	return nil
 }
 

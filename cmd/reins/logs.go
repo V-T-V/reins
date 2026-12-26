@@ -69,11 +69,15 @@ func logsRead(cfg config, args []string) error {
 	if err := validLogPath(filePath); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, logsReadPS(filePath, limit), logsReadSh(filePath, limit), 15)
+	res, err := runOpsDialectFull(cfg, agentID, logsReadPS(filePath, limit), logsReadSh(filePath, limit), 15)
 	if err != nil {
 		return fmt.Errorf("读取日志 %s 失败: %w", filePath, err)
 	}
-	fmt.Println(stdout)
+	if jsonMode {
+		outputOpsJSON(res) // 日志内容在 stdout 字段里
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -188,15 +192,19 @@ func logsList(cfg config, args []string) error {
 	if err := validLogPath(dir); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, logsListPS(dir), logsListSh(dir), 15)
+	res, err := runOpsDialectFull(cfg, agentID, logsListPS(dir), logsListSh(dir), 15)
 	if err != nil {
 		return fmt.Errorf("列出 %s 下的日志文件失败: %w", dir, err)
 	}
-	if strings.TrimSpace(stdout) == "" {
-		fmt.Printf("(目录 %s 下没有 *.log 文件)\n", dir)
+	if jsonMode {
+		outputOpsJSON(res) // 目录下没有 *.log 时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if strings.TrimSpace(res.Stdout) == "" {
+		textf("(目录 %s 下没有 *.log 文件)\n", dir)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -232,15 +240,19 @@ func logsSearch(cfg config, args []string) error {
 	if strings.ContainsAny(pattern, "\r\n\x00") {
 		return fmt.Errorf("搜索模式里不能有换行: %q", pattern)
 	}
-	stdout, err := runOpsDialect(cfg, agentID, logsSearchPS(filePath, pattern, max), logsSearchSh(filePath, pattern, max), 30)
+	res, err := runOpsDialectFull(cfg, agentID, logsSearchPS(filePath, pattern, max), logsSearchSh(filePath, pattern, max), 30)
 	if err != nil {
 		return fmt.Errorf("搜索 %s 失败: %w", filePath, err)
 	}
-	if strings.TrimSpace(stdout) == "" {
-		fmt.Printf("(%s 里没有匹配 %q 的行)\n", filePath, pattern)
+	if jsonMode {
+		outputOpsJSON(res) // 没有匹配的行时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if strings.TrimSpace(res.Stdout) == "" {
+		textf("(%s 里没有匹配 %q 的行)\n", filePath, pattern)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 

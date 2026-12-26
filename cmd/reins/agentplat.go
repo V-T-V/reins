@@ -48,13 +48,14 @@ func isLinuxAgent(cfg config, agentID string) bool {
 	return strings.HasPrefix(agentOS(cfg, agentID), "linux")
 }
 
-// opsResult 是一个运维任务的完整结果。
+// opsResult 是一个运维任务的完整结果(json 标签:JSON 模式下「脚本输出不是 JSON」的命令把整份结果包成
+// {stdout, stderr, exit_code, success} 输出,见 outputOpsJSON)。
 type opsResult struct {
-	Stdout   string
-	Stderr   string
-	Error    string
-	ExitCode int
-	Success  bool
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	Error    string `json:"error,omitempty"`
+	ExitCode int    `json:"exit_code"`
+	Success  bool   `json:"success"`
 }
 
 // opsPollInterval 是轮询任务结果的间隔(测试里调小)。
@@ -142,40 +143,74 @@ func failReason(res opsResult) string {
 
 // runOpsTask 下发 powershell 命令并等待结果,返回 stdout。
 func runOpsTask(cfg config, agentID, cmd string, timeout int) (string, error) {
-	res, err := runOps(cfg, agentID, "powershell", struct {
+	res, err := runOpsTaskFull(cfg, agentID, cmd, timeout)
+	return res.Stdout, err
+}
+
+// runOpsTaskFull 同 runOpsTask,但把完整结果(含 stderr / 退出码)交给调用方——
+// JSON 模式下要把整份结果输出的命令用(outputOpsJSON)。
+func runOpsTaskFull(cfg config, agentID, cmd string, timeout int) (opsResult, error) {
+	return runOps(cfg, agentID, "powershell", struct {
 		Command string `json:"command"`
 	}{Command: cmd}, timeout)
-	return res.Stdout, err
 }
 
 // runOpsScript 向 Agent 下发 POSIX shell 脚本(script lang=sh)并轮询结果。
 // 语义与 runOpsTask 一致,仅任务类型不同(供 Linux 方言命令使用)。
 func runOpsScript(cfg config, agentID, script string, timeout int) (string, error) {
-	res, err := runOps(cfg, agentID, "script", struct {
+	res, err := runOpsScriptFull(cfg, agentID, script, timeout)
+	return res.Stdout, err
+}
+
+// runOpsScriptFull 同 runOpsScript,但把完整结果交给调用方(同 runOpsTaskFull)。
+func runOpsScriptFull(cfg config, agentID, script string, timeout int) (opsResult, error) {
+	return runOps(cfg, agentID, "script", struct {
 		Content string `json:"content"`
 		Lang    string `json:"lang"`
 	}{Content: script, Lang: "sh"}, timeout)
-	return res.Stdout, err
 }
 
 // runOpsDialect 按目标 Agent 的平台选方言:Windows 走 PowerShell,其余(Linux / macOS)走 sh 脚本——
 // PowerShell 执行器只在 Windows 的 Agent 上注册,别的平台发 powershell 任务只会被拒。
 // 平台查不到(Agent 不在线 / 未知)时两种都试——旧的盲发行为,两个都失败时把两个原因都报出来。
 func runOpsDialect(cfg config, agentID, psCmd, shScript string, timeout int) (string, error) {
+	res, err := runOpsDialectFull(cfg, agentID, psCmd, shScript, timeout)
+	return res.Stdout, err
+}
+
+// runOpsDialectFull 同 runOpsDialect,但把完整结果交给调用方(同 runOpsTaskFull)。
+func runOpsDialectFull(cfg config, agentID, psCmd, shScript string, timeout int) (opsResult, error) {
 	osName := agentOS(cfg, agentID)
 	if strings.HasPrefix(osName, "windows") {
-		return runOpsTask(cfg, agentID, psCmd, timeout)
+		return runOpsTaskFull(cfg, agentID, psCmd, timeout)
 	}
 	if osName != "" {
-		return runOpsScript(cfg, agentID, shScript, timeout)
+		return runOpsScriptFull(cfg, agentID, shScript, timeout)
 	}
-	out, errPS := runOpsTask(cfg, agentID, psCmd, timeout)
+	out, errPS := runOpsTaskFull(cfg, agentID, psCmd, timeout)
 	if errPS == nil {
 		return out, nil
 	}
-	out, errSh := runOpsScript(cfg, agentID, shScript, timeout)
+	out, errSh := runOpsScriptFull(cfg, agentID, shScript, timeout)
 	if errSh == nil {
 		return out, nil
 	}
-	return "", errTaskFailed(fmt.Sprintf("PowerShell 与 sh 都失败了。PowerShell: %v;sh: %v", errPS, errSh))
+	return opsResult{}, errTaskFailed(fmt.Sprintf("PowerShell 与 sh 都失败了。PowerShell: %v;sh: %v", errPS, errSh))
+}
+
+// outputOpsJSON 「在 Agent 上跑一段脚本、看它输出什么」的命令(sysinfo / service list / proc list / net / find /
+// config get / logs …)在 JSON 模式下的输出。脚本自己输出的是一份 JSON 对象或数组(如 sysinfo)就原样给出;
+// 其余(表格 / 文本 / 空)把整份任务结果包成 {stdout, stderr, exit_code, success}——stdout 上永远是恰好一份
+// JSON 文档。修前这些命令在 JSON 模式下原样打印脚本输出,`-o json service list` 的 stdout 是一张 CSV 表。
+func outputOpsJSON(res opsResult) {
+	out := strings.TrimPrefix(strings.TrimSpace(res.Stdout), "\ufeff")
+	var v any
+	if out != "" && json.Unmarshal([]byte(out), &v) == nil {
+		switch v.(type) {
+		case map[string]any, []any:
+			outputJSON(v)
+			return
+		}
+	}
+	outputJSON(res)
 }

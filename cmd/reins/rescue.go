@@ -58,19 +58,21 @@ func runRescuePS(cfg config, masterID, desc, cmd string, timeout int) error {
 		return err
 	}
 	if !jsonMode {
-		fmt.Printf("已下发到主 Agent %s(%s),task_id: %s\n", masterID, desc, resp.TaskID)
+		textf("已下发到主 Agent %s(%s),task_id: %s\n", masterID, desc, resp.TaskID)
 	}
 	if resp.Status == "pending" && resp.Message != "" {
-		if !jsonMode {
-			fmt.Printf("Agent 离线,任务已缓存: %s\n", resp.Message)
+		if jsonMode {
+			outputJSON(resp) // 离线缓存:还没有结果,把提交答复给出去(同 task run 的离线分支)
+			return nil
 		}
+		textf("Agent 离线,任务已缓存: %s\n", resp.Message)
 		return nil
 	}
 	done, _ := waitResult(context.Background(), cfg, taskID, timeout)
 	if !done {
 		// 被中断或等不到终态(结果可能还在路上)——退出码 3,与其余等待超时的命令一致
 		if !jsonMode {
-			fmt.Println("等待超时,可用 task result 查询结果")
+			textln("等待超时,可用 task result 查询结果")
 		}
 		return errWaitTimeout("等待 " + desc + " 的结果超时(任务可能仍在运行)")
 	}
@@ -188,8 +190,13 @@ func rescueUpdate(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/updates/apply", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("✅ 救援更新已下发:从 %s → 版本 %s (force=true)\n", slaveID, version)
-	fmt.Printf("   task_id: %v\n", resp["task_id"])
-	fmt.Printf("   从将走 rename+copy+SCM 重启,用 agent list 查版本变化\n")
+	if jsonMode {
+		resp["slave_agent_id"] = slaveID
+		outputJSON(resp)
+		return nil
+	}
+	textf("✅ 救援更新已下发:从 %s → 版本 %s (force=true)\n", slaveID, version)
+	textf("   task_id: %v\n", resp["task_id"])
+	textf("   从将走 rename+copy+SCM 重启,用 agent list 查版本变化\n")
 	return nil
 }

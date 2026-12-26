@@ -73,10 +73,10 @@ func batchStart(cfg config, args []string) error {
 		outputJSON(resp)
 		return nil
 	}
-	fmt.Printf("✅ 批次已提交(异步)\n")
-	fmt.Printf("   批次 ID: %s\n", resp.BatchID)
-	fmt.Printf("   目标数: %d\n", resp.Total)
-	fmt.Printf("   跟踪:   reins batch watch %s\n", resp.BatchID)
+	textf("✅ 批次已提交(异步)\n")
+	textf("   批次 ID: %s\n", resp.BatchID)
+	textf("   目标数: %d\n", resp.Total)
+	textf("   跟踪:   reins batch watch %s\n", resp.BatchID)
 	return nil
 }
 
@@ -120,7 +120,7 @@ func batchWatch(cfg config, args []string) error {
 // 此前批次的 succeeded / failed 只数投递——命令在目标上跑失败了,这里也是「成功 100%」、退出码 0。
 func batchWatchCtx(cfg config, batchID string, ctx context.Context) error {
 	if !jsonMode {
-		fmt.Printf("跟踪批次 %s (Ctrl+C 中止)...\n", batchID)
+		textf("跟踪批次 %s (Ctrl+C 中止)...\n", batchID)
 	}
 	for {
 		snap, err := fetchBatch(cfg, batchID)
@@ -171,12 +171,12 @@ func printBatchProgress(snap map[string]any) {
 	pending, _ := snap["pending"].(float64)
 	pct, _ := snap["percent"].(float64)
 	eta, _ := snap["eta_ms"].(float64)
-	fmt.Printf("\r[%s] 已出结果 %v/%v 成功 %v | 失败 %v | 在跑 %v | 待投 %v | %.0f%% | ETA %vms   ",
+	textf("\r[%s] 已出结果 %v/%v 成功 %v | 失败 %v | 在跑 %v | 待投 %v | %.0f%% | ETA %vms   ",
 		statusLabel(status), ok+fail, total, ok, fail, running, pending, pct, eta)
 	if status == "finished" {
-		fmt.Println()
+		textln()
 		if sr, okv := snap["success_rate"].(float64); okv {
-			fmt.Printf("完成: 成功率 %.0f%%\n", sr*100)
+			textf("完成: 成功率 %.0f%%\n", sr*100)
 		}
 	}
 }

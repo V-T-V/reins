@@ -118,7 +118,9 @@ func streamTaskCtx(ctx context.Context, cfg config, body proto.TaskRequest, opt 
 	started := time.Now()
 
 	p := &streamPrinter{summary: os.Stdout, match: opt.lineMatch}
-	if opt.quiet {
+	if opt.quiet || jsonMode {
+		// JSON 模式同 -q:stdout 只有命令的输出本身,结果摘要走 stderr(第五轮第三十二批——
+		// 修前 `-o json` 下摘要块接在命令输出后面,混在同一个流里)
 		p.summary = os.Stderr
 	}
 	if opt.banner != "" {
@@ -338,8 +340,13 @@ func (p *streamPrinter) write(s string) {
 	p.midLine = !strings.HasSuffix(s, "\n")
 }
 
-// stdoutLine 往 stdout 写一整行(进度行):先把上一块留下的半行收掉。
+// stdoutLine 往 stdout 写一整行(进度行):先把上一块留下的半行收掉。JSON 模式下进度行走 stderr。
 func (p *streamPrinter) stdoutLine(s string) {
+	if jsonMode {
+		p.endPartial()
+		fmt.Fprint(os.Stderr, s)
+		return
+	}
 	p.endPartial()
 	_, _ = os.Stdout.WriteString(s)
 }

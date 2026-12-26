@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,7 +66,7 @@ func syncPush(cfg config, args []string) error {
 		return fmt.Errorf("目录 %s 无文件", srcDir)
 	}
 
-	fmt.Printf("🔄 同步 %s → %s:%s (%d 个文件)\n", srcDir, agentID, dstDir, len(files))
+	textf("🔄 同步 %s → %s:%s (%d 个文件)\n", srcDir, agentID, dstDir, len(files))
 
 	// 在远端创建目标目录(双方言;原实现把 PS 与 mkdir -p 拼一条,Windows 上
 	// mkdir -p 部分报错靠吞、Linux 上整条是 PS 语法不可用)。建不成就停——此前错误被丢弃,
@@ -134,14 +135,14 @@ func syncPush(cfg config, args []string) error {
 	}
 	for i, relPath := range files {
 		if !quiet {
-			fmt.Printf("[%d/%d] %s\n", i+1, len(files), relPath) // 自带换行:此前不带,与下一行上传输出挤成一行
+			textf("[%d/%d] %s\n", i+1, len(files), relPath) // 自带换行:此前不带,与下一行上传输出挤成一行
 		}
 		work <- relPath
 	}
 	close(work)
 	wg.Wait()
 
-	fmt.Println()
+	textln()
 	return syncSummary(success, failed, jobs, errs)
 }
 
@@ -179,7 +180,7 @@ func syncPull(cfg config, args []string) error {
 		return fmt.Errorf("远端目录 %s 无文件", srcDir)
 	}
 
-	fmt.Printf("🔄 同步 %s:%s → %s (%d 个文件)\n", agentID, srcDir, dstDir, len(remoteFiles))
+	textf("🔄 同步 %s:%s → %s (%d 个文件)\n", agentID, srcDir, dstDir, len(remoteFiles))
 
 	// 创建本地目录
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
@@ -228,14 +229,14 @@ func syncPull(cfg config, args []string) error {
 	}
 	for i, remoteAbs := range remoteFiles {
 		if !quiet {
-			fmt.Printf("[%d/%d] %s\n", i+1, len(remoteFiles), remoteAbs)
+			textf("[%d/%d] %s\n", i+1, len(remoteFiles), remoteAbs)
 		}
 		work <- remoteAbs
 	}
 	close(work)
 	wg.Wait()
 
-	fmt.Println()
+	textln()
 	return syncSummary(success, failed, jobs, errs)
 }
 
@@ -286,13 +287,23 @@ func safeRelPath(rel string) (string, error) {
 
 // syncSummary 打印汇总;有文件失败时按任务失败返回(退出码 2)——此前一律「✅ 同步完成」、退出码 0。
 func syncSummary(success, failed, jobs int, errs []string) error {
+	if jsonMode {
+		// 失败清单按文件名排序:并行时它是按完成的先后记的,同一批结果两次运行顺序不同
+		sortedErrs := append([]string{}, errs...)
+		sort.Strings(sortedErrs)
+		outputJSON(map[string]any{"success": success, "failed": failed, "files": success + failed, "parallel": jobs, "errors": sortedErrs})
+		if failed == 0 {
+			return nil
+		}
+		return errTaskFailed(fmt.Sprintf("%d 个文件同步失败(%d 成功)", failed, success))
+	}
 	if failed == 0 {
-		fmt.Printf("✅ 同步完成: %d 成功 (%d 路并行)\n", success, jobs)
+		textf("✅ 同步完成: %d 成功 (%d 路并行)\n", success, jobs)
 		return nil
 	}
-	fmt.Printf("⚠️ 同步完成: %d 成功, %d 失败 (%d 路并行)\n", success, failed, jobs)
+	textf("⚠️ 同步完成: %d 成功, %d 失败 (%d 路并行)\n", success, failed, jobs)
 	for _, e := range errs {
-		fmt.Printf("   ✗ %s\n", e)
+		textf("   ✗ %s\n", e)
 	}
 	return errTaskFailed(fmt.Sprintf("%d 个文件同步失败(%d 成功)", failed, success))
 }

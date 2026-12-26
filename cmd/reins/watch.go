@@ -131,15 +131,19 @@ if ! systemctl is-active --quiet -- %s; then %s; echo restarted; fi`, shQuote(sv
 		return err
 	}
 
-	fmt.Printf("✅ 守护规则已创建\n")
-	fmt.Printf("   %s (agent=%s)\n", desc, agentID)
-	fmt.Printf("   检查间隔: %s\n", interval)
+	if jsonMode {
+		outputJSON(map[string]string{"cron_id": created.ID, "agent_id": agentID, "desc": desc, "interval": interval})
+		return nil
+	}
+	textf("✅ 守护规则已创建\n")
+	textf("   %s (agent=%s)\n", desc, agentID)
+	textf("   检查间隔: %s\n", interval)
 	check := checkPS
 	if linux {
 		check = checkSh
 	}
-	fmt.Printf("   检查 / 拉起命令: %s\n", strings.TrimSpace(check))
-	fmt.Printf("   cron ID: %s\n", created.ID)
+	textf("   检查 / 拉起命令: %s\n", strings.TrimSpace(check))
+	textf("   cron ID: %s\n", created.ID)
 	return nil
 }
 
@@ -203,33 +207,40 @@ func watchList(cfg config, args []string) error {
 	if err := apiGet(cfg, "/api/crons", &resp); err != nil {
 		return err
 	}
-	if !resp.Enabled || resp.Count == 0 {
-		fmt.Println("无定时规则")
-		return nil
-	}
 
-	var watchRules []cronRuleCLI
-	for _, c := range resp.Crons {
-		payloadStr := string(c.Payload)
-		if strings.Contains(payloadStr, watchMarker) ||
-			strings.Contains(payloadStr, "Get-Service") || strings.Contains(payloadStr, "Get-Process") ||
-			strings.Contains(payloadStr, "Start-Service") || strings.Contains(payloadStr, "Start-Process") {
-			watchRules = append(watchRules, c)
+	watchRules := []cronRuleCLI{}
+	if resp.Enabled && resp.Count > 0 {
+		for _, c := range resp.Crons {
+			payloadStr := string(c.Payload)
+			if strings.Contains(payloadStr, watchMarker) ||
+				strings.Contains(payloadStr, "Get-Service") || strings.Contains(payloadStr, "Get-Process") ||
+				strings.Contains(payloadStr, "Start-Service") || strings.Contains(payloadStr, "Start-Process") {
+				watchRules = append(watchRules, c)
+			}
 		}
 	}
 
-	if len(watchRules) == 0 {
-		fmt.Println("无守护规则(用 watch add 创建)")
+	if jsonMode {
+		outputJSON(map[string]any{"rules": watchRules, "count": len(watchRules), "enabled": resp.Enabled})
+		return nil
+	}
+	if !resp.Enabled || resp.Count == 0 {
+		textln("无定时规则")
 		return nil
 	}
 
-	fmt.Printf("守护规则 (%d):\n", len(watchRules))
+	if len(watchRules) == 0 {
+		textln("无守护规则(用 watch add 创建)")
+		return nil
+	}
+
+	textf("守护规则 (%d):\n", len(watchRules))
 	for _, r := range watchRules {
 		enabled := "true"
 		if r.Enabled != nil && !*r.Enabled {
 			enabled = "false"
 		}
-		fmt.Printf("  %s  cron=%s  type=%s  agent=%s  enabled=%s\n", r.ID, r.CronExpr, r.TaskType, r.AgentID, enabled)
+		textf("  %s  cron=%s  type=%s  agent=%s  enabled=%s\n", r.ID, r.CronExpr, r.TaskType, r.AgentID, enabled)
 	}
 	return nil
 }
@@ -274,15 +285,19 @@ func watchCheck(cfg config, args []string) error {
 	} else if err := validProcTarget(name); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, watchCheckPS(kind, name), watchCheckSh(kind, name), 10)
+	res, err := runOpsDialectFull(cfg, agentID, watchCheckPS(kind, name), watchCheckSh(kind, name), 10)
 	if err != nil {
 		return fmt.Errorf("查询%s %s 失败: %w", label, name, err)
 	}
-	if kind == "proc" && strings.TrimSpace(stdout) == "" {
-		fmt.Printf("⚠️ 进程 %s 未运行\n", name)
+	if jsonMode {
+		outputOpsJSON(res) // 进程没在运行时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if kind == "proc" && strings.TrimSpace(res.Stdout) == "" {
+		textf("⚠️ 进程 %s 未运行\n", name)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 

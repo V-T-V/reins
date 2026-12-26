@@ -55,21 +55,25 @@ func cmdStatus(cfg config, args []string) error {
 	}
 	_ = apiGet(cfg, "/api/agents", &agentsResp) // 失败不致命
 
-	fmt.Println("=== reins Relay 状态 ===")
-	fmt.Printf("Relay:    %s\n", cfg.relay)
-	fmt.Printf("健康:     %s\n", health.Relay)
-	fmt.Printf("存储:     %s\n", health.Store)
-	fmt.Printf("运行时长: %s\n", formatDuration(int64(health.UptimeS)))
-	fmt.Printf("Goroutine数: %d\n", metrics.Goroutines)
-	fmt.Println()
-	fmt.Println("--- 任务统计 ---")
-	fmt.Printf("  提交: %d  分发: %d  完成: %d  失败: %d  取消: %d\n",
+	if jsonMode {
+		outputJSON(map[string]any{"relay": cfg.relay, "health": health, "metrics": metrics, "agents_online": agentsResp.Count})
+		return nil
+	}
+	textln("=== reins Relay 状态 ===")
+	textf("Relay:    %s\n", cfg.relay)
+	textf("健康:     %s\n", health.Relay)
+	textf("存储:     %s\n", health.Store)
+	textf("运行时长: %s\n", formatDuration(int64(health.UptimeS)))
+	textf("Goroutine数: %d\n", metrics.Goroutines)
+	textln()
+	textln("--- 任务统计 ---")
+	textf("  提交: %d  分发: %d  完成: %d  失败: %d  取消: %d\n",
 		metrics.TasksSubmitted, metrics.TasksDispatched,
 		metrics.TasksCompleted, metrics.TasksFailed, metrics.TasksCancelled)
-	fmt.Printf("  拦截(策略): %d  回收(超时): %d  事件丢弃: %d\n",
+	textf("  拦截(策略): %d  回收(超时): %d  事件丢弃: %d\n",
 		metrics.TasksBlocked, metrics.TasksReaped, metrics.EventsDropped)
-	fmt.Println()
-	fmt.Printf("--- Agent: %d 在线 ---\n", agentsResp.Count)
+	textln()
+	textf("--- Agent: %d 在线 ---\n", agentsResp.Count)
 	return nil
 }
 
@@ -145,24 +149,28 @@ func cronList(cfg config, args []string) error {
 	if err := apiGet(cfg, "/api/crons", &resp); err != nil {
 		return err
 	}
+	if jsonMode {
+		outputJSON(resp) // 调度器没启用 / 没有规则也照样给(enabled / count 说明了原因)
+		return nil
+	}
 	if !resp.Enabled {
-		fmt.Println("调度器未启用(Relay 未配置 scheduler)")
+		textln("调度器未启用(Relay 未配置 scheduler)")
 		return nil
 	}
 	if resp.Count == 0 {
-		fmt.Println("暂无定时任务")
+		textln("暂无定时任务")
 		return nil
 	}
-	fmt.Printf("%-26s %-18s %-14s %-24s %s\n", "ID", "CRON", "TYPE", "AGENT", "ENABLED")
-	fmt.Println(strings.Repeat("-", 95))
+	textf("%-26s %-18s %-14s %-24s %s\n", "ID", "CRON", "TYPE", "AGENT", "ENABLED")
+	textln(strings.Repeat("-", 95))
 	for _, c := range resp.Crons {
 		enabled := "true"
 		if c.Enabled != nil && !*c.Enabled {
 			enabled = "false"
 		}
-		fmt.Printf("%-26s %-18s %-14s %-24s %s\n", c.ID, c.CronExpr, c.TaskType, c.AgentID, enabled)
+		textf("%-26s %-18s %-14s %-24s %s\n", c.ID, c.CronExpr, c.TaskType, c.AgentID, enabled)
 	}
-	fmt.Printf("\n共 %d 条规则\n", resp.Count)
+	textf("\n共 %d 条规则\n", resp.Count)
 	return nil
 }
 
@@ -209,10 +217,14 @@ func cronAdd(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/crons", rule, &created); err != nil {
 		return err
 	}
-	fmt.Printf("✅ 已创建定时任务\n")
-	fmt.Printf("   ID: %s\n", created.ID)
-	fmt.Printf("   Cron: %s\n", created.CronExpr)
-	fmt.Printf("   Agent: %s  Type: %s\n", created.AgentID, created.TaskType)
+	if jsonMode {
+		outputJSON(created)
+		return nil
+	}
+	textf("✅ 已创建定时任务\n")
+	textf("   ID: %s\n", created.ID)
+	textf("   Cron: %s\n", created.CronExpr)
+	textf("   Agent: %s  Type: %s\n", created.AgentID, created.TaskType)
 	return nil
 }
 
@@ -236,7 +248,11 @@ func cronDelete(cfg config, args []string) error {
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("删除失败: %s", readError(resp.Body))
 	}
-	fmt.Printf("✅ 已删除: %s\n", ruleID)
+	if jsonMode {
+		outputJSON(map[string]string{"id": ruleID, "status": "deleted"})
+		return nil
+	}
+	textf("✅ 已删除: %s\n", ruleID)
 	return nil
 }
 
@@ -255,8 +271,12 @@ func agentRevoke(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/agents/revoke", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("✅ 已撤销 %s 的证书(status=%s)\n", resp.AgentID, resp.Status)
-	fmt.Printf("   该 Agent 的 mTLS 连接会被立即断开,重连被拒绝(CRL)\n")
+	if jsonMode {
+		outputJSON(resp)
+		return nil
+	}
+	textf("✅ 已撤销 %s 的证书(status=%s)\n", resp.AgentID, resp.Status)
+	textf("   该 Agent 的 mTLS 连接会被立即断开,重连被拒绝(CRL)\n")
 	return nil
 }
 
@@ -274,12 +294,16 @@ func agentEnroll(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/enroll-token", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("✅ 已生成一次性注册令牌\n")
-	fmt.Printf("   Agent ID: %s\n", resp.AgentID)
-	fmt.Printf("   Token:    %s\n", resp.Token)
-	fmt.Printf("   有效期:   %d 秒\n", resp.ExpiresIn)
-	fmt.Printf("\n使用方法(在目标 Agent 上):\n")
-	fmt.Printf("   reins-agent enroll -relay wss://relay-host/agent -token %s -id %s\n", resp.Token, resp.AgentID)
+	if jsonMode {
+		outputJSON(resp)
+		return nil
+	}
+	textf("✅ 已生成一次性注册令牌\n")
+	textf("   Agent ID: %s\n", resp.AgentID)
+	textf("   Token:    %s\n", resp.Token)
+	textf("   有效期:   %d 秒\n", resp.ExpiresIn)
+	textf("\n使用方法(在目标 Agent 上):\n")
+	textf("   reins-agent enroll -relay wss://relay-host/agent -token %s -id %s\n", resp.Token, resp.AgentID)
 	return nil
 }
 
@@ -322,11 +346,15 @@ func taskBatch(cfg config, args []string) error {
 		// Relay 对 403(策略拦截)/404(无匹配 agent)有明确语义
 		return err
 	}
-	fmt.Printf("✅ 批量下发完成\n")
-	fmt.Printf("   标签: %s\n", resp.Tag)
-	fmt.Printf("   命中 Agent: %d 个\n", resp.Count)
+	if jsonMode {
+		outputJSON(resp)
+		return nil
+	}
+	textf("✅ 批量下发完成\n")
+	textf("   标签: %s\n", resp.Tag)
+	textf("   命中 Agent: %d 个\n", resp.Count)
 	for _, aid := range resp.Dispatched {
-		fmt.Printf("   • %s (task=%s)\n", aid, resp.TaskIDs[aid])
+		textf("   • %s (task=%s)\n", aid, resp.TaskIDs[aid])
 	}
 	return nil
 }

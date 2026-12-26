@@ -61,8 +61,12 @@ func deployInit(args []string) error {
 	if err := os.WriteFile(path, append(data, '\n'), 0644); err != nil {
 		return err
 	}
-	fmt.Printf("✅ 已生成 %s (模板 %s,%d 步)\n", path, template, len(pb.Steps))
-	fmt.Printf("   下一步: 修改 target/workspace/vars 后 reins deploy validate %s\n", path)
+	if jsonMode {
+		outputJSON(map[string]any{"path": path, "template": template, "steps": len(pb.Steps), "playbook": pb})
+		return nil
+	}
+	textf("✅ 已生成 %s (模板 %s,%d 步)\n", path, template, len(pb.Steps))
+	textf("   下一步: 修改 target/workspace/vars 后 reins deploy validate %s\n", path)
 	return nil
 }
 

@@ -285,8 +285,12 @@ func tryDirectUploadFile(cfg config, agentID, localPath, remotePath string) erro
 	}
 	if begin.AlreadyComplete {
 		if !syncQuiet.Load() {
-			fmt.Printf("✅ 直连上传完成(远端已完整): %s\n", remotePath)
-			fmt.Printf("   SHA256: %s\n", begin.SHA256)
+			textf("✅ 直连上传完成(远端已完整): %s\n", remotePath)
+			textf("   SHA256: %s\n", begin.SHA256)
+		}
+		lastXfer = xferOutcome{
+			Direction: "upload", Mode: "direct", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+			Bytes: fi.Size(), SHA256: begin.SHA256, SHA256Verified: begin.SHA256 == sha,
 		}
 		return nil
 	}
@@ -300,7 +304,7 @@ func tryDirectUploadFile(cfg config, agentID, localPath, remotePath string) erro
 			return err
 		}
 		if !syncQuiet.Load() {
-			fmt.Printf("   直连续传: 跳过本地前 %s\n", formatSize(begin.ResumeOffset))
+			textf("   直连续传: 跳过本地前 %s\n", formatSize(begin.ResumeOffset))
 		}
 	}
 	var body io.Reader = f
@@ -308,22 +312,26 @@ func tryDirectUploadFile(cfg config, agentID, localPath, remotePath string) erro
 		body = &progressReader{r: f, total: fi.Size(), label: "直连上传"}
 	}
 	if !syncQuiet.Load() {
-		fmt.Printf("⚡ 直连上传 %s → %s:%s\n", localPath, agentID, remotePath)
+		textf("⚡ 直连上传 %s → %s:%s\n", localPath, agentID, remotePath)
 	}
 	bytes, gotSHA, err := ds.uploadData(begin.TransferID, begin.DataToken, body, fi.Size()-begin.ResumeOffset)
 	if err != nil {
 		return err
 	}
 	if !syncQuiet.Load() {
-		fmt.Println()
-		fmt.Printf("✅ 直连上传完成: %s\n", formatSize(bytes))
-		fmt.Printf("   Agent SHA256: %s\n", gotSHA)
+		textln()
+		textf("✅ 直连上传完成: %s\n", formatSize(bytes))
+		textf("   Agent SHA256: %s\n", gotSHA)
 		if gotSHA == sha {
-			fmt.Printf("   ✅ 本地 SHA256 一致\n")
+			textf("   ✅ 本地 SHA256 一致\n")
 		}
 	}
 	if gotSHA != "" && gotSHA != sha {
 		return fmt.Errorf("SHA256 校验失败: 本地=%s 远端=%s", sha[:16], gotSHA[:16])
+	}
+	lastXfer = xferOutcome{
+		Direction: "upload", Mode: "direct", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+		Bytes: fi.Size(), SHA256: gotSHA, SHA256Verified: gotSHA != "" && gotSHA == sha,
 	}
 	return nil
 }
@@ -374,7 +382,7 @@ func tryDirectDownloadFile(cfg config, agentID, remotePath, localPath string) er
 	if err != nil {
 		return err
 	}
-	fmt.Printf("⚡ 直连下载 %s:%s → %s\n", agentID, remotePath, localPath)
+	textf("⚡ 直连下载 %s:%s → %s\n", agentID, remotePath, localPath)
 	pw := &progressWriter{w: f, total: begin.Size, label: "直连下载"}
 	trailerSHA, err := ds.fetch(begin.TransferID, begin.DataToken, pw)
 	f.Close()
@@ -383,7 +391,7 @@ func tryDirectDownloadFile(cfg config, agentID, remotePath, localPath string) er
 		return err
 	}
 	pw.finish()
-	fmt.Println()
+	textln()
 	// 长度对账(2026-12-24):begin 报的文件大小是这里唯一可靠的依据——trailer 经代理可能被剥,
 	// Agent 那头下载流到点被掐断时响应也会正常收尾。以前只看「读的时候没报错」,半截文件被
 	// rename 成正式文件。
@@ -391,19 +399,25 @@ func tryDirectDownloadFile(cfg config, agentID, remotePath, localPath string) er
 		os.Remove(partPath)
 		return fmt.Errorf("下载不完整: 收到 %s,应为 %s", formatSize(pw.written), formatSize(begin.Size))
 	}
+	shaVerified := false
 	if trailerSHA != "" {
 		localSHA, herr := computeFileSHA256(partPath)
 		if herr == nil && localSHA != trailerSHA {
 			os.Remove(partPath)
 			return fmt.Errorf("SHA256 校验失败: 本地=%s 远端=%s", localSHA[:16], trailerSHA[:16])
 		}
+		shaVerified = herr == nil
 	}
 	if err := os.Rename(partPath, localPath); err != nil {
 		os.Remove(partPath)
 		return err
 	}
 	if !syncQuiet.Load() {
-		fmt.Printf("✅ 直连下载完成: %s\n", localPath)
+		textf("✅ 直连下载完成: %s\n", localPath)
+	}
+	lastXfer = xferOutcome{
+		Direction: "download", Mode: "direct", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+		Bytes: pw.written, SHA256: trailerSHA, SHA256Verified: shaVerified,
 	}
 	return nil
 }

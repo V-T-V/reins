@@ -52,11 +52,15 @@ func configGet(cfg config, args []string) error {
 	if err := validNoControl("路径", filePath); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, configGetPS(filePath), configGetSh(filePath), 10)
+	res, err := runOpsDialectFull(cfg, agentID, configGetPS(filePath), configGetSh(filePath), 10)
 	if err != nil {
 		return fmt.Errorf("读取 %s 失败: %w", filePath, err)
 	}
-	fmt.Println(stdout)
+	if jsonMode {
+		outputOpsJSON(res) // 文件内容在 stdout 字段里(文件本身是 JSON 时就是那份 JSON)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -114,7 +118,11 @@ func configSet(cfg config, args []string) error {
 	if !strings.Contains(stdout, "updated") {
 		return fmt.Errorf("修改失败(原文件未动,备份在 %s.bak): Agent 没有确认更新\n%s", filePath, stdout)
 	}
-	fmt.Printf("✅ 配置已更新: %s = %s (备份: %s.bak)\n", key, val, filePath)
+	if jsonMode {
+		outputJSON(map[string]string{"agent_id": agentID, "file": filePath, "key": key, "value": val, "backup": filePath + ".bak"})
+		return nil
+	}
+	textf("✅ 配置已更新: %s = %s (备份: %s.bak)\n", key, val, filePath)
 	return nil
 }
 
@@ -137,7 +145,11 @@ func configBackup(cfg config, args []string) error {
 	if _, err := runOpsDialect(cfg, agentID, configBackupPS(filePath), configBackupSh(filePath), 10); err != nil {
 		return fmt.Errorf("备份 %s 失败: %w", filePath, err)
 	}
-	fmt.Printf("✅ 已备份: %s → %s\n", filePath, bakPath)
+	if jsonMode {
+		outputJSON(map[string]string{"agent_id": agentID, "file": filePath, "backup": bakPath})
+		return nil
+	}
+	textf("✅ 已备份: %s → %s\n", filePath, bakPath)
 	return nil
 }
 
@@ -158,15 +170,19 @@ func configDiff(cfg config, args []string) error {
 			return err
 		}
 	}
-	stdout, err := runOpsDialect(cfg, agentID, configDiffPS(file1, file2), configDiffSh(file1, file2), 15)
+	res, err := runOpsDialectFull(cfg, agentID, configDiffPS(file1, file2), configDiffSh(file1, file2), 15)
 	if err != nil {
 		return fmt.Errorf("比较 %s 与 %s 失败: %w", file1, file2, err)
 	}
-	if strings.TrimSpace(stdout) == "" {
-		fmt.Printf("（%s 与 %s 内容相同）\n", file1, file2)
+	if jsonMode {
+		outputOpsJSON(res) // 两个文件内容相同时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if strings.TrimSpace(res.Stdout) == "" {
+		textf("（%s 与 %s 内容相同）\n", file1, file2)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 

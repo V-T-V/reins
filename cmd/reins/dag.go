@@ -83,10 +83,10 @@ func dagApply(cfg config, args []string) error {
 		outputJSON(resp)
 		return nil
 	}
-	fmt.Printf("✅ 编排已提交(异步)\n")
-	fmt.Printf("   编排 ID: %s\n", resp.DagID)
-	fmt.Printf("   名称:   %s(%d 节点)\n", resp.Name, resp.NodeCount)
-	fmt.Printf("   跟踪:   reins dag status %s -w\n", resp.DagID)
+	textf("✅ 编排已提交(异步)\n")
+	textf("   编排 ID: %s\n", resp.DagID)
+	textf("   名称:   %s(%d 节点)\n", resp.Name, resp.NodeCount)
+	textf("   跟踪:   reins dag status %s -w\n", resp.DagID)
 	return nil
 }
 
@@ -109,12 +109,12 @@ func dagList(cfg config, args []string) error {
 		return nil
 	}
 	if resp.Count == 0 {
-		fmt.Println("(无编排记录)")
+		textln("(无编排记录)")
 		return nil
 	}
-	fmt.Printf("%-32s %-10s %s\n", "DAG_ID", "STATE", "NAME")
+	textf("%-32s %-10s %s\n", "DAG_ID", "STATE", "NAME")
 	for _, d := range resp.Dags {
-		fmt.Printf("%-32s %-10s %s\n", d.ID, d.State, d.Name)
+		textf("%-32s %-10s %s\n", d.ID, d.State, d.Name)
 	}
 	return nil
 }
@@ -214,9 +214,9 @@ func fetchDAG(cfg config, dagID string) (map[string]any, error) {
 func printDAGStatus(snap map[string]any) {
 	status, _ := snap["status"].(string)
 	name, _ := snap["name"].(string)
-	fmt.Printf("编排 %s [%s] %s\n", name, status, snap["dag_id"])
+	textf("编排 %s [%s] %s\n", name, status, snap["dag_id"])
 	if status == "finished" {
-		fmt.Printf("汇总: 成功 %.0f | 失败 %.0f | 跳过 %.0f | start_order=%v\n",
+		textf("汇总: 成功 %.0f | 失败 %.0f | 跳过 %.0f | start_order=%v\n",
 			snap["succeeded"], snap["failed"], snap["skipped"], snap["start_order"])
 	}
 	nodes, _ := snap["nodes"].([]any)
@@ -231,6 +231,6 @@ func printDAGStatus(snap map[string]any) {
 		if errText, _ := m["err"].(string); errText != "" {
 			line += " err=" + errText
 		}
-		fmt.Println(line)
+		textln(line)
 	}
 }

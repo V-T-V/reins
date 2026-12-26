@@ -71,17 +71,17 @@ func fileUploadChunked(cfg config, agentID, localPath, remotePath string, totalS
 		conc = totalChunks
 	}
 
-	fmt.Printf("📦 分片上传: %s (%s, %d 片 × %s) → %s:%s\n",
+	textf("📦 分片上传: %s (%s, %d 片 × %s) → %s:%s\n",
 		localPath, formatSize(totalSize), totalChunks, formatSize(chunkSz), agentID, remotePath)
-	fmt.Printf("   并发: %d 路,重试: %d 次/片,整文件重试: %d 次\n", conc, chunkMaxRetryArg, fileMaxRetryArg)
+	textf("   并发: %d 路,重试: %d 次/片,整文件重试: %d 次\n", conc, chunkMaxRetryArg, fileMaxRetryArg)
 
 	// 1. 本地算整文件 SHA256
-	fmt.Printf("   计算 SHA256...\n")
+	textf("   计算 SHA256...\n")
 	localSHA, err := computeFileSHA256(localPath)
 	if err != nil {
 		return fmt.Errorf("算 SHA256 失败: %w", err)
 	}
-	fmt.Printf("   SHA256: %s\n", localSHA)
+	textf("   SHA256: %s\n", localSHA)
 
 	// R2:源文件变更检测基线(传输前后 mtime+size 比对,防传输期间被改导致无限重试)
 	baseStat, err := os.Stat(localPath)
@@ -102,7 +102,7 @@ func fileUploadChunked(cfg config, agentID, localPath, remotePath string, totalS
 			if !sameFile(baseStat, curStat) {
 				return fmt.Errorf("源文件在传输期间被修改(mtime/size 变化),放弃重试(防止无限失败)")
 			}
-			fmt.Printf("\n🔄 整文件第 %d/%d 次重试(配合断点续传)...\n", attempt, fileMaxRetryArg)
+			textf("\n🔄 整文件第 %d/%d 次重试(配合断点续传)...\n", attempt, fileMaxRetryArg)
 			// 重试时重新算 SHA(文件可能变了,虽然上面检测了但 SHA 是权威)
 			localSHA, err = computeFileSHA256(localPath)
 			if err != nil {
@@ -114,11 +114,16 @@ func fileUploadChunked(cfg config, agentID, localPath, remotePath string, totalS
 		if err == nil {
 			// 成功:输出累计统计
 			elapsed := time.Since(startTime)
-			fmt.Printf("✅ 分片上传完成: %s\n", formatSize(totalSize))
-			fmt.Printf("   耗时: %s (%.2f MB/s)\n", elapsed.Truncate(time.Second), float64(totalSize)/elapsed.Seconds()/1024/1024)
-			fmt.Printf("   Agent SHA256: %s\n", localSHA)
-			fmt.Printf("   ✅ SHA256 一致\n")
+			textf("✅ 分片上传完成: %s\n", formatSize(totalSize))
+			textf("   耗时: %s (%.2f MB/s)\n", elapsed.Truncate(time.Second), float64(totalSize)/elapsed.Seconds()/1024/1024)
+			textf("   Agent SHA256: %s\n", localSHA)
+			textf("   ✅ SHA256 一致\n")
 			totalStats.print("上传")
+			// 合并那一步是远端自己算了整文件哈希、和本地比对过的(uploadOnce)
+			lastXfer = xferOutcome{
+				Direction: "upload", Mode: "chunked", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+				Bytes: totalSize, SHA256: localSHA, SHA256Verified: true, ResumedChunks: totalStats.resumeCount,
+			}
 			return nil
 		}
 		// 失败:判断是否可重试
@@ -146,7 +151,7 @@ func (s *xferStats) print(label string) {
 	retries := s.totalRetries.Load()
 	chunks := s.retriedChunks.Load()
 	if retries > 0 || s.resumeCount > 0 {
-		fmt.Printf("   %s统计: 重试 %d 片共 %d 次 | 断点续传 %d 片\n", label, chunks, retries, s.resumeCount)
+		textf("   %s统计: 重试 %d 片共 %d 次 | 断点续传 %d 片\n", label, chunks, retries, s.resumeCount)
 	}
 }
 
@@ -291,7 +296,7 @@ func uploadOnce(cfg config, agentID, localPath, remotePath string, totalSize int
 	completed := checkCompletedChunks(cfg, agentID, localPath, remotePath, totalChunks, totalSize, chunkSz)
 	stats.resumeCount = len(completed)
 	if stats.resumeCount > 0 {
-		fmt.Printf("   断点续传:跳过 %d/%d 片已完成\n", stats.resumeCount, totalChunks)
+		textf("   断点续传:跳过 %d/%d 片已完成\n", stats.resumeCount, totalChunks)
 	}
 
 	// 并发上传(worker pool)
@@ -483,11 +488,11 @@ outer:
 					eta = "| ETA " + formatDuration(int64(remain))
 				}
 			}
-			fmt.Printf("\r   进度: %d%% (%s / %s) | %.2f MB/s %s | %d 路   ",
+			textf("\r   进度: %d%% (%s / %s) | %.2f MB/s %s | %d 路   ",
 				pct, formatSize(up), formatSize(totalSize), instRate, eta, conc)
 		}
 	}
-	fmt.Println()
+	textln()
 
 	// 有分片失败:错误一定已经在(取消发生在投递之后,见 chunkAbort)
 	if err, ok := abort.take(); ok {
@@ -496,7 +501,7 @@ outer:
 
 	// 5. 合并分片(按目标平台选方言)。合并要把数据过三遍——读一遍分片、写一遍、再读一遍算哈希——
 	// 超时随文件大小走(修前固定 600 秒:大文件在慢盘上合并到一半被杀,每一轮重试都死在这一步)
-	fmt.Printf("   合并分片 + 校验...\n")
+	textf("   合并分片 + 校验...\n")
 	stdout, err := runOpsDialect(cfg, agentID, buildMergeCommand(remotePath, totalChunks, localSHA), buildMergeCommandSh(remotePath, totalChunks, localSHA), chunkTaskTimeout(60, 600, 3, totalSize))
 	if err != nil {
 		return mergeFailure(stdout, err)

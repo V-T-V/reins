@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -121,6 +122,24 @@ func outputJSON(v any) {
 
 // jsonMode 全局 flag:是否启用 JSON 输出(由 main 设置)。
 var jsonMode bool
+
+// textOut 是「给人看的文字」(横幅 / 提示 / 进度 / 结果文本)该去的地方:文本模式写 stdout,
+// JSON 模式写 stderr——`-o json` 下 stdout 只留给 outputJSON 的产出(空的,或恰好一份 JSON 文档),
+// `reins -o json … | jq` / `| ConvertFrom-Json` 才接得上。命令里一律用 textf / textln / textp,
+// 不要直接 fmt.Print*(第五轮第三十二批:修前 28 个源文件里的 fmt.Print* 全写 stdout,
+// `reins -o json exec …` 的 stdout 是横幅和 JSON 拼在一起)。
+func textOut() io.Writer {
+	if jsonMode {
+		return os.Stderr
+	}
+	return os.Stdout
+}
+
+func textf(format string, a ...any) { fmt.Fprintf(textOut(), format, a...) }
+
+func textln(a ...any) { fmt.Fprintln(textOut(), a...) }
+
+func textp(a ...any) { fmt.Fprint(textOut(), a...) }
 
 // filterCLIXML 清理 PowerShell 的 CLIXML 输出。解码在 internal/clixml——Agent(老调用方式)与 MCP 共用同一份。
 func filterCLIXML(s string) string {

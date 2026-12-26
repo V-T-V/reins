@@ -108,27 +108,43 @@ func tagList(cfg config, args []string) error {
 			tagFilter = p
 		}
 	}
+	type tagAgent struct {
+		AgentID string            `json:"agent_id"`
+		Tags    map[string]string `json:"tags"`
+	}
 	var resp struct {
-		Agents []struct {
-			AgentID string            `json:"agent_id"`
-			Tags    map[string]string `json:"tags"`
-		} `json:"agents"`
+		Agents []tagAgent `json:"agents"`
 	}
 	if err := apiGet(cfg, "/api/agents", &resp); err != nil {
 		return err
 	}
+	if jsonMode {
+		// 和 agent list 的 JSON 同形:{agents, count};过滤条件和下面文本模式的一致
+		filtered := make([]tagAgent, 0, len(resp.Agents))
+		for _, a := range resp.Agents {
+			if agentID != "" && a.AgentID != agentID {
+				continue
+			}
+			if tagFilter != "" && !matchTag(a.Tags, tagFilter) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		outputJSON(map[string]any{"agents": filtered, "count": len(filtered)})
+		return nil
+	}
 
 	if tagFilter != "" {
-		fmt.Printf("匹配 tag=%s 的 Agent:\n", tagFilter)
+		textf("匹配 tag=%s 的 Agent:\n", tagFilter)
 		for _, a := range resp.Agents {
 			if matchTag(a.Tags, tagFilter) {
-				fmt.Printf("  %s  [%s]\n", a.AgentID, formatTags(a.Tags))
+				textf("  %s  [%s]\n", a.AgentID, formatTags(a.Tags))
 			}
 		}
 		return nil
 	}
-	fmt.Printf("%-30s %s\n", "AGENT ID", "TAGS")
-	fmt.Println(strings.Repeat("-", 70))
+	textf("%-30s %s\n", "AGENT ID", "TAGS")
+	textln(strings.Repeat("-", 70))
 	for _, a := range resp.Agents {
 		if agentID != "" && a.AgentID != agentID {
 			continue
@@ -137,7 +153,7 @@ func tagList(cfg config, args []string) error {
 		if tagsStr == "" {
 			tagsStr = "(无)"
 		}
-		fmt.Printf("%-30s %s\n", a.AgentID, tagsStr)
+		textf("%-30s %s\n", a.AgentID, tagsStr)
 	}
 	return nil
 }
