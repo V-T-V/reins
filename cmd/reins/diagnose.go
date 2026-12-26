@@ -7,7 +7,7 @@
 //	reins diagnose -a agent-1,agent-2     指定 Agent 诊断
 //	reins compare agent-1 agent-2         差异分析(软件/服务/端口对比)
 //	reins group list                       列出 Agent 分组(按 tag 聚合)
-//	reins group run <group> -c <cmd>       按组批量执行
+//	reins group run --tag <group> -c <cmd>  按组批量执行(不接位置参数)
 package main
 
 import (
