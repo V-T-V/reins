@@ -2,6 +2,65 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-26 批次进度按执行结果计数：命令全都失败了，批次也报「成功率 100%」（测试 1261 → 1270）
+
+第五轮第三十一批，接 #54（第三十批做真机对照时撞出来的）。`POST /api/batch` 异步批次的进度——`succeeded / failed / success_rate / status`、SSE 的 `done` 事件、CLI 的「✅ 完成 … 成功率」、控制台的「✓ 成功 · ✗ 失败 · 完成 · 成功率」——说的全是**投递**：批次引擎在投递函数（落盘 + 把任务帧写给 Agent）不报错时就把目标记成 `succeeded`，投递循环一返回就 `finished`。任务后来的执行结果从没回流到批次。
+
+真机复现（修前 = e22c617，第三十批的最后一笔；真实 Relay + Agent + CLI，全 loopback）：
+
+- **命令全都失败了，批次报「成功率 100%」。**批次里唯一的目标跑 `Start-Sleep 2; exit 3`：`batch watch` 182 毫秒就退出 0，打「✅ 完成 1/1 成功 1 | 失败 0 … 成功率 100%」；那个任务四秒后的记录是 `task=failed success=false exit_code=3`。
+- **两台 Agent、同一条命令在一台上失败**（给其中一台的环境变量控制）：164 毫秒退出 0，「2/2 成功 2 | 失败 0 … 成功率 100%」。
+- **命令要跑 4 秒，提交 1 秒后 `batch status` 已经是 `status=finished succeeded=1`。**
+- 这件事文档里从没写过（只有 `batch_endpoint.go` 里一行注释）；README 写的是「结果聚合」「实时跟踪到终态」。同步端点 `POST /api/tasks/batch` 没有这个问题——它如实返回 `dispatched` 列表和任务 ID。
+
+### 修复（`relay/batchdispatch.go`、`relay/batch_endpoint.go`、`relay/server.go`、`relay/router.go`）
+
+- 目标状态机多一格 `executing`：投递成功 → `executing`（已投递、等结果）；Agent 把结果送回来 → `succeeded` / `failed`。`succeeded / failed / done / percent / eta / success_rate` 全按执行结局算。
+- `onTaskResult` 里挂钩：批次里的任务有了结局，记到批次进度并叫醒等结果的那个 goroutine。任务在**投递之前**就登记到 `Relay.batchTasks`——结果可能比投递函数返回还早。登记项取走即删、批次收尾时清空：重复的、迟到的结果自然被忽略。
+- 批次在每个目标都有了结局之后才 `finished`、才发 SSE `done`。等待上限 = 2 × 任务超时 + 30 秒（Agent 掉线后 reaper 可能补投一次）：到了还没结果的按失败收尾、写明「超时没有结果」；任务本身不动，之后迟到的结果照常落盘但不改写批次。
+- 任务被取消（`POST /api/tasks/cancel`）→ 批次不再等它，按失败收尾、写明「任务已取消」。
+- 投递失败的重试逻辑不变（只重投投递失败的目标；任务跑失败了不重投——重跑执行过的命令未必幂等）。
+- 快照新增 `executing`（在跑数）；CLI 进度行多「已出结果 X/Y」「在跑 N」两段；控制台的配色与汇总行跟上；OpenAPI 说明写明口径。
+- 引擎的同步入口（`Dispatch / DispatchWithRetry / DispatchTracked`，投递函数是假的）没动：那里的「成功」仍等于投递成功；`TargetResult` 多了 `Delivered` 字段把两者分开。
+
+### 验证
+
+- 新增 8 + 1 = 9 个测试函数（relay：419 → 427；cmd/reins：296 → 297），全仓 1261 → 1270。
+  - 5 个走真实链路（真 WebSocket 连入的假 Agent + 真 store + Relay 的完整路由；结果帧从 WS 上送回、经生产的 `onTaskResult`）：两个目标等结果（成功 1 / 失败 1 / 成功率 0.5，终态聚合同口径，登记项清空）/ 超时兜底（任务本身不动，迟到的结果照常落盘但不改写批次）/ 取消 / 同一条任务送回两次结局只认第一个 / 一个投递失败一个执行成功。
+  - 3 个用接缝（「把任务帧写进 WS」恒成功）：等结果 / 命令失败不是成功 / 结果抢在投递返回之前。CLI 1 个：进度行分段、没到终态不打成功率。
+  - 修前（未改的 Relay）：「等结果」「命令失败不是成功」两条红——两个命令都没出结果，批次已经 `finished`、`succeeded=2`；失败结果回来之后仍是 `succeeded=1 success_rate=1`。「结果抢在投递返回之前」修前是绿的（旧代码投递即成功，和结果无关），修后才真正有牙齿。
+- 改了两个按旧口径写的既有用例（`TestDispatchWithRetryTrackedInjectedProgress`、`TestBatchProgressRetryRecovers`）：它们断言「投递函数一返回就 `SuccessRate()==1`、`IsDone()`」——现在断言投递结束后在跑 2 / 成功 0 / 没完，喂进执行结果才是成功 2。
+- 真机端到端 10 轮（修前 = e22c617，修后 = 工作树；Windows；脚本在仓外 `D:/Temp/reins-r3/tools/e2e-b31.sh`）：
+  - 命令失败：修前 182 毫秒退出 0、「成功率 100%」；修后等了 3.1 秒（命令真跑完）退出 2、「成功率 0%」，stderr 写明失败 1。
+  - 两台 Agent、一台失败：修前 164 毫秒退出 0、「2/2 成功 2 … 成功率 100%」；修后 2.2 秒退出 2、「成功 1 | 失败 1 … 成功率 50%」。
+  - 命令跑 4 秒、提交 1 秒后查快照：修前 `status=finished succeeded=1`；修后 `status=running executing=1 succeeded=0`，`batch watch` 跟到 4.2 秒跑完才退出 0。
+  - 命令成功：两边都退出 0。`-o json` + 失败命令：修前退出 0、`succeeded:1`；修后退出 2、恰好一份文档 `succeeded:0 failed:1 executing:0`。
+  - 修后硬断言 13 项全过；修前带 11 项基线断言（把旧样子各记一遍），也都过。
+- 变异体 14 个：13 个被杀、1 个等价。被杀的：投递成功直接记成功（修前的样子）/ 执行结果到了失败也算成功 / 到了上限也不收尾 / 结果回流时不告诉批次 / 收尾后不清登记项 / 先投递后登记 / 投递完就收尾不等结果（修前的样子）/ 取消时不告诉批次 / 终态聚合按投递计成败 / 快照的 `executing` 报成 `pending`；CLI——批次里有目标失败照常退出 0（修前的样子）/「在跑」报成待投数 / 没到终态也打「完成 · 成功率」。等价的：「结果到了、目标状态还没建时不认」——投递路径上 `markRunning` 总在投递之前，那条分支是防御、走不到（如实入档，不硬凑击杀）。
+- relay 新增的 8 条 + CLI 的 batch 用例各连跑 30 遍，全绿（13 条（用例连同子用例）× 30 = 390）。
+- 门禁：Windows 全量测试 1257 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）。Linux 原生测试与竞态检测没在本地跑（WSL 仍卡着），以 PR 的 CI 为准。
+
+### 行为变更
+
+- **`status: finished`、SSE 的 `done`、`batch watch` 的收尾，从「投递完」变成「每个目标都有了执行结局」。**命令跑多久跟多久；Agent 掉线又没回来时最多再等 2 × 任务超时 + 30 秒（此前立刻 finished）。靠「finished = 都投出去了」的脚本要改。
+- `succeeded / failed / success_rate` 从投递口径变成执行口径（投递失败、执行失败、被取消、超时没有结果都算 `failed`，原因在 `states[].Error`）。
+- `batch watch` 在有目标执行失败 / 被取消 / 超时没有结果时退出码 2。
+- 快照多一个字段 `executing`；目标状态多一个值 `executing`；CLI 进度行多「已出结果 X/Y」「在跑 N」。
+
+### 边界（如实）
+
+- 每个在跑的批次有一个 goroutine，叫醒信号之外每 500 毫秒兜底看一眼。
+- 等待上限是写死的公式（2 × 任务超时 + 30 秒；任务超时为 0 按 60 秒算），不是配置项。
+- 迟到的结果不改写批次：上限之后才回来的成功，在批次里仍是「超时没有结果」（任务自己的记录是完成的）。
+- 执行失败不自动重试（只重投投递失败的）。
+- 控制台只改了配色和汇总行，没有在真浏览器里点过（`TestConsoleAppCopiesIdentical` 守着三份副本一致；这一批先改错了副本、被它拦下）。
+- `markExecuted` 里「已是终态就不改」「状态还没建就建」两道在现有路径上走不到（`markRunning` 总在投递之前；登记项取走即删，重复结果进不来），留着是防御。
+
+### 顺带：门禁工具自己的两个洞（仓外脚本，已修）
+
+- `lint-win.sh` 的退出码取的是日志分组最后一条 `echo` 的——恒为 0。这一批 lint 真报了一个错（测试里一个没用的赋值），门禁链照样打出 `gate-chain-exit=0`。此前几批的报告里都是 `failed-steps=0`，没有漏过东西，但洞一直在。修完拿故意写坏的探针文件做红绿对照：修前 `failed-steps=1` / 退出 0，修后退出 1。
+- 门禁链只看退出码：正则文件把 `TestBatch` 写成 `TaskBatch`，11 个变异体「存活」、每个退出码 0——用例根本没跑。现在每一步还核对数（新用例恰好 8 / 1 个、变异体 13 杀 1 等价、稳定性恰好 13 条、Windows 全量 1257 + 4）。
+
 ## [未发布] — 2026-12-26 task result --watch / batch watch：失败和中断都退出 0，JSON 里混着一行文本（测试 1251 → 1261）
 
 第五轮第三十批，接 #53。CLI 里「等结果」的命令有四个：`task run`、`dag status -w`、`task result <id> --watch`、`batch watch <id>`。前两个早已按结局定退出码（任务失败 2「任务执行失败」、等待被中断或超时 3），后两个一直是「不管结局如何都退出 0」。真机复现（修前 = 主线 290396c 的 CLI）：
