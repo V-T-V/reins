@@ -1201,7 +1201,7 @@
     var ev = (document.getElementById("audit-event") || {}).value || "";
     var agent = (document.getElementById("audit-agent") || {}).value || "";
     var url = api("/api/audit/export?format=json&since=" + encodeURIComponent(since));
-    if (ev) url += "&event=" + encodeURIComponent(ev); // export 未实现 event 过滤时被忽略,行为无损
+    if (ev) url += "&event=" + encodeURIComponent(ev); // export 认 event / agent_id 过滤(第三十四批起;此前被忽略)
     if (agent) url += "&agent_id=" + encodeURIComponent(agent);
     // 凭证由同源 cookie 携带
     window.open(url, "_blank");

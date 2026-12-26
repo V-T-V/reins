@@ -794,13 +794,32 @@ paths:
 
   /api/audit/export:
     get:
-      summary: 审计导出(SIEM 格式:CEF/Syslog/JSON)
+      summary: 审计导出(SIEM 格式:CEF/Syslog/JSON;按文件顺序,旧的在前)
       parameters:
         - name: format
           in: query
-          schema: { type: string, enum: [cef, syslog, json] }
+          schema: { type: string, enum: [cef, syslog, json], description: "默认 json;不分大小写" }
+        - name: since
+          in: query
+          schema: { type: string, description: "时间下界:Go duration(30m / 24h)、带天数(7d = 168h)、毫秒时间戳;0s = 不限;默认 1h" }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 1000, minimum: 1, maximum: 20000 }
+        - name: event
+          in: query
+          schema: { type: string, description: "精确匹配,逗号分隔多值" }
+        - name: agent_id
+          in: query
+          schema: { type: string }
       responses:
-        "200": { description: 审计流 }
+        "200":
+          description: 审计流。匹配的条数比 limit 多时只给最早的 limit 条,应答头带 X-Audit-Truncated: 1——接着导:把最后一条的 ts 当 since(毫秒时间戳)再请求
+          headers:
+            X-Audit-Truncated:
+              schema: { type: string, enum: ["1"] }
+              description: 导出被 limit 截断(没截断时不带这个头)
+        "400": { description: "format / since / limit 写错(应答里说明怎么写)" }
+        "503": { description: 审计未启用 }
 
   /api/audit/query:
     get:
@@ -814,15 +833,16 @@ paths:
           schema: { type: string }
         - name: since
           in: query
-          schema: { type: string, description: "Go duration(如 24h)或毫秒时间戳" }
+          schema: { type: string, description: "时间下界:Go duration(30m / 24h)、带天数(7d = 168h)、毫秒时间戳;0s 或不传 = 不限" }
         - name: offset
           in: query
-          schema: { type: integer, default: 0 }
+          schema: { type: integer, default: 0, minimum: 0 }
         - name: limit
           in: query
-          schema: { type: integer, default: 50, maximum: 500 }
+          schema: { type: integer, default: 50, minimum: 1, maximum: 500 }
       responses:
         "200": { description: "entries/count=本页,total=匹配总数(含 hash chain 字段)" }
+        "400": { description: "since / offset / limit 写错(应答里说明怎么写)" }
         "503": { description: 审计未启用 }
 
   /api/events:

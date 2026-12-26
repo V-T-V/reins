@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,8 +37,11 @@ type auditQueryFilter struct {
 //
 //	event=task_submitted   精确匹配,逗号分隔多值(task_submitted,task_failed)
 //	agent_id=agent-1       精确匹配
-//	since=24h              只看最近(Go duration,默认 24h;0s=不限)
-//	offset=0&limit=50      分页(默认 0/50,limit 上限 500)
+//	since=24h              只看最近(写法见 parseAuditSince:30m / 24h / 7d / 毫秒时间戳;0s 或不传=不限)
+//	offset=0&limit=50      分页(默认 0/50,limit 1 ~ 500)
+//
+// 参数写错一律 400 并说明怎么写(第五轮第三十四批——此前 since 写错悄悄不限时间、limit > 500 和 offset 非法悄悄用默认值;
+// since=0s 被算成「此刻以后」,控制台「全部」那个选项发的就是它)。
 //
 // 响应: {"entries":[…含 prev_hash/this_hash], "count":N, "total":M, "offset":O, "limit":L}
 // 排序: 新的在前(浏览器第一页看最新;与 export 的文件序旧→新相反)。
@@ -63,28 +67,33 @@ func (r *Relay) handleAuditQuery(w http.ResponseWriter, req *http.Request) {
 	}
 	f.AgentID = req.URL.Query().Get("agent_id")
 
-	sinceMs := int64(0)
+	// 不传 since = 不限时间(一直是这个行为;此前注释写的是「默认 24h」)
 	if s := req.URL.Query().Get("since"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil {
-			sinceMs = time.Now().Add(-d).UnixMilli()
-		} else if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
-			// 允许直接传毫秒时间戳(下界)
-			sinceMs = ms
+		ms, err := parseAuditSince(s, time.Now())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errMap(err))
+			return
 		}
+		f.SinceMs = ms
 	}
-	f.SinceMs = sinceMs
 
 	offset := 0
 	if o := req.URL.Query().Get("offset"); o != "" {
-		if n, err := strconv.Atoi(o); err == nil && n > 0 {
-			offset = n
+		n, err := strconv.Atoi(o)
+		if err != nil || n < 0 {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("offset 只认 0 或正整数,实际 %q", o)))
+			return
 		}
+		offset = n
 	}
 	limit := 50
 	if l := req.URL.Query().Get("limit"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 500 {
-			limit = n
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 || n > 500 {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("limit 只认 1 ~ 500 的整数,实际 %q", l)))
+			return
 		}
+		limit = n
 	}
 
 	// 读文件 + 过滤(单遍扫描:性能轮 2026-11-14,见 queryAuditFile)
@@ -279,3 +288,55 @@ func containsAnyBytes(line []byte, needles [][]byte) bool {
 	}
 	return false
 }
+
+// parseAuditSince 解析审计端点的 since(查询与导出共用;返回毫秒下界,0 = 不限时间):
+//
+//	30m / 24h / 168h   Go duration
+//	7d / 1d12h         天数(1d = 24h)——time.ParseDuration 不认 d:导出的注释一直写着 since=7d,实际悄悄按 1 小时
+//	0 / 0s / 0d        不限时间(控制台「全部」发的是 0s:此前被算成「此刻以后」,一条都查不出来)
+//	1700000000123      毫秒时间戳
+//
+// 写错返回错误(调用方回 400),不再悄悄按别的值算:此前同一个写错的值,查询悄悄不限时间、导出悄悄按 1 小时。
+func parseAuditSince(s string, now time.Time) (int64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	bad := fmt.Errorf("since 不认识 %q:写成 30m / 24h / 7d 这样的时长,或毫秒时间戳;0s = 不限", s)
+	if m := auditSinceDays.FindStringSubmatch(s); m != nil {
+		days, err := strconv.Atoi(m[1])
+		if err != nil || days > 365*100 {
+			return 0, bad
+		}
+		d := time.Duration(days) * 24 * time.Hour
+		if m[2] != "" {
+			rest, err := time.ParseDuration(m[2])
+			if err != nil {
+				return 0, bad
+			}
+			d += rest
+		}
+		if d == 0 {
+			return 0, nil
+		}
+		return now.Add(-d).UnixMilli(), nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return 0, bad
+		}
+		if d == 0 {
+			return 0, nil
+		}
+		return now.Add(-d).UnixMilli(), nil
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ms < 0 {
+			return 0, bad
+		}
+		return ms, nil
+	}
+	return 0, bad
+}
+
+// auditSinceDays 「天数」写法:7d、1d12h(天数后面可以再接一段 Go duration)。
+var auditSinceDays = regexp.MustCompile(`^(\d+)d((?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))*)$`)
