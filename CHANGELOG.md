@@ -2,6 +2,97 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-26 -o json：69 个子命令的 stdout 不是 JSON，给人看的文字和 JSON 拼在同一个流里（测试 1270 → 1286）
+
+第五轮第三十二批。`reins -o json`（`--output json`、`REINS_OUTPUT=json`）的承诺是「输出 JSON」。此前只有二十来个子命令兑现：其余的在这个模式下照旧往 stdout 打横幅、表格、提示，`-o json` 的实际含义成了「别打 JSON」；兑现的那几个也有把文字和文档拼在同一个流里的（`task result --watch` 那一处第三十批修过，这次是剩下的）。
+
+盘点：91 个子命令，逐个在 `-o json` 下跑一遍（假 Relay + 真实的 `run()`，全局 flag 照常解析）。修前 = 6eba02d，第三十一批的最后一笔。
+
+- **69 个子命令的 stdout 不是纯 JSON**：67 个以文字开头（`status`、`tag list`、`topology`、`version`、`service list`、`find *`、`config *`、`logs read`……多数只有文字，一部分后面还拼着 JSON 文档），`deploy run` 是「🚀 部署」横幅 + 每一步各一份结果文档 + 收尾文字，`events` 的 JSON 行后面跟着彩色文字。本来只有 22 个是纯的。
+- 真机（真实 Relay + Agent + CLI，34 条命令各带 `-o json` 跑一遍）：修前 7 条给恰好一份 JSON（`agent list` / `inventory` / `task run` / `task list` / `net check` / `sysinfo` / `snapshot take`），4 条文字和 JSON 拼在一起（`exec`、`diagnose`、`health-check`、`deploy run`），22 条只有文字，1 条是失败命令（`task cancel`，stdout 为空是对的）。
+
+真机复现（修前）：
+
+- `reins -o json version` → `reins dev`。
+- `reins -o json status` → `=== reins Relay 状态 ===` 加一张文字表。
+- `reins -o json exec -a e2e-agent-01 -c "Write-Output hi"` → 先是两行「🚀 批量执行」横幅，然后才是结果文档。
+- `reins -o json deploy run p2.json`（两步）→ 32 行：横幅、每步一份文档、收尾。
+- `reins -o json events` → `20:25:55 ⏳ [cli-powershe] evt` 这样的彩色行，不是 JSON。
+- `reins -o json snapshot take -a e2e-agent-01 --name e2e-snap` 之后 `snapshot list`：修前「还没有快照」——JSON 模式下它只打印、不落盘。
+
+### 修复（`cmd/reins/`，31 个文件 + 3 个新文件）
+
+- **约定落成代码。**JSON 模式下 stdout 只归 `outputJSON`：空的、恰好一份文档，或一行一份的流（`events` / `monitor`）。给人看的文字一律走 `textf` / `textln` / `textp`（`io.go`）——文本模式写 stdout（和以前逐字节一样），JSON 模式写 stderr。命令代码里 408 处直接往 stdout 打印（28 个文件）全部换掉；`printUsage` 在 JSON 模式下也走 stderr。静态守护 `TestNoDirectStdoutPrints` 拦回潮（只放行 `io.go` 的 `outputJSON` 和 `completion`——它的 stdout 就是补全脚本本身）。
+- **没有 JSON 分支的命令补上。**原则是 JSON 模式只换输出格式、不改副作用：该发的请求、该写的文件、该返回的错误和退出码都不变。非测试代码里带 `outputJSON(` 的行从 16 行到 58 行。
+- **「在 Agent 上跑一段脚本、看它输出什么」的命令**（`service list`、`proc list`、`net ping / dns / trace / ports`、`find *`、`config get / diff`、`logs read / list / search`、`watch check`）：给 `{stdout, stderr, exit_code, success}`（`error` 只在失败时出现）。脚本自己输出 JSON 对象 / 数组的（`sysinfo`、`snapshot take` 等）原样给出来（带 BOM、前后夹空白都认），不是对象的照样包起来。
+- **`file upload` / `download`** 给传输结局：`{direction, mode, agent_id, remote_path, local_path, bytes, sha256, sha256_verified, resumed_chunks}`（中继 / 直连 / 分片三条路都记；`sha256` 是比对过的那一个哈希，没有可比的就不出现，`sha256_verified` 是「比过了并且相等」；`download … -` 往 stdout 写文件内容，不给）。
+- **`deploy run`** 整条命令只给一份文档：`{name, target, dry_run, status, steps: [{index, name, action, status, attempts, task_id, stdout, stderr, error}], duration_ms}`（中途失败是 `status: aborted`，带着已经跑过的步骤；每一步的任务输出由等结果的路径交给它——SSE 和轮询两条路各有一处——不再各打一份）。
+- **顺带修掉三处连带的旧缺陷**（都是做这一批时撞出来的，各有用例）：`snapshot take -o json` 不落盘；`compare` 的「N 个服务」把整张清单算成一项（永远「1 个服务」，「独有」那一栏也只能列出整张清单；真机修后「117 个服务」）；`exec` 的结果按 map 的随机顺序打印（真机两个 Agent 写成「02,01」，5 遍里 4 遍是逆序）、长输出按字节截断（中文被切掉半个字）。
+
+各命令在 JSON 模式下给的文档（stdout）：
+
+| 命令 | 文档 |
+|------|------|
+| `version` | `{name, version}` |
+| `status` | `{relay, health, metrics, agents_online}` |
+| `agent enroll-token` / `agent revoke` / `task cancel` / `task batch` / `cron list` / `update list` / `bootstrap` | Relay 的应答原样 |
+| `cron add` / `cron delete` / `watch add` / `watch list` / `alert add` / `alert list` | 建出来的规则（`cron_id` / `agent_id` / …）；`{id, status: "deleted"}`；`{cron_id, agent_id, desc, interval}`；`{rules, count, enabled}`；`{cron_id, agent_id, metric, operator, threshold, cron_expr}`；`{alerts, count}` |
+| `service start / stop / restart` / `proc kill` / `power …` | `{agent_id, service, action, status}` / `{agent_id, target, status: "killed"}` / 成功是 Relay 的应答，确认被拒是 `{agent_id, op, cancelled: true}` |
+| `config set` / `config backup` | `{agent_id, file, key, value, backup}` / `{agent_id, file, backup}` |
+| `deploy validate` / `deploy init` / `workflow validate` / `workflow run` | `{valid, playbook}` / `{path, template, steps, playbook}` / `{valid, name, target, steps}` / `{name, target, steps, variables}` |
+| `update upload` / `update push` | `{version, sha256, message}` / 应答加上 `force` / `mode` / `file` |
+| `snapshot list` / `snapshot diff` | `{agent_id, snapshots: […], count}` / `{a, b, changes: {字段: {added, removed}}}` |
+| `tag list` / `topology` / `compare` | `{agents, count}` / `{count, groups, ungrouped}` / `{agents, info, services, services_only}` |
+| `history` / `health-check --schedule` / `sync push / pull` | `{total, by_status, by_type, by_agent, succeeded, finished, success_rate}`（后三个只在有跑完的任务时才有）/ `{schedule, created, failed}` / `{success, failed, files, parallel, errors}` |
+| `exec` / `diagnose` / `health-check` / `group run` / `inventory` 等 | 文档不变；横幅、「等待结果」、提示改去 stderr |
+| `events` / `monitor` | 一行一份的 JSON 流；`-o json events` 等同于 `--json` |
+
+### 验证
+
+- 新增 16 个测试函数（cmd/reins：297 → 313；测试文件 55 → 57），全仓 1270 → 1286。
+  - 普查两条（`TestJSONModeStdoutPurity` / `TestJSONModeOutputsJSON`）：91 个子命令各跑一遍。前者查 stdout 是空的 / 恰好一份 / 一行一份；后者查成功的命令都给了 JSON（失败的只看纯净度：错误照旧在 stderr + 退出码，不出 JSON 错误文档）。
+  - `TestJSONModeTextGoesToStderr`：`exec` / `diagnose` / `task run` 两头都查——stdout 上没有横幅，stderr 上找得到它（只查「stdout 上没有」的话，横幅根本没打出来也能过）。
+  - 传输结局（哈希对得上 / 对不上 / 没给哈希 / 下载 / 下载到 stdout）、`deploy run` 的 SSE 与轮询两条等结果路径、`snapshot take` 落盘、`task stream`、`version`、`compare` 按服务计数、`exec` 排序与按字符截断（各跑 8 遍）、`outputOpsJSON` 的 8 种输出、静态守护。
+  - **修前红**（`b32-red3.txt`，做法记在 `mk-red-base-b32.js`）：把 6eba02d 的命令代码摊开，放进本批最终的测试文件，只补三个不改行为的辅助定义（`io.go` 的 `textf / textln / textp`、`xfer_outcome.go`、`resultSink` 变量）。能跑的 13 个里 11 个红：纯净度 69/91、成功的命令要给 JSON 69/91、「文字去 stderr」3 条里 2 条红（`task run` 修前只在等结果时才打提示，夹具里结果立刻到，所以是绿的）、`version`、`deploy run` 两条路径、`snapshot take` 落盘、`task stream`、传输结局、`compare`、`exec`、静态守护。绿的两个是只查辅助函数自身的。另有 3 个用例直接调用本批新增的函数（`outputOpsJSON` / `splitServiceList` / `truncateRunes`），在修前代码上编译不过，它们的修前证据是「改回去」的变异体。
+- 变异体 22 个全部被杀：文字在 JSON 模式下照旧写 stdout（修前的样子）/ 文本模式下文字写 stderr（改坏文本模式）/ `textln`、`textf`、`textp` 各自绕过 `textOut` / 脚本自己出的 JSON 也包起来 / 脚本输出不是 JSON 也原样打印（修前的样子）/ 不认带 BOM 的 JSON / 服务清单按换行拆（修前的样子）/ 长输出按字节截断（修前的样子）/ `exec` 结果不排序 / 上传下载不给结局 / 没比对过也报 `sha256_verified: true` / `-o json events` 照旧打彩色文字 / 等结果的两条路径不把结果交给 `deploy`（轮询 / SSE 各一个）/ `snapshot take` 在 JSON 模式下不落盘（修前的样子）/ `task stream` 把摘要打回 stdout / `-o json version` 照旧打文字 / `deploy` 的文档不带每一步的输出 / 整文件下载不记结局 / 命令代码里又直接 `fmt.Println`（静态守护）。
+- 真机端到端（修前 = 6eba02d，修后 = 工作树；Windows；真实 Relay + 2 台 Agent + CLI；脚本在仓外 `D:/Temp/reins-r3/tools/e2e-b32.sh`）：132 项全过、0 项红、47 条记录。
+  - 文本模式：17 条内容稳定的命令修前修后的 stdout 抹平时间后逐字节相同、退出码相同；`agent list` / `inventory` / `topology` / `tag list` 4 条抹平时间、不认 Agent 顺序后相同；5 条内容易变的（`proc list` / `sysinfo` / `diagnose` / `health-check` / `net ports`）行数与开头相同。
+  - JSON 模式：34 条里 31 条 stdout 是恰好一份 JSON，`events` 每行都是 JSON，`task stream` 只有命令输出，`task cancel`（失败）为空、错误在 stderr。「跑脚本看输出」的 4 条（`find name` / `config get` / `logs read` / `service list`）：JSON 里的 `stdout` 字段就是文本模式打出来的内容。
+  - 专项：`deploy run` 两步——修前 32 行横幅 + 文档，修后一份 27 行的文档；`snapshot take`——修前事后查「还没有快照」，修后有 1 个；`task stream`——修前 stdout 里混着「=== 结果 ===」，修后只有 `a`；`exec` 两个 Agent——修前 5 遍里 4 遍逆序，修后 5 遍都按 ID 排；`compare`——修前「1 个服务」，修后「117 个服务」。
+  - `agent list` / `inventory` / `topology` / `tag list` 的文本输出只做「不认顺序」的对照：Relay 的 `/api/agents` 按 map 的遍历序返回，Agent 的先后、每个 Agent 的 capabilities 先后每次都不一样。同一个二进制连跑两次（文本模式 / JSON 模式）顺序也不同，记录在案。
+- 新用例连跑 30 遍，全绿（211 条（用例连同子用例）× 30 = 6330）。
+- 门禁：Windows 全量测试 1273 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）。Linux 原生测试与竞态检测没在本地跑（WSL 仍卡着），以 PR 的 CI 为准。
+
+### 行为变更
+
+- **JSON 模式下给人看的文字从 stdout 挪到 stderr**（横幅、提示、进度点、表格、`help` 与用法说明）。靠 `2>&1` 把 stderr 并进 stdout 再解析 JSON 的脚本要改——不并流本来就不该出问题。PowerShell 5.1 里 `$ErrorActionPreference = 'Stop'` 配 `2>&1` 会把原生命令写到 stderr 的行当成错误，这种写法下本来成功的命令会变成报错（这条是按它已知的语义写的，本批没有专门实测）。
+- 69 个子命令在 JSON 模式下从「文字 / 没有」变成 JSON 文档，字段见上表。此前解析这些命令的「JSON 输出」的脚本并不存在可解析的东西，但如果有脚本靠「`-o json` 也不打 JSON」的文字做匹配，要改。
+- `-o json snapshot take` 现在真的会保存快照（以前只打印）。
+- `-o json events` 等同于 `--json`；`-o json task stream` 等同于 `-q`（stdout 只有命令输出，结果摘要在 stderr）。
+- `-o json deploy run` 从「横幅 + 每步一份文档」变成整条命令一份文档；`-o json file upload / download` 多出一份传输结局。
+- 文本模式：`compare` 的「N 个服务」按服务逐个数（以前恒为 1），并列出两边各自独有的服务；`exec` 的结果按 Agent ID 排序；长输出按字符截断到 500 个字（以前按字节，中文会被切掉半个字）。
+
+### 边界（如实）
+
+- 失败时不出 JSON 错误文档：stdout 为空，错误在 stderr，退出码照旧（0 / 1 / 2 / 3 / 4 / 5）。
+- stdout 是数据本身的命令不在这个约定里：`file download … -`、`task stream`、`logs tail`、`inventory --format csv`、`completion`；`shell` / `tunnel` 本来就不在 stdout 上打东西。
+- 「跑脚本看输出」的命令给的是包起来的文本（`stdout` 字段里是脚本原样的输出），不是结构化数据——要结构化得逐个脚本改，留所有者。
+- 真机只在 Windows 的 Agent 上跑过（PowerShell 脚本）；sh 那一侧的脚本输出只有单元用例。
+- 普查用假 Relay 的应答，验的是 CLI 这一侧的输出；没有逐个命令对着真实 Relay 的应答核对字段。
+- 留所有者的几条（都是做这一批时看到的，没动）：
+  - `GET /api/agents` 返回的 Agent 顺序、每个 Agent 的 `capabilities` 顺序每次都不一样（Relay 按 map 遍历），`agent list` / `inventory` / `tag list` / `topology` 的输出跟着变。CLI 这边只有 `exec` 排了序。
+  - `power …` / `proc kill` 的二次确认在非交互下读不到 `yes`，一律按「已取消」收尾、退出码 0——和「操作成功」分不出来。
+  - `task run` 等结果期间任务被别人取消：轮询路径退出 0（既有设计，有用例钉着），SSE 路径拿到 `success=false` 退出 2，两条路径不一致。
+  - 要不要给「非交互下确认被拒」「任务被取消」「下载没做校验」这类情形各分一个专门的退出码（现有的 0 ~ 5 各有含义，可能要复用）。
+
+### 顺带：做这一批的验证时自己撞到的几件事（仓外脚本）
+
+- **「停掉」的门禁其实还在跑。**中途从任务面板停掉门禁链，只有外层包装 shell 被结束，脚本和它下面的 node / go / 测试进程照常往下跑。上一遍正在跑变异体（往源码里临时写变异体），新一遍恰好在编译测试：两条用例红得莫名其妙（`task stream` 的摘要跑到 stdout、`version` 没有 JSON——正是变异体 M15 / M16 的样子），两遍还写进了同一份日志。对进程列表才对上。现在门禁开跑之前先查这个工作树上有没有别的门禁 / 测试脚本在跑（`stopgate.js`），停的时候连整棵树一起停、停完再列一遍。
+- **用例往进程的 stderr 写了不带换行的东西，go test 的结果行被粘走了。**三个新用例在 JSON 模式下把文字写到了真的 stderr 上（`textp("c")`、`power` 的「确认? 输入 yes 继续: 」），后面那条 `--- PASS: …` 接在了它后面，按行首数结果的脚本少数了它们：新用例数出来 15 而不是 16，`cmd/reins` 全量少数 3 条。改成在用例里把 stderr 接住（`captureStderr`），门禁链另加一道「没有结果行没顶格」。剩 1 条是既有的（`TestFileUploadAgentRejectBubblesUp` 自己的上传进度条，第三十一批就是这样），如实入档没动。
+- **期望值有两处是记错的。**「新用例恰好 13 个」——普查那 3 个用例名以 `TestJSONMode` 开头，本来就在正则里，实际 16 个 = 297 → 313；「变异体 24 个」——运行器里是 22 个（M1 ~ M19 + M22 ~ M24）。门禁链按数拦下之后才量准：现在每一步的数（16 / 308 + 2 + 1 = 311 / 22 / 211 / 1273 + 4）都是量过一遍再写进去的。
+- **函数口径不等于顶层用例数。**`cmd/reins` 的 `^func Test` 是 313，一次运行里的顶层用例是 311：`logs tail` 的两条在 Windows / `!windows` 两份文件里同名。
+- 另：既有用例 `TestNetShRealExecution` 的「关着的端口」复跑时红过一次（Git Bash 里连本机关着的端口要 3 秒上下才被拒，贴着脚本里 `timeout 3` 的上限，超了就报「FILTERED」）。红的那一遍机器上正有没停干净的 go test 在跑；单独重跑 3 遍全过，每遍这一条 3.0 ~ 3.4 秒。余量薄是它自己的问题，不是这一批改的，记在这里。
+
 ## [未发布] — 2026-12-26 批次进度按执行结果计数：命令全都失败了，批次也报「成功率 100%」（测试 1261 → 1270）
 
 第五轮第三十一批，接 #54（第三十批做真机对照时撞出来的）。`POST /api/batch` 异步批次的进度——`succeeded / failed / success_rate / status`、SSE 的 `done` 事件、CLI 的「✅ 完成 … 成功率」、控制台的「✓ 成功 · ✗ 失败 · 完成 · 成功率」——说的全是**投递**：批次引擎在投递函数（落盘 + 把任务帧写给 Agent）不报错时就把目标记成 `succeeded`，投递循环一返回就 `finished`。任务后来的执行结果从没回流到批次。
