@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1261-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1270-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -220,7 +220,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | **多租户 RBAC** | `tenant:role:secret` 凭据,租户与角色由 **Relay 配置绑定**(请求方自称的前缀不参与判定);对象级租户隔离(Agent/任务/审计/事件流/Secret);组织按凭据自动建立、bbolt 持久化,禁用即失效(跨重启保持) |
 | **Web 控制台** | Relay 内嵌,四个页签:概览(运行指标 + SSE 实时结果流)/ 任务执行(浏览器里执行 PowerShell、脚本、文件传输、截图;按标签批量分发并逐台显示进度;交互式终端;大文件传输)/ 任务历史(按状态、类型、Agent 筛选,点一行加载结果)/ 审计日志(浏览 hash chain,点一行看完整记录,CEF/Syslog 导出)。侧栏只列出当前凭据有权管理的机器,每张卡片带 ID、主机名、系统、版本、在线时长、能力、标签 |
 | **审计防篡改** | hash chain + SIEM 导出(CEF/Syslog/JSON) |
-| **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch`;`batch watch` 有目标投递失败时退出码 2——★批次的成功 / 失败 / 成功率数的是**投递**(任务帧交给了 Agent 就算成功),不是任务的执行结果,执行结果要拿任务 ID 另查 `task result` |
+| **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch`;成功 / 失败 / 成功率数的是**任务的执行结果**(投递成功先记「在跑」,每个目标都有了结局才 finished;超时没有结果的按失败收尾);`batch watch` 有目标失败时退出码 2 |
 | **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`);调度循环等节点时只在终态时醒——长任务在跑的时候 Relay 不空转 CPU(修前 2 个节点的编排等 15 秒要 1.25 CPU 秒、1000 个节点 1.81,修后 0.016 / 0.03;真机实测);`dag status -w` 写在 ID 前后都认,编排没全部成功时退出码 2 |
 | **命令策略白名单** | 默认 34 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
 | **Linux Agent** | script `lang=sh` + monitor `/proc` 全维采集;CLI 15 组运维命令平台方言化(logs/sysinfo/service/proc/net/find/config/diagnose/sync/watch/snapshot/tag 等) |
@@ -417,8 +417,10 @@ curl -N $RELAY/api/batch/<batch_id>/progress -H "Authorization: Bearer $TOKEN"
 
 # CLI 等价
 reins batch start --tag env=prod -c "Get-Date" --retries 2
-reins batch watch <batch_id>          # 实时跟踪到终态(有目标投递失败时退出码 2;批次的成功 / 失败只数投递,不看任务的执行结果)
+reins batch watch <batch_id>          # 实时跟踪到终态(各台机器都跑完;有目标失败时退出码 2)
 ```
+
+批次的 `succeeded / failed / success_rate` 数的是任务的**执行结果**:投递成功的目标先进 `executing`(在跑),Agent 把结果送回来才定成败;每个目标都有了结局 `status` 才是 `finished`(SSE 才发 `done`)。投递失败、执行失败、被取消、超时没有结果都算 `failed`,原因在 `states[].Error`。等待上限是 2 × 任务超时 + 30 秒。
 
 **同步端点(轻量场景)**:`POST /api/tasks/batch`
 ```json
@@ -666,12 +668,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 410 |
-| 代码行 | 41,800+(非测试 .go,`wc -l`,2026-12-26 实测) |
+| Go 文件 | 412 |
+| 代码行 | 42,100+(非测试 .go,`wc -l`,2026-12-26 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1261(`^func Test` 全仓口径,2026-12-26) |
+| 测试用例 | 1270(`^func Test` 全仓口径,2026-12-26) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |

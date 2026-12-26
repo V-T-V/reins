@@ -460,6 +460,8 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		r.backlog.slotFreed(agentID)
 		r.pumpIfRefused(agentID)
 	}
+	// 异步批次里的任务被取消:批次别再等它的结果(2026-12-26 第五轮第三十一批;不是批次里的任务什么也不做)
+	r.noteBatchOutcome(body.TaskID, false, "任务已取消")
 	log.Printf("[task] 取消 task=%s → agent=%s", body.TaskID, agentID)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"task_id":  body.TaskID,

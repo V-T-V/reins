@@ -17,7 +17,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -28,10 +30,111 @@ const batchTTL = time.Hour
 // trackedBatch 注册表中一个批次的条目。
 type trackedBatch struct {
 	progress  *BatchProgress
-	result    *BatchResult // 分发结束后填充(投递层聚合;任务执行结果经 task result 查询)
+	result    *BatchResult // 等到各任务的执行结果之后才填充(2026-12-26 起;此前投递一结束就填、按投递计成败)
 	done      chan struct{}
+	wake      chan struct{} // 有任务的结局到了 / 到点了:叫醒等结果的 goroutine(缓冲 1)
 	createdAt time.Time
 	tenant    string // 2026 租户加固:启动者租户(status/progress 端点归属校验)
+}
+
+// batchTaskRef 批次里的一条任务 → 它属于哪个批次的哪个目标(Relay.batchTasks 的值)。
+type batchTaskRef struct {
+	tb      *trackedBatch
+	agentID string
+}
+
+// wakeUp 叫醒等结果的 goroutine(叫多了不累计)。
+func (tb *trackedBatch) wakeUp() {
+	select {
+	case tb.wake <- struct{}{}:
+	default:
+	}
+}
+
+// batchOutcomeWait 投递结束之后最多再等多久让任务的执行结果回来(用例调短):
+// 两倍任务超时 + 30 秒——Agent 掉线后 reaper 可能补投一次,留出这一段的余地。
+var batchOutcomeWait = func(timeoutSec int) time.Duration {
+	if timeoutSec <= 0 {
+		timeoutSec = proto.DefaultTaskTimeout
+	}
+	return time.Duration(2*timeoutSec+30) * time.Second
+}
+
+// awaitBatchOutcomes 等批次里各个任务的执行结果(结果到了会经 noteBatchOutcome 记进进度并叫醒这里),
+// 全部有了结局、或者到了等待上限才返回;把每个目标的结局抄进聚合结果。
+func (r *Relay) awaitBatchOutcomes(tb *trackedBatch, br *BatchResult, timeoutSec int) {
+	deadline := time.Now().Add(batchOutcomeWait(timeoutSec))
+	for !tb.progress.IsDone() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if n := tb.progress.expireExecuting("超时没有结果(Agent 掉线或任务卡住;可拿任务 ID 查 task result)"); n > 0 {
+				log.Printf("[batch] 批次 %s:%d 个目标超时没有结果,按失败收尾", br.BatchID, n)
+			}
+			break
+		}
+		if remaining > 500*time.Millisecond {
+			remaining = 500 * time.Millisecond // 兜底:叫醒信号丢了也会按这个节拍重新看一眼
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-tb.wake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	for i := range br.Targets {
+		t := &br.Targets[i]
+		if st, ok := tb.progress.stateOf(t.AgentID); ok {
+			t.Success = st.Status == TargetSucceeded
+			if st.TaskID != "" {
+				t.TaskID = st.TaskID
+			}
+			if st.Error != "" {
+				t.Error = st.Error
+			}
+		}
+		if t.TaskID != "" {
+			r.batchTasks.Delete(t.TaskID) // 没等到结果的那几条:迟到的结果不再有人等
+		}
+	}
+	br.FinishedAt = time.Now().UnixMilli()
+}
+
+// noteBatchOutcome 批次里的一条任务有了结局(执行结果回来了 / 被取消):记到批次进度上并叫醒等结果的那头。
+// 不是批次里的任务、或这个批次已经收尾了:什么也不做(登记项取走即删,迟到的 / 重复的结果自然被忽略)。
+func (r *Relay) noteBatchOutcome(taskID string, success bool, detail string) {
+	if !strings.HasPrefix(taskID, "batch-") {
+		return
+	}
+	v, loaded := r.batchTasks.LoadAndDelete(taskID)
+	if !loaded {
+		return
+	}
+	ref, ok := v.(batchTaskRef)
+	if !ok {
+		return
+	}
+	ref.tb.progress.markExecuted(ref.agentID, taskID, success, detail)
+	ref.tb.wakeUp()
+}
+
+// taskFailureDetail 任务失败时给批次进度看的一句话:退出码 + 错误的首行(截到 200 字节)。
+func taskFailureDetail(res proto.TaskResult) string {
+	msg := strings.TrimSpace(res.Error)
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = msg[:i]
+	}
+	if len(msg) > 200 {
+		cut := 200 // 别把一个汉字切成两半
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "…"
+	}
+	if msg == "" {
+		return fmt.Sprintf("任务执行失败(退出码 %d)", res.ExitCode)
+	}
+	return fmt.Sprintf("任务执行失败(退出码 %d): %s", res.ExitCode, msg)
 }
 
 // handleBatchStart POST /api/batch —— 异步启动带重试与进度跟踪的批量分发。
@@ -88,7 +191,7 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 	// 后一个在登记表(sync.Map)里顶掉前一个——前一个批量的进度从此查不到
 	batchID := fmt.Sprintf("b-%d-%s", uniqueNano(), randSuffix(4))
 	progress := newBatchProgress(batchID, len(agentIDs))
-	tb := &trackedBatch{progress: progress, done: make(chan struct{}), createdAt: time.Now(), tenant: id.Tenant}
+	tb := &trackedBatch{progress: progress, done: make(chan struct{}), wake: make(chan struct{}, 1), createdAt: time.Now(), tenant: id.Tenant}
 	r.batches.Store(batchID, tb)
 	r.gcBatches()
 
@@ -96,7 +199,13 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 	// 异步执行:引擎主体接受外部 progress,查询端点从启动起即可拿到进度。
 	go func() {
 		d := newBatchDispatcher(func(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
-			return r.dispatchForBatch(ctx, agentID, task, owner, submitter)
+			// 先登记再投:Agent 可能在投递函数返回之前就把结果送回来(onTaskResult 按这个登记项找到批次)
+			r.batchTasks.Store(task.TaskID, batchTaskRef{tb: tb, agentID: agentID})
+			taskID, err := r.dispatchForBatch(ctx, agentID, task, owner, submitter)
+			if err != nil {
+				r.batchTasks.Delete(task.TaskID)
+			}
+			return taskID, err
 		})
 		br := d.dispatchWithRetryTracked(context.Background(), BatchRequest{
 			BatchID:    batchID,
@@ -106,6 +215,8 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 			Timeout:    body.Timeout,
 			MaxRetries: body.MaxRetries,
 		}, progress)
+		// 投递完不算完:接着等各任务的执行结果(2026-12-26 起,第五轮第三十一批——此前到这里就「结束」了)
+		r.awaitBatchOutcomes(tb, &br, body.Timeout)
 		tb.result = &br
 		close(tb.done)
 		log.Printf("[batch] 批次 %s 结束: %d 目标,成功率 %.0f%%", batchID, len(br.Targets), br.SuccessRate()*100)
@@ -239,6 +350,8 @@ func (r *Relay) gcBatches() {
 }
 
 // batchStatusView 批次的对外视图(快照 + 终态聚合)。
+// succeeded / failed / success_rate 说的是任务的执行结果;executing 是已投递、还没出结果的目标数。
+// status 为 finished 只会在每个目标都有了结局之后(2026-12-26 起;此前投递一结束就 finished)。
 func batchStatusView(tb *trackedBatch) map[string]any {
 	snap := tb.progress.Snapshot()
 	out := map[string]any{
@@ -247,6 +360,7 @@ func batchStatusView(tb *trackedBatch) map[string]any {
 		"dispatched": snap.Dispatched,
 		"succeeded":  snap.Succeeded,
 		"failed":     snap.Failed,
+		"executing":  snap.Executing,
 		"pending":    snap.Pending,
 		"done":       snap.Done,
 		"percent":    snap.Percent,

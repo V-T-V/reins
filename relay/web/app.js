@@ -893,7 +893,8 @@
     const eta = document.getElementById("batch-eta");
     if (!summary || !bar) return;
     const done = (snap.done || 0), total = (snap.total || 0);
-    summary.textContent = "✓ " + snap.succeeded + " 成功 · ✗ " + snap.failed + " 失败 · ⋯ " + snap.pending + " 待投 · " + done + "/" + total;
+    // 成功 / 失败数的是任务的执行结果;「在跑」是已投递、还没出结果的目标(归零之前批次不会 finished)
+    summary.textContent = "✓ " + snap.succeeded + " 成功 · ✗ " + snap.failed + " 失败 · ↻ " + (snap.executing || 0) + " 在跑 · ⋯ " + snap.pending + " 待投 · " + done + "/" + total;
     bar.style.width = Number(snap.percent || 0).toFixed(1) + "%";
     bar.style.background = snap.status === "finished"
       ? ((snap.failed || 0) > 0 ? "#d29922" : "#3fb950")
@@ -903,7 +904,7 @@
       : (snap.eta_ms ? "ETA " + (snap.eta_ms / 1000).toFixed(0) + "s" : "");
     const box = document.getElementById("batch-targets");
     if (box && Array.isArray(snap.states)) {
-      const color = { succeeded: "#3fb950", failed: "#f85149", running: "#2f81f7", pending: "#8b949e" };
+      const color = { succeeded: "#3fb950", failed: "#f85149", running: "#2f81f7", executing: "#2f81f7", pending: "#8b949e" };
       // 每个状态项单独兜底:一个畸形项不能让整张列表渲染不出来(此前的 map 会整段抛掉,
       // 异常被轮询的 catch 吞掉,界面上一片空白也不报错)
       box.innerHTML = snap.states.map(function (st) {

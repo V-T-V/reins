@@ -112,11 +112,12 @@ func batchWatch(cfg config, args []string) error {
 
 // batchWatchCtx 跟踪的主体;ctx 被取消 = 用户 Ctrl+C 中断。
 //
-// 退出码跟着结局走(2026-12-26 起,第五轮第三十批;和 task run / dag status -w 一致):批次里有目标投递失败 → 2「任务执行失败」;
-// 跟踪被中断 → 3(批次可能还在跑);全部投递成功 → 0。此前一律返回 nil、退出码 0。
+// 退出码跟着结局走(2026-12-26 起,第五轮第三十批;和 task run / dag status -w 一致):批次终态里有目标失败 → 2「任务执行失败」;
+// 跟踪被中断 → 3(批次可能还在跑);全部成功 → 0。此前一律返回 nil、退出码 0。
 //
-// 注意:Relay 的批次进度只数「投递」——任务帧交给了 Agent 就算 succeeded,不看任务后来的执行结果。
-// 命令在各台机器上跑失败了,这里仍是「成功 100%」、退出码 0;执行结果要拿 states 里的 task_id 另查 task result。
+// 「失败」从第五轮第三十一批起是任务的执行结果(投递失败、执行失败、被取消、超时没有结果都算):
+// Relay 在每个目标都有了结局之后才把批次标成 finished,跟到终态 = 跟到各台机器都跑完。
+// 此前批次的 succeeded / failed 只数投递——命令在目标上跑失败了,这里也是「成功 100%」、退出码 0。
 func batchWatchCtx(cfg config, batchID string, ctx context.Context) error {
 	if !jsonMode {
 		fmt.Printf("跟踪批次 %s (Ctrl+C 中止)...\n", batchID)
@@ -138,7 +139,7 @@ func batchWatchCtx(cfg config, batchID string, ctx context.Context) error {
 		if finished {
 			if failed, _ := snap["failed"].(float64); failed > 0 {
 				ok, total := snap["succeeded"], snap["total"]
-				return errTaskFailed(fmt.Sprintf("批次 %s 有目标投递失败:投递成功 %.0f / 投递失败 %.0f / 共 %.0f(批次只统计投递,执行结果要另查 task result)", batchID, ok, failed, total))
+				return errTaskFailed(fmt.Sprintf("批次 %s 没有全部成功:成功 %.0f / 失败 %.0f / 共 %.0f(-o json 的 states 里每个目标的 Error 写明原因)", batchID, ok, failed, total))
 			}
 			return nil
 		}
@@ -159,17 +160,19 @@ func fetchBatch(cfg config, batchID string) (map[string]any, error) {
 	return snap, nil
 }
 
-// printBatchProgress 人类可读进度行。
+// printBatchProgress 人类可读进度行。成功 / 失败数的是任务的执行结果(第五轮第三十一批起);
+// 「在跑」是已投递、还没出结果的目标数——它归零之前批次不会 finished。
 func printBatchProgress(snap map[string]any) {
 	status, _ := snap["status"].(string)
 	total, _ := snap["total"].(float64)
 	ok, _ := snap["succeeded"].(float64)
 	fail, _ := snap["failed"].(float64)
+	running, _ := snap["executing"].(float64)
 	pending, _ := snap["pending"].(float64)
 	pct, _ := snap["percent"].(float64)
 	eta, _ := snap["eta_ms"].(float64)
-	fmt.Printf("\r[%s] %v/%v 成功 %v | 失败 %v | 待投 %v | %.0f%% | ETA %vms   ",
-		statusLabel(status), ok+fail, total, ok, fail, pending, pct, eta)
+	fmt.Printf("\r[%s] 已出结果 %v/%v 成功 %v | 失败 %v | 在跑 %v | 待投 %v | %.0f%% | ETA %vms   ",
+		statusLabel(status), ok+fail, total, ok, fail, running, pending, pct, eta)
 	if status == "finished" {
 		fmt.Println()
 		if sr, okv := snap["success_rate"].(float64); okv {
