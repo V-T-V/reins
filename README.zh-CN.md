@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1286-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1297-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -354,6 +354,8 @@ CLI 全局 flag:`--relay`(默认 `http://127.0.0.1:7780`)、`--token`、`--outpu
 - 「在 Agent 上跑一段脚本、看它输出什么」的命令(`service list`、`proc list`、`net ping/dns/trace/ports`、`find *`、`config get/diff`、`logs read/list/search`、`watch check`)给 `{stdout, stderr, exit_code, success}`;脚本自己出 JSON 的(`sysinfo`、`snapshot take`)原样给。
 - `file upload / download` 给传输结局(`direction / mode / bytes / sha256_verified`);`deploy run`、`workflow run` 给逐步的结局;`snapshot diff` 给 `{added, removed}`。
 - stdout 是**数据本身**的命令不变:`file download … -`、`task stream`(同 `-q`,结果摘要在 stderr)、`logs tail`、`inventory --format csv`、`completion`。
+- 清单类命令的**输出顺序是确定的**：Agent 按 ID 升序(`agent list`、`inventory`、`tag list`、`topology`、`GET /api/agents`、`batch status` / `batch watch`),每台的 `capabilities` 与标签按名字排序，`history` 的三段统计按名字排序，`diagnose` 的每台结果块按 Agent ID 排序。
+- `workflow run`、`deploy run` 里的 `${var}` 都是**单遍替换**：变量值里再出现 `${…}` 不会继续展开。
 
 ---
 
@@ -676,12 +678,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 415 |
+| Go 文件 | 417 |
 | 代码行 | 42,600+(非测试 .go,`wc -l`,2026-12-26 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1286(`^func Test` 全仓口径,2026-12-26) |
+| 测试用例 | 1297(`^func Test` 全仓口径,2026-12-26) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |

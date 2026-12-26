@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-1286-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1297-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -152,6 +152,8 @@ Full CLI reference: run `reins` (50+ commands, exit codes 0–5). API contract: 
 
 **JSON output.** `reins -o json …` (or `--output json`, `REINS_OUTPUT=json`) makes every command print exactly one JSON document on stdout — banners, hints, progress lines and tables go to stderr — so `| jq` and `| ConvertFrom-Json` work. `events` and `monitor` print one JSON object per line. Commands that run a script on the agent (`service list`, `find`, `config get`, …) return `{stdout, stderr, exit_code, success}`; `file upload/download` return a transfer outcome (`bytes`, `sha256_verified`). On failure stdout stays empty; the error is on stderr with the usual exit code. Commands whose stdout *is* the data are unchanged: `file download … -`, `task stream`, `logs tail`, `inventory --format csv`, `completion`.
 
+**Stable order.** List output is deterministic: agents are sorted by ID (`agent list`, `inventory`, `tag list`, `topology`, `GET /api/agents`, `batch status` / `batch watch`), each agent's `capabilities` and tags are sorted by name, and `history` sorts each of its sections; `diagnose` prints one block per agent in ID order. `${var}` substitution in `workflow run` and `deploy run` is a single pass — a `${…}` inside a variable's value is not expanded.
+
 ## How it compares
 
 | | reins | MeshCentral | TacticalRMM | Teleport | RustDesk |
@@ -220,8 +222,8 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 415 / 42,600+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-26) |
-| Tests / benchmarks | 1286 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-26) |
+| Go files / LOC | 417 / 42,600+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-26) |
+| Tests / benchmarks | 1297 / 35 (`^func Test` / `^func Benchmark`, measured 2026-12-26) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |

@@ -2,6 +2,74 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-26 清单的顺序：Agent 列表、capabilities、批次进度每次运行的先后都不一样（测试 1286 → 1297）
+
+第五轮第三十三批。`reins agent list` 这一次是 `01,02`、下一次是 `02,01`；同一台 Agent 的 capabilities 先后每次都换；`batch watch` 每次轮询行的先后都重排；`agent list` 文本里 `[env=e2e,role=slave]` 的标签先后也在换。这些清单没有一个说得出「第几行是谁」。第三十二批的真机对照把它们记成「Relay 既有的不确定」、留作候选，这一批把它做掉。
+
+盘点（源头）：
+
+- Relay 的 Agent 注册表是 map。`Snapshot()` / `SnapshotForTenant()` / `FindByTag()` / `FindByTagForTenant()` 按遍历序返回——`GET /api/agents` 与跟着它的 `agent list` / `inventory` / `tag list` / `topology` / `diagnose --tag` / `exec --tag` 的目标顺序都从这里来。
+- 每台 Agent 的 `capabilities` 按 Agent 上报时的顺序存。Agent 那头（`executors.Dispatcher.Types()`）也是 map 序，同一台 Agent 两次注册的先后不同。
+- 批次进度 `BatchProgress.Snapshot().States` 是 map——`batch status` / `batch watch` 每次轮询行序都换一遍。
+- 智能调度 `SelectBestAgentForTenant`：候选来自 map 序的快照，同分时稳定排序保留遍历序——等于随机挑一台。
+- CLI 自己拼输出的五处：`agent list` 文本模式每台的标签（`for k, v := range a.Tags`）、`inventory --format csv` 的 tags 列、`history` 文本的三段统计（按状态 / 类型 / Agent）、批量诊断 `diagnose`（连带一次性的 `health-check`）把并行结果放进 map 再按遍历序打印、`workflow run` 的变量替换（按 map 序逐个 `ReplaceAll`——一个变量的值里含另一个变量的占位符时，展得开展不开看哪个先被替换；`deploy run` 早就是单遍扫描的 `substituteVars`）。
+- 本来就有序、没动的：任务列表（时间倒序，再按 TaskID）、DAG 列表与节点、cron 规则（bbolt 游标）、Agent 归属绑定（JSON 的 map 键）、`tag list` 的标签（`formatTags` 排了序）、`exec` 的结果（第三十二批排的）、CLI 其余本地的 map 遍历（diagnose 的对比 / `net ports` 的状态表 / snapshot 的集合都排了序，sync 走通道）。
+
+真机复现（修前 = 54eb3c0，与主线 6de3a4d 的树相同；真实 Relay + 2 台 Agent + CLI；同一个二进制连跑多遍数有几种顺序）：
+
+- `GET /api/agents` 连拉 60 遍：57 遍是同一种顺序，3 遍是另一种。
+- `batch status -o json` 连查 60 遍：`states` 的行序 54 遍是一种，6 遍反过来。
+- `agent list` 文本 10 遍：行序 3 遍反过来。每台的标签只有两个（两个元素的 map，7/8 的次数同序）：四遍真机里各有一两遍不是 `[env=e2e,role=slave]` 这个先后（2 / 2 / 2 / 1 遍）；`inventory --format csv` 的 tags 列三遍里是 3 / 1 / 0 遍。
+- `inventory` 10 遍、`tag list` 12 遍、`topology` 12 遍里行序反过来的是 0 / 1 / 2 遍——这几条只跑十来遍、只当基线（两个元素的 map 7/8 的次数是同一种顺序，有一遍修前的 `inventory` 和 `topology` 是 10 遍、12 遍全同）。
+- `diagnose -a e2e-agent-01,e2e-agent-02`（真在两台 Agent 上跑体检命令）10 遍：结果块 5 遍是一种顺序，5 遍反过来。
+- 每台 Agent 的 capabilities：11 项，两台各自报上来的先后不一样；同一个 Relay 进程里每台的顺序固定不变（注册那一刻存下来的）。
+
+★ Go 遍历小 map 是从一个随机的槽起绕一圈：两个元素时 7/8 的次数是插入序。所以「跑两次看着一样」不代表稳定——修前的 `topology` 在其中一遍真机里 12 遍全是同一种顺序，而 60 遍的序列里另一种顺序也只占一成多。
+
+### 修复（`relay/` 3 个文件 + `cmd/reins/` 5 个文件）
+
+- **Relay：排序落在出口。**`Snapshot()` / `SnapshotForTenant()` 按 Agent ID 升序，`FindByTag()` / `FindByTagForTenant()` 按 Agent ID 升序；`Register()` 时给 `capabilities` 排一次序（Agent 不动——它上报的仍是 map 序，Relay 收下来就规范化）；批次快照的 `States` 按 Agent ID 升序；智能调度的候选因此是 ID 升序，稳定排序下同分取 ID 最小的那台。
+- **CLI：**`agent list` 文本里的标签、`inventory --format csv` 的 tags 列共用一个 `sortedTagPairs`（按名字排序），`history` 三段统计和 `diagnose` 的结果块共用 `sortedKeys`；`workflow run` 的变量替换直接用 `deploy run` 的 `substituteVars`（单遍扫描、值里的占位符不展开）。CLI 不重排 Agent 行，照 Relay 给的顺序出。
+
+### 验证
+
+- 新增 5 + 6 个测试函数（relay 427 → 432，测试文件 72 → 73；cmd/reins 313 → 319，测试文件 57 → 58），全仓 1286 → 1297。
+  - relay（`registry_order_test.go`）：每轮用线性同余做一种确定的乱序、不引随机数包，20 轮——两个快照按租户核对成员、按标签查找、`/api/agents` 的行序与 capabilities 升序、批次 states 升序、调度同分每轮都取 `agent-00`。
+  - cmd/reins（`list_order_test.go`）：夹具里 map 的插入顺序选成「排好序的排列不是它的任何一个循环移位」（标签 z,a,m,b；状态 / 类型 / Agent / 诊断结果各四个同样），修前永远排不好；`workflow run` 的用例把 `zz` 写在 `aa` 前面，连跑 40 遍查下发的命令；`TestListOutputsRepeatable` 让 9 种清单输出各连跑 30 遍逐字节相同（回潮守护）。
+  - **修前红**（`b33-red1.txt` / `b33-red-cli.txt` / `b33-red-cli2.txt`）：5 + 6 个全红。history 那条两次红得不一样（一次 `[running failed completed queued]`、一次 `[failed completed queued running]`）——就是 map 从不同槽起绕的那一圈。
+- 变异体 16 个全部被杀（relay 8 + CLI 8）：四个快照各不排序、注册时不排 capabilities、批次 states 不排序、批次 states 降序、`byAgentID` 降序、`agent list` 标签按 map 序、csv tags 按 map 序、history 三段各不排序、`workflow run` 按 map 序逐个替换、`sortedKeys` 降序、`diagnose` 结果块按 map 序。
+- 真机端到端（修前 = 54eb3c0，修后 = 工作树；Windows；真实 Relay + 2 台 Agent + CLI；脚本在仓外 `D:/Temp/reins-r3/tools/e2e-b33.sh`）：24 项全过、0 项红、12 条记录。
+  - 修后 12 个序列每个都只有 1 种顺序且是升序：`agent list`（文本 / JSON 各 10 遍）、标签（`agent list` 文本 / `inventory --format csv` 各 10 遍）、`inventory` 10 遍、`tag list` 12 遍、`topology` 12 遍、`diagnose` 10 遍、`GET /api/agents` 60 遍（Agent 行序 + capabilities）、`batch status` 60 遍。
+  - 修前（基线）：见上面的数。
+  - 跨边数据不认顺序后相同：`agent list`（JSON）、`inventory`（JSON 与 csv）、`GET /api/agents`——Agent 按 ID、capabilities 与 tags 各自排序后逐字节相同；`tag list` / `topology` 文本抹平时间后相同。两边批次都是两台执行成功，所有 CLI 命令退出码 0。
+- 两包新用例各连跑 30 遍，全绿（11 条 × 30 = 330）。
+- 门禁：Windows 全量测试 1284 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）。Linux 原生测试与竞态检测没在本地跑（WSL 仍卡着），以 PR 的 CI 为准。
+
+### 行为变更
+
+- `GET /api/agents`、`agent list`、`inventory`、`tag list`、`topology` 按 Agent ID 升序（此前是注册表 map 的遍历序）；每台的 `capabilities` 按名字排序。
+- `batch status` / `batch watch` 的 `states` 按 Agent ID 升序；`GET /api/scheduler/best`（智能调度）同分时取 Agent ID 最小的那台。
+- `agent list` 文本里每台的标签、`inventory --format csv` 的 tags 列、`history` 文本的三段统计按名字排序；`diagnose` / 一次性 `health-check` 的每台结果块按 Agent ID 排序。
+- **`workflow run` 的 `${var}` 改成单遍替换**：变量值里再出现 `${…}` 不再展开（与 `deploy run` 一致）。此前写在前面的变量被先替换时，它值里的占位符会被接着展开——大约 7/8 的次数是「展开」、1/8 的次数是「原样留下」；要嵌套引用，把值直接写全。
+- 靠「后注册的排在后面」之类顺序假设的脚本要改。
+
+### 边界（如实）
+
+- CLI 不重排 Agent 行：CLI 新、Relay 旧时 Agent 的先后与 capabilities 先后仍随 Relay；两边都升级才是确定的。
+- Agent 上报的 capabilities 仍是 map 序（没动 Agent 的协议与代码），只有 Relay 存下来和吐出来的顺序是排好的。
+- CLI 这边没有静态守护：靠每处各自的用例和 `TestListOutputsRepeatable` 拦回潮；新写一个按 map 序拼输出的地方，要等到它的输出出现在那 9 条命令里才会被拦——`diagnose` 那处就不在这 9 条里（它要对每台 Agent 真跑体检命令，夹具里没有）。
+- `history` 与 `workflow run` 只有单元用例（真机上没有四种状态的任务可看，也没为变量替换跑真实工作流）；`diagnose` 的真机对照看的是结果块的先后，CPU / 内存这些数本身每次都变。
+- 真机只在 Windows 上跑过；控制台走的是同一个 `/api/agents`，顺序随之稳定，没在真浏览器里看。
+- 留所有者（第三十二批列的其余几条没动）：`power …` / `proc kill` 的二次确认在非交互下按「已取消」收尾、退出码 0；`task run` 等结果期间任务被取消：轮询路径退出 0、SSE 路径退出 2；专门的退出码。
+
+### 顺带：做这一批的验证时自己撞到的几件事
+
+- **普查只看外层循环，漏了一多半。**开工前的 map 遍历普查按 `range resp.Agents` 这类外层循环找，把拼在里层的 `range a.Tags`、`history` 的三段统计、`workflow run` 的替换全漏了——是真机对照逮出来的（Relay 侧修完之后，修后那一遍 `agent list` 第 2 遍的标签先后就换了）。`diagnose` 那处更晚：写这份盘点、逐条核对「顺序都从哪里来」时才看到 `results := make(map[string]*diagResult)` 后面跟着两个 `range results`（和 `exec` 第三十二批修过的那处同一种写法）。查「输出随 map 序变」要过两层——谁在遍历 map、结果去了哪（打印 / 拼字符串 / 替换）。
+- **「跑两次看着一样」。**上一批真机对照的 4 条清单命令改成「不认顺序」就过了；这一批先量有几种顺序，才发现 Go 遍历小 map 的偏斜（两台 Agent 时 7/8 同序）。第一版脚本把「修前 ≥2 种顺序」当成 12 遍的硬断言——`topology` 12 遍全同让它红了，这不是产品的问题，是遍数不够；改成 60 遍。
+- **用例的夹具要选插入顺序。**两个元素的 map，修前 7/8 的次数就是插入序；插入序恰好等于排好序的夹具，修前也多半是绿的。选成「排好序不是它的任何一个循环移位」（z,a,m,b 对 a,b,m,z），修前永远排不好。
+- **变异体自己也要能编译。**M6 首版把结构体当有序类型实例化 `slices.Sort`，编译不过——运行器记成 BUILD-FAILED（不是被杀）；改成「排序语句还在、只是永不执行」。运行器只跑子集时不再拿 expect 对个数。
+- **真机脚本的三处错**（第一遍 4 条红全是脚本的）：`inventory` 文本模式打的是多行 JSON，逐行排序比对被「最后一项不带逗号」搅了——改成解析后的规范形比；批次状态的字段名是小写的 `done` / `total` / `succeeded`；标签顺序的签名不能按「;」切（csv 的标签列自己就用分号）。
+
 ## [未发布] — 2026-12-26 -o json：69 个子命令的 stdout 不是 JSON，给人看的文字和 JSON 拼在同一个流里（测试 1270 → 1286）
 
 第五轮第三十二批。`reins -o json`（`--output json`、`REINS_OUTPUT=json`）的承诺是「输出 JSON」。此前只有二十来个子命令兑现：其余的在这个模式下照旧往 stdout 打横幅、表格、提示，`-o json` 的实际含义成了「别打 JSON」；兑现的那几个也有把文字和文档拼在同一个流里的（`task result --watch` 那一处第三十批修过，这次是剩下的）。
