@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -118,7 +119,19 @@ func dagList(cfg config, args []string) error {
 	return nil
 }
 
+// dagStatusPollInterval `dag status -w` 两次查询之间的间隔(用例调短)。
+var dagStatusPollInterval = time.Second
+
 // dagStatusCmd GET /api/dag/{id} —— 状态快照;-w 轮询到终态。
+//
+// -w 的四条(2026-12-26 起,第五轮第二十九批):
+//   - 写在 ID 后面也认——文档、用法说明、dag apply 打印的提示都是 `dag status <dag_id> -w`。flag 包遇到第一个
+//     位置参数就停,以前这个 -w 被悄悄忽略,只查一次就退出 0,看起来像「编排已经结束」;
+//   - 编排没全部成功(有节点失败或被跳过)→ 以错误收尾,退出码 2「任务执行失败」(和 task run 同一个);以前照常退出 0;
+//   - 文本模式只在上一次打印之后有节点变了状态时才重打,终态那一回一定打;以前每秒把整张节点表重打一遍;
+//   - JSON 模式只在终态输出一份文档(没变)。
+//
+// 不带 -w 是一次状态查询,不评判编排成败。
 func dagStatusCmd(cfg config, args []string) error {
 	fs := flag.NewFlagSet("dag status", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -126,29 +139,66 @@ func dagStatusCmd(cfg config, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	rest := fs.Args()
-	if len(rest) == 0 {
+	var positional []string
+	for _, a := range fs.Args() {
+		switch {
+		case a == "-w" || a == "--w":
+			*watch = true
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("未知参数: %s(dag status 只认 -w)", a)
+		default:
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) == 0 {
 		return errors.New("用法: reins dag status <dag_id> [-w]")
 	}
-	dagID := rest[0]
+	dagID := positional[0]
+	var snap map[string]any
+	lastPrinted := ""
 	for {
-		snap, err := fetchDAG(cfg, dagID)
-		if err != nil {
+		var err error
+		if snap, err = fetchDAG(cfg, dagID); err != nil {
 			return err
 		}
-		if jsonMode {
-			if status, _ := snap["status"].(string); status == "finished" || !*watch {
+		status, _ := snap["status"].(string)
+		finished := status == "finished"
+		printIt := !*watch || finished // 一次性查询、或者轮询到了终态:一定打印
+		if !printIt && !jsonMode {     // 轮询中(JSON 模式什么都不打):文本模式有节点变了状态才重打
+			printIt = dagSnapshotSignature(snap) != lastPrinted
+		}
+		if printIt {
+			if jsonMode {
 				outputJSON(snap)
-				return nil
+			} else {
+				printDAGStatus(snap)
 			}
-		} else {
-			printDAGStatus(snap)
+			lastPrinted = dagSnapshotSignature(snap)
 		}
-		if status, _ := snap["status"].(string); status == "finished" || !*watch {
-			return nil
+		if !*watch || finished {
+			break
 		}
-		time.Sleep(1 * time.Second)
+		time.Sleep(dagStatusPollInterval)
 	}
+	failed, _ := snap["failed"].(float64)
+	skipped, _ := snap["skipped"].(float64)
+	if *watch && (failed > 0 || skipped > 0) {
+		succeeded, _ := snap["succeeded"].(float64)
+		// 退出码 2(任务执行失败),和 task run 同一个:远端的事没成功;CLI 自身出错才是 1
+		return errTaskFailed(fmt.Sprintf("编排 %s 没有全部成功:成功 %.0f / 失败 %.0f / 跳过 %.0f", dagID, succeeded, failed, skipped))
+	}
+	return nil
+}
+
+// dagSnapshotSignature 一张快照「长什么样」:逐节点的 ID 和状态(轮询时拿它比,没变就不重打)。
+func dagSnapshotSignature(snap map[string]any) string {
+	var b strings.Builder
+	nodes, _ := snap["nodes"].([]any)
+	for _, n := range nodes {
+		m, _ := n.(map[string]any)
+		fmt.Fprintf(&b, "%v=%v;", m["id"], m["status"])
+	}
+	return b.String()
 }
 
 // fetchDAG 拉取编排快照(宽松 map,字段由 Relay 定义)。

@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1244-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1251-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -221,7 +221,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | **Web 控制台** | Relay 内嵌,四个页签:概览(运行指标 + SSE 实时结果流)/ 任务执行(浏览器里执行 PowerShell、脚本、文件传输、截图;按标签批量分发并逐台显示进度;交互式终端;大文件传输)/ 任务历史(按状态、类型、Agent 筛选,点一行加载结果)/ 审计日志(浏览 hash chain,点一行看完整记录,CEF/Syslog 导出)。侧栏只列出当前凭据有权管理的机器,每张卡片带 ID、主机名、系统、版本、在线时长、能力、标签 |
 | **审计防篡改** | hash chain + SIEM 导出(CEF/Syslog/JSON) |
 | **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch` |
-| **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`);调度循环等节点时只在终态时醒——长任务在跑的时候 Relay 不空转 CPU(修前 2 个节点的编排等 15 秒要 1.25 CPU 秒、1000 个节点 1.81,修后 0.016 / 0.03;真机实测) |
+| **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`);调度循环等节点时只在终态时醒——长任务在跑的时候 Relay 不空转 CPU(修前 2 个节点的编排等 15 秒要 1.25 CPU 秒、1000 个节点 1.81,修后 0.016 / 0.03;真机实测);`dag status -w` 写在 ID 前后都认,编排没全部成功时退出码 2 |
 | **命令策略白名单** | 默认 34 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
 | **Linux Agent** | script `lang=sh` + monitor `/proc` 全维采集;CLI 15 组运维命令平台方言化(logs/sysinfo/service/proc/net/find/config/diagnose/sync/watch/snapshot/tag 等) |
 | **Secret 管理** | 凭据 TTL+一次性,不落 audit |
@@ -481,7 +481,7 @@ curl $RELAY/api/dag/<dag_id> -H "Authorization: Bearer $TOKEN"
 
 # CLI 等价
 reins dag apply -f flow.json -concurrency 2
-reins dag status <dag_id> -w       # -w 轮询到终态
+reins dag status <dag_id> -w       # -w 轮询到终态(-w 写在 ID 前后都认;编排没全部成功——有节点失败或被跳过——时退出码 2)
 reins dag list
 ```
 
@@ -666,12 +666,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 407 |
-| 代码行 | 41,700+(非测试 .go,`wc -l`,2026-12-26 实测) |
+| Go 文件 | 408 |
+| 代码行 | 41,800+(非测试 .go,`wc -l`,2026-12-26 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1244(`^func Test` 全仓口径,2026-12-26) |
+| 测试用例 | 1251(`^func Test` 全仓口径,2026-12-26) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
