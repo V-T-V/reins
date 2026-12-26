@@ -1199,6 +1199,16 @@ func fileDownload(cfg config, args []string) error {
 		}
 	}
 
+	// 同一个本地文件,同一时刻只许一个下载在写:整文件(下面的直连路径和中继路径)写的是同一个 <目标>.dlpart。
+	// 分片那条路在 fileDownloadChunked 里拿同一把锁;管道模式(-)没有本地文件,不拿。见 downloadlock.go。
+	if localPath != "-" {
+		release, lerr := acquireDownloadLock(localPath)
+		if lerr != nil {
+			return lerr
+		}
+		defer release()
+	}
+
 	// Phase1 直连优先:非管道模式先试直连,失败回落中继
 	if !noDirectMode && !directDisabled.Load() && localPath != "-" {
 		if err := tryDirectDownloadFile(cfg, agentID, remotePath, localPath); err == nil {

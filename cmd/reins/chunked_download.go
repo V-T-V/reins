@@ -65,6 +65,12 @@ func remoteFileSHA256(cfg config, agentID, remotePath string, totalSize int64) (
 //  3. 并发下载每片(offset/limit → /api/transfer/download)
 //  4. 本地合并 + SHA256 校验
 func fileDownloadChunked(cfg config, agentID, remotePath, localPath string, totalSize int64) error {
+	// 同一个本地文件,同一时刻只许一个下载在写:分片 <目标>.ftpartNNNN 和 <目标>.merging 是共用的(见 downloadlock.go)
+	release, err := acquireDownloadLock(localPath)
+	if err != nil {
+		return err
+	}
+	defer release()
 	chunkSz := chunkSizeArg
 	totalChunks := int((totalSize + chunkSz - 1) / chunkSz)
 	conc := concurrencyArg
