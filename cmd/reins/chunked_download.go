@@ -81,12 +81,12 @@ func fileDownloadChunked(cfg config, agentID, remotePath, localPath string, tota
 		conc = totalChunks
 	}
 
-	fmt.Printf("📦 分片下载: %s:%s (%s, %d 片 × %s) → %s\n",
+	textf("📦 分片下载: %s:%s (%s, %d 片 × %s) → %s\n",
 		agentID, remotePath, formatSize(totalSize), totalChunks, formatSize(chunkSz), localPath)
-	fmt.Printf("   并发: %d 路,重试: %d 次/片\n", conc, chunkMaxRetryArg)
+	textf("   并发: %d 路,重试: %d 次/片\n", conc, chunkMaxRetryArg)
 
 	// 1. 查远端 SHA256(用于最终校验,大小已知不用查)
-	fmt.Printf("   查询远端 SHA256...\n")
+	textf("   查询远端 SHA256...\n")
 	remoteSHA, err := remoteFileSHA256(cfg, agentID, remotePath, totalSize)
 	switch {
 	case errors.Is(err, errRemoteNotFound):
@@ -95,7 +95,7 @@ func fileDownloadChunked(cfg config, agentID, remotePath, localPath string, tota
 	case err != nil:
 		fmt.Fprintf(os.Stderr, "   ⚠️ 查询 SHA256 失败,下载完成后不做整文件校验: %v\n", err)
 	default:
-		fmt.Printf("   远端 SHA256: %s\n", remoteSHA)
+		textf("   远端 SHA256: %s\n", remoteSHA)
 	}
 
 	// 2. 断点续传:先核对分片的来路,再认已完成的片
@@ -129,7 +129,7 @@ func fileDownloadChunked(cfg config, agentID, remotePath, localPath string, tota
 		}
 	}
 	if len(completed) > 0 {
-		fmt.Printf("   断点续传:跳过 %d/%d 片已完成\n", len(completed), totalChunks)
+		textf("   断点续传:跳过 %d/%d 片已完成\n", len(completed), totalChunks)
 	}
 
 	// 3. 并发下载
@@ -268,11 +268,11 @@ outer:
 					eta = "| ETA " + formatDuration(int64(remain))
 				}
 			}
-			fmt.Printf("\r   进度: %d%% (%s / %s) | %.2f MB/s %s | %d 路   ",
+			textf("\r   进度: %d%% (%s / %s) | %.2f MB/s %s | %d 路   ",
 				pct, formatSize(dl), formatSize(totalSize), instRate, eta, conc)
 		}
 	}
-	fmt.Println()
+	textln()
 
 	// 有分片失败:错误一定已经在(见 chunkAbort.fail),原样上报
 	if err, ok := abort.take(); ok {
@@ -282,7 +282,7 @@ outer:
 	// 4. 本地合并 + 校验(S2:合并时流式算 SHA256,省一次全量读)
 	// 先合并到 <目标>.merging,对上远端哈希才改名顶替目标文件——校验不通过时目标位置原有的文件不动
 	// (2026-12-24。修前直接写目标文件:先删分片、先打「完成」,然后才比哈希,对不上时目标位置留的是一个错文件)。
-	fmt.Printf("   合并分片 + 校验...\n")
+	textf("   合并分片 + 校验...\n")
 	merging := localPath + ".merging"
 	localSHA, err := mergePartsLocal(partPrefix, merging, totalChunks)
 	if err != nil {
@@ -304,20 +304,24 @@ outer:
 	_ = removeChunkParts(partPrefix)
 
 	elapsed := time.Since(startTime)
-	fmt.Printf("✅ 分片下载完成: %s\n", formatSize(totalSize))
-	fmt.Printf("   耗时: %s (%.2f MB/s)\n", elapsed.Truncate(time.Second), float64(totalSize)/elapsed.Seconds()/1024/1024)
-	fmt.Printf("   本地 SHA256: %s\n", localSHA)
+	textf("✅ 分片下载完成: %s\n", formatSize(totalSize))
+	textf("   耗时: %s (%.2f MB/s)\n", elapsed.Truncate(time.Second), float64(totalSize)/elapsed.Seconds()/1024/1024)
+	textf("   本地 SHA256: %s\n", localSHA)
 	// R3:重试/断点续传统计摘要
 	retries := dlTotalRetries.Load()
 	chunks := dlRetriedChunks.Load()
 	if retries > 0 || len(completed) > 0 {
-		fmt.Printf("   下载统计: 重试 %d 片共 %d 次 | 断点续传 %d 片\n", chunks, retries, len(completed))
+		textf("   下载统计: 重试 %d 片共 %d 次 | 断点续传 %d 片\n", chunks, retries, len(completed))
 	}
 	if remoteSHA != "" {
-		fmt.Printf("   ✅ SHA256 一致\n")
+		textf("   ✅ SHA256 一致\n")
 	} else {
 		// 开头的警告早被进度输出冲走了:收尾再说一遍,免得看上去和校验过的一样(2026-12-24)
-		fmt.Printf("   ⚠️  没有做整文件校验:远端 SHA256 没查到(见开头的警告),这份文件与远端是否一致没有核对过\n")
+		textf("   ⚠️  没有做整文件校验:远端 SHA256 没查到(见开头的警告),这份文件与远端是否一致没有核对过\n")
+	}
+	lastXfer = xferOutcome{
+		Direction: "download", Mode: "chunked", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+		Bytes: totalSize, SHA256: remoteSHA, SHA256Verified: remoteSHA != "", ResumedChunks: len(completed),
 	}
 	return nil
 }

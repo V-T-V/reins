@@ -18,8 +18,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -120,13 +122,13 @@ func cmdExec(cfg config, args []string) error {
 		}{Lang: "sh", Content: command})
 	}
 
-	fmt.Printf("🚀 批量执行: %d 个 Agent, 并行 %d\n", len(agentIDs), parallel)
+	textf("🚀 批量执行: %d 个 Agent, 并行 %d\n", len(agentIDs), parallel)
 	if command != "" {
-		fmt.Printf("   命令: %s\n", command)
+		textf("   命令: %s\n", command)
 	} else {
-		fmt.Printf("   脚本: %s\n", scriptPath)
+		textf("   脚本: %s\n", scriptPath)
 	}
-	fmt.Println()
+	textln()
 
 	// 并行下发
 	results := make(map[string]*execResult)
@@ -242,34 +244,45 @@ func printExecResults(results map[string]*execResult) {
 
 	success := 0
 	failed := 0
-	for _, r := range results {
+	agentIDs := make([]string, 0, len(results))
+	for aid, r := range results {
+		agentIDs = append(agentIDs, aid)
 		if r.Success {
 			success++
 		} else {
 			failed++
 		}
 	}
+	// 按 Agent ID 排序(map 的遍历顺序每次都不一样,此前同一批结果两次运行的输出顺序不同;2026-12-26)
+	sort.Strings(agentIDs)
 
-	fmt.Printf("=== 执行结果 (%d 成功, %d 失败) ===\n\n", success, failed)
-	for aid, r := range results {
+	textf("=== 执行结果 (%d 成功, %d 失败) ===\n\n", success, failed)
+	for _, aid := range agentIDs {
+		r := results[aid]
 		status := "✅"
 		if !r.Success {
 			status = "❌"
 		}
-		fmt.Printf("%s %s (%dms)\n", status, aid, r.DurMS)
+		textf("%s %s (%dms)\n", status, aid, r.DurMS)
 		if r.Stdout != "" {
-			// 截断长输出(每个 Agent 最多显示 500 字符)
-			out := r.Stdout
-			if len(out) > 500 {
-				out = out[:500] + "..."
-			}
-			fmt.Printf("   %s\n", strings.ReplaceAll(strings.TrimSpace(out), "\n", "\n   "))
+			// 截断长输出(每个 Agent 最多显示 500 个字符;按字符截——按字节截会把汉字切掉半个)
+			out := truncateRunes(r.Stdout, 500)
+			textf("   %s\n", strings.ReplaceAll(strings.TrimSpace(out), "\n", "\n   "))
 		}
 		if r.Error != "" {
-			fmt.Printf("   ⚠️ %s\n", r.Error)
+			textf("   ⚠️ %s\n", r.Error)
 		}
-		fmt.Println()
+		textln()
 	}
+}
+
+// truncateRunes 把 s 截到最多 n 个字符,超了在末尾接 "..."。
+func truncateRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:n]) + "..."
 }
 
 // readFileContent 读取文件内容。

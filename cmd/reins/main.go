@@ -196,7 +196,11 @@ func run(args []string) (err error) {
 	case "rescue":
 		return cmdRescue(cfg, posArgs[1:])
 	case "version":
-		fmt.Println("reins", version)
+		if jsonMode {
+			outputJSON(map[string]string{"name": "reins", "version": version})
+			return nil
+		}
+		textln("reins", version)
 		return nil
 	case "help", "-h", "--help":
 		printUsage()
@@ -273,11 +277,11 @@ func agentList(cfg config, args []string) error {
 		if tagFilter != "" {
 			return errNotFound("无匹配 tag=" + tagFilter + " 的在线 Agent")
 		}
-		fmt.Println("暂无在线 Agent")
+		textln("暂无在线 Agent")
 		return nil
 	}
-	fmt.Printf("%-24s %-20s %-12s %-12s %s\n", "AGENT ID", "HOSTNAME", "OS", "VERSION", "CAPS")
-	fmt.Println(strings.Repeat("-", 100))
+	textf("%-24s %-20s %-12s %-12s %s\n", "AGENT ID", "HOSTNAME", "OS", "VERSION", "CAPS")
+	textln(strings.Repeat("-", 100))
 	for _, a := range filtered {
 		onlineSince := "—"
 		if a.OnlineSince > 0 {
@@ -291,11 +295,11 @@ func agentList(cfg config, args []string) error {
 			}
 			tagsStr = " [" + strings.Join(parts, ",") + "]"
 		}
-		fmt.Printf("%-24s %-20s %-12s %-12s %s%s (在线自 %s)\n",
+		textf("%-24s %-20s %-12s %-12s %s%s (在线自 %s)\n",
 			a.AgentID, a.Hostname, a.OS, a.Version,
 			strings.Join(a.Capabilities, ","), tagsStr, onlineSince)
 	}
-	fmt.Printf("\n共 %d 个在线\n", len(filtered))
+	textf("\n共 %d 个在线\n", len(filtered))
 	return nil
 }
 
@@ -462,21 +466,21 @@ func taskRun(cfg config, args []string) error {
 			return nil
 		}
 	} else {
-		fmt.Printf("task_id:  %s\n", resp.TaskID)
-		fmt.Printf("agent_id: %s\n", resp.AgentID)
-		fmt.Printf("status:   %s\n", resp.Status)
-		fmt.Printf("idem_key: %s\n", *idemKey)
+		textf("task_id:  %s\n", resp.TaskID)
+		textf("agent_id: %s\n", resp.AgentID)
+		textf("status:   %s\n", resp.Status)
+		textf("idem_key: %s\n", *idemKey)
 		if resp.Message != "" {
-			fmt.Printf("message:  %s\n", resp.Message)
+			textf("message:  %s\n", resp.Message)
 		}
 		if *noWait {
 			return nil
 		}
 		if resp.Status == proto.StatusPending && resp.Message != "" {
-			fmt.Println("\nAgent 离线,任务已缓存。上线后自动投递。")
+			textln("\nAgent 离线,任务已缓存。上线后自动投递。")
 			return nil
 		}
-		fmt.Printf("\n等待结果...")
+		textf("\n等待结果...")
 	}
 	// P2-#11:waitResult 现在监听 SIGINT,可 Ctrl+C 中断
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -498,6 +502,11 @@ func taskRun(cfg config, args []string) error {
 
 // taskFailed 由 waitResult 设置,供 taskRun 判断是否返回任务失败退出码。
 var taskFailed bool
+
+// resultSink 非 nil 时,waitResult 在 JSON 模式下拿到结果不打印、交给它。deploy run 的每一步都走 waitResult:
+// 修前 JSON 模式下每一步各打一份 {"result": …},两步以上的 playbook 在 stdout 上是好几份 JSON 拼在一起;
+// 现在整份部署结果由 deployRun 汇总成一份文档(2026-12-26,第五轮第三十二批)。
+var resultSink func(taskID string, res *proto.TaskResult)
 
 // defaultIdemKey 生成 CLI 默认幂等键:内容 hash(可读指纹) + 单调纳秒戳(唯一性)。
 // 时间戳保证每次 CLI 调用都是新执行意图,不命中 Agent 端幂等缓存;
@@ -624,29 +633,33 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 		select {
 		case <-ctx.Done():
 			if !jsonMode {
-				fmt.Println("\n已中断")
+				textln("\n已中断")
 			}
 			return false, nil
 		case res := <-sseCh:
 			// SSE 即时通道:结果事件推送到达(快任务省去最长 1s 的轮询周期;
 			// 轮询兜底仍保留,防 SSE 断连/事件丢失)
 			if jsonMode {
-				status := proto.StatusFailed
-				if res.Success {
-					status = proto.StatusCompleted
+				if resultSink == nil {
+					status := proto.StatusFailed
+					if res.Success {
+						status = proto.StatusCompleted
+					}
+					outputJSON(map[string]any{"task_id": taskID, "status": status, "result": res})
+				} else {
+					resultSink(taskID, res)
 				}
-				outputJSON(map[string]any{"task_id": taskID, "status": status, "result": res})
 				taskFailed = !res.Success
 				return true, nil
 			}
-			fmt.Println()
+			textln()
 			printResult(res)
 			taskFailed = !res.Success
 			return true, nil
 		case <-ticker.C:
 			if time.Now().After(deadline) {
 				if !jsonMode {
-					fmt.Println("\n等待超时")
+					textln("\n等待超时")
 				}
 				return false, nil
 			}
@@ -658,15 +671,21 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 			}
 			if err := apiGet(cfg, "/api/tasks/"+url.PathEscape(taskID), &resp); err != nil {
 				if !jsonMode {
-					fmt.Print(".")
+					textp(".")
 				}
 				continue
 			}
 			if resp.Task == nil {
 				if !jsonMode {
-					fmt.Print(".")
+					textp(".")
 				}
 				continue
+			}
+			if jsonMode && resultSink != nil {
+				// 结果交给调用方(deploy run 把每一步收进自己的那份文档),不单独打印
+				resultSink(taskID, resp.Result)
+				taskFailed = resp.Task.Status == proto.StatusFailed
+				return true, nil
 			}
 			switch resp.Task.Status {
 			case proto.StatusCompleted:
@@ -674,7 +693,7 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 					outputJSON(map[string]any{"task_id": taskID, "status": resp.Task.Status, "result": resp.Result})
 					return true, nil
 				}
-				fmt.Println()
+				textln()
 				printResult(resp.Result)
 				return true, nil
 			case proto.StatusFailed:
@@ -683,7 +702,7 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 					taskFailed = true
 					return true, nil
 				}
-				fmt.Println()
+				textln()
 				printResult(resp.Result)
 				taskFailed = true // B6:标记任务失败,taskRun 据此返回 exitTaskFail
 				return true, nil
@@ -692,11 +711,11 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 					outputJSON(map[string]any{"task_id": taskID, "status": resp.Task.Status, "result": nil})
 					return true, nil
 				}
-				fmt.Println("\n任务已取消")
+				textln("\n任务已取消")
 				return true, nil
 			default:
 				if !jsonMode {
-					fmt.Print(".")
+					textp(".")
 				}
 			}
 		}
@@ -753,30 +772,30 @@ func subscribeTaskResult(ctx context.Context, cfg config, taskID string) <-chan 
 
 func printResult(r *proto.TaskResult) {
 	if r == nil {
-		fmt.Println("结果为空")
+		textln("结果为空")
 		return
 	}
 	// P2: 过滤 PowerShell CLIXML 噪音(stderr 中的 #< CLIXML ... <Objs> 块)
 	stdout := filterCLIXML(r.Stdout)
 	stderr := filterCLIXML(r.Stderr)
-	fmt.Printf("\n=== 任务结果 ===\n")
-	fmt.Printf("成功:      %v\n", r.Success)
-	fmt.Printf("退出码:    %d\n", r.ExitCode)
-	fmt.Printf("耗时:      %d ms\n", r.Duration)
+	textf("\n=== 任务结果 ===\n")
+	textf("成功:      %v\n", r.Success)
+	textf("退出码:    %d\n", r.ExitCode)
+	textf("耗时:      %d ms\n", r.Duration)
 	if stdout != "" {
-		fmt.Printf("--- stdout ---\n%s\n", stdout)
+		textf("--- stdout ---\n%s\n", stdout)
 	}
 	if stderr != "" {
-		fmt.Printf("--- stderr ---\n%s\n", stderr)
+		textf("--- stderr ---\n%s\n", stderr)
 	}
 	if r.Error != "" {
-		fmt.Printf("错误:      %s\n", r.Error)
+		textf("错误:      %s\n", r.Error)
 	}
 	if len(r.Data) > 0 && string(r.Data) != "null" {
-		fmt.Printf("数据:      %s\n", string(r.Data))
+		textf("数据:      %s\n", string(r.Data))
 	}
 	if h := resultFailureHint(stdout, stderr, r.Error); h != "" {
-		fmt.Printf("--- 建议 ---\n%s\n", h)
+		textf("--- 建议 ---\n%s\n", h)
 	}
 }
 
@@ -849,7 +868,7 @@ func taskList(cfg config, args []string) error {
 		return err
 	}
 	if !resp.Enabled && !jsonMode {
-		fmt.Println("任务持久化未启用(Relay 未配置 store)")
+		textln("任务持久化未启用(Relay 未配置 store)")
 		return nil
 	}
 
@@ -892,12 +911,12 @@ func taskList(cfg config, args []string) error {
 		}
 		filterDesc = " (过滤: " + strings.Join(parts, ",") + ")"
 	}
-	fmt.Printf("最近 %d 条任务(共 %d)%s:\n", len(filtered), resp.Count, filterDesc)
-	fmt.Printf("%-40s %-14s %-24s %-12s %s\n", "TASK ID", "TYPE", "AGENT", "STATUS", "CREATED")
-	fmt.Println(strings.Repeat("-", 110))
+	textf("最近 %d 条任务(共 %d)%s:\n", len(filtered), resp.Count, filterDesc)
+	textf("%-40s %-14s %-24s %-12s %s\n", "TASK ID", "TYPE", "AGENT", "STATUS", "CREATED")
+	textln(strings.Repeat("-", 110))
 	for _, t := range filtered {
 		ts := time.UnixMilli(t.CreatedAt).Format("01-02 15:04:05")
-		fmt.Printf("%-40s %-14s %-24s %-12s %s\n",
+		textf("%-40s %-14s %-24s %-12s %s\n",
 			t.Request.TaskID, t.Request.Type, t.Request.AgentID, t.Status, ts)
 	}
 	return nil
@@ -951,7 +970,7 @@ func taskResult(cfg config, args []string) error {
 		outputJSON(map[string]any{"task": resp.Task, "result": resp.Result})
 		return nil
 	}
-	fmt.Printf("状态: %s\n", resp.Task.Status)
+	textf("状态: %s\n", resp.Task.Status)
 	printResult(resp.Result)
 	return nil
 }
@@ -963,7 +982,7 @@ func taskResult(cfg config, args []string) error {
 // JSON 模式下不打「跟踪 …」那一行:stdout 只留结果文档(以前前面混着一行文本,整段不是合法 JSON)。
 func taskResultWatch(cfg config, taskID string, ctx context.Context) error {
 	if !jsonMode {
-		fmt.Printf("跟踪 task=%s (Ctrl+C 中止)...\n", taskID)
+		textf("跟踪 task=%s (Ctrl+C 中止)...\n", taskID)
 	}
 	done, err := waitResult(ctx, cfg, taskID, 3600)
 	if err != nil {
@@ -1002,7 +1021,11 @@ func taskCancel(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/tasks/cancel", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("已取消: %s (status=%s)\n", resp.TaskID, resp.Status)
+	if jsonMode {
+		outputJSON(resp)
+		return nil
+	}
+	textf("已取消: %s (status=%s)\n", resp.TaskID, resp.Status)
 	return nil
 }
 
@@ -1014,14 +1037,22 @@ func cmdFile(cfg config, args []string) error {
 	}
 	// Phase1 直连开关(--no-direct / REINS_NO_DIRECT),剥离后不进位置参数
 	args = applyDirectFlag(args)
+	lastXfer = xferOutcome{}
+	var err error
 	switch args[0] {
 	case "upload", "up":
-		return fileUpload(cfg, args[1:])
+		err = fileUpload(cfg, args[1:])
 	case "download", "down", "dl":
-		return fileDownload(cfg, args[1:])
+		err = fileDownload(cfg, args[1:])
 	default:
 		return fmt.Errorf("未知 file 子命令: %s (可用: upload download)", args[0])
 	}
+	// JSON 模式:传完了在 stdout 上给一份结局(进度和提示都在 stderr)。下载到 stdout(目标写 `-`)的除外——
+	// 那个 stdout 是文件内容本身。
+	if err == nil && jsonMode && lastXfer.Direction != "" {
+		outputJSON(lastXfer)
+	}
+	return err
 }
 
 // P0-#1:上传用 TeeReader 边读边算 hash,只读一次文件
@@ -1075,7 +1106,7 @@ func fileUpload(cfg config, args []string) error {
 	if localPath == "-" {
 		f = io.NopCloser(os.Stdin)
 		totalSize = -1 // 未知大小,进度条降级
-		fmt.Println("(从 stdin 读取)")
+		textln("(从 stdin 读取)")
 	} else {
 		fi, err := os.Stat(localPath)
 		if err != nil {
@@ -1126,7 +1157,7 @@ func fileUpload(cfg config, args []string) error {
 	u := cfg.relay + "/api/transfer/upload?" + q.Encode()
 
 	if !syncQuiet.Load() {
-		fmt.Printf("上传 %s → %s:%s\n", localPath, agentID, remotePath)
+		textf("上传 %s → %s:%s\n", localPath, agentID, remotePath)
 	}
 
 	req, err := http.NewRequest("POST", u, tee)
@@ -1171,16 +1202,20 @@ func fileUpload(cfg config, args []string) error {
 	// P0-#1:本地 hasher 此时已完成,与 Agent 回传的 sha256 比对
 	localSHA := fmt.Sprintf("%x", hasher.Sum(nil))
 	if !syncQuiet.Load() {
-		fmt.Println()
-		fmt.Printf("✅ 上传完成: %s\n", formatSize(result.Bytes))
-		fmt.Printf("   Agent SHA256: %s\n", result.SHA256)
+		textln()
+		textf("✅ 上传完成: %s\n", formatSize(result.Bytes))
+		textf("   Agent SHA256: %s\n", result.SHA256)
 		if result.SHA256 == localSHA {
-			fmt.Printf("   ✅ 本地 SHA256 一致\n")
+			textf("   ✅ 本地 SHA256 一致\n")
 		}
 	}
 	if result.SHA256 != "" && localSHA != result.SHA256 {
 		fmt.Fprintf(os.Stderr, "   ⚠️  校验不一致!本地=%s\n", localSHA)
 		return errors.New("SHA256 校验失败,文件可能损坏")
+	}
+	lastXfer = xferOutcome{
+		Direction: "upload", Mode: "relay", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+		Bytes: result.Bytes, SHA256: result.SHA256, SHA256Verified: result.SHA256 != "" && result.SHA256 == localSHA,
 	}
 	return nil
 }
@@ -1248,7 +1283,7 @@ func fileDownload(cfg config, args []string) error {
 	if localPath == "-" {
 		fmt.Fprintf(os.Stderr, "下载 %s:%s → stdout\n", agentID, remotePath)
 	} else {
-		fmt.Printf("下载 %s:%s → %s\n", agentID, remotePath, localPath)
+		textf("下载 %s:%s → %s\n", agentID, remotePath, localPath)
 	}
 
 	req, err := http.NewRequest("POST", u, nil)
@@ -1304,7 +1339,7 @@ func fileDownload(cfg config, args []string) error {
 			return fmt.Errorf("下载不完整: 收到 %s,应为 %s(已写出的部分留在 stdout 里)", formatSize(written), formatSize(wantSize))
 		}
 		fmt.Fprintf(os.Stderr, "✅ 下载完成: %s\n", formatSize(written))
-		return nil
+		return nil // stdout 是文件内容:不记结局(cmdFile 不会再往 stdout 上接 JSON)
 	}
 
 	// 先写 <目标>.dlpart,下完了改名顶替目标文件:下不完的时候目标位置原来的文件不动
@@ -1339,11 +1374,13 @@ func fileDownload(cfg config, args []string) error {
 	}
 	if !syncQuiet.Load() {
 		pw.finish()
-		fmt.Println()
+		textln()
 		// 成功提示打 stdout(与 upload 路径一致);写文件模式 stdout 无数据流,不会互相污染。
 		// 使用会话实证(2026-08):成功信息打 stderr 会被 PS 5.1 $ErrorActionPreference='Stop' 误判为错误。
-		fmt.Printf("✅ 下载完成: %s\n", formatSize(written))
+		textf("✅ 下载完成: %s\n", formatSize(written))
 	}
+	// 整文件下载两端都不算 SHA256(已入档的边界):结局里只有长度对过账
+	lastXfer = xferOutcome{Direction: "download", Mode: "relay", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath, Bytes: written}
 	return nil
 }
 
@@ -1397,8 +1434,8 @@ func shellOpen(cfg config, args []string) error {
 		return err
 	}
 	sessionID := openResp.SessionID
-	fmt.Printf("已开启 shell 会话: %s (agent=%s shell=%s)\n", sessionID, *agentID, *shellName)
-	fmt.Printf("输入命令回车发送,输入 :q 或 Ctrl+C 退出\n\n")
+	textf("已开启 shell 会话: %s (agent=%s shell=%s)\n", sessionID, *agentID, *shellName)
+	textf("输入命令回车发送,输入 :q 或 Ctrl+C 退出\n\n")
 
 	// 2. 启动 SSE 订阅 goroutine 接收输出
 	ctx, stop := context.WithCancel(context.Background())
@@ -1410,7 +1447,7 @@ func shellOpen(cfg config, args []string) error {
 		// 关闭会话
 		closeBody := map[string]string{"session_id": sessionID, "agent_id": *agentID}
 		_ = apiPost(cfg, "/api/shell/close", closeBody, nil)
-		fmt.Println("\n已关闭 shell 会话")
+		textln("\n已关闭 shell 会话")
 	}()
 
 	// 监听 Ctrl+C
@@ -1499,7 +1536,7 @@ func sseSubscribe(ctx context.Context, cfg config, sessionID, agentID string) {
 			}
 		}
 		if out.Exit {
-			fmt.Printf("\n[进程退出 code=%d]\n", out.ExitCode)
+			textf("\n[进程退出 code=%d]\n", out.ExitCode)
 			return
 		}
 	}
@@ -1780,10 +1817,10 @@ func (pr *progressReader) maybePrint() {
 	pr.lastTime = now
 	if pr.total > 0 {
 		pct := pr.read * 100 / pr.total
-		fmt.Printf("\r%s: %d%% (%s / %s)   ", pr.label, pct, formatSize(pr.read), formatSize(pr.total))
+		textf("\r%s: %d%% (%s / %s)   ", pr.label, pct, formatSize(pr.read), formatSize(pr.total))
 	} else {
 		// 降级:仅显示已读字节 + 估算速率
-		fmt.Printf("\r%s: %s   ", pr.label, formatSize(pr.read))
+		textf("\r%s: %s   ", pr.label, formatSize(pr.read))
 	}
 }
 
@@ -1817,7 +1854,7 @@ func (pw *progressWriter) maybePrint() {
 	pw.lastTime = now
 	if pw.total > 0 {
 		pct := pw.written * 100 / pw.total
-		fmt.Printf("\r%s: %d%% (%s / %s)   ", pw.label, pct, formatSize(pw.written), formatSize(pw.total))
+		textf("\r%s: %d%% (%s / %s)   ", pw.label, pct, formatSize(pw.written), formatSize(pw.total))
 	} else {
 		// P0-#2:ContentLength=-1 降级显示 已写字节数 + 速率
 		elapsed := now.Sub(pw.start)
@@ -1825,7 +1862,7 @@ func (pw *progressWriter) maybePrint() {
 		if elapsed > 0 {
 			rate = int64(float64(pw.written) / elapsed.Seconds())
 		}
-		fmt.Printf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
+		textf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
 	}
 }
 
@@ -1835,14 +1872,14 @@ func (pw *progressWriter) finish() {
 		return
 	}
 	if pw.total > 0 {
-		fmt.Printf("\r%s: 100%% (%s / %s)   ", pw.label, formatSize(pw.written), formatSize(pw.total))
+		textf("\r%s: 100%% (%s / %s)   ", pw.label, formatSize(pw.written), formatSize(pw.total))
 	} else {
 		elapsed := time.Since(pw.start)
 		rate := int64(0)
 		if elapsed > 0 {
 			rate = int64(float64(pw.written) / elapsed.Seconds())
 		}
-		fmt.Printf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
+		textf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
 	}
 }
 
@@ -1916,7 +1953,7 @@ func readLine() (string, error) {
 }
 
 func printUsage() {
-	fmt.Print(`reins ` + version + ` —— 企业级零信任远程访问平台 CLI
+	textp(`reins ` + version + ` —— 企业级零信任远程访问平台 CLI
 
 用法:
   reins [全局 flags] <command> [args]

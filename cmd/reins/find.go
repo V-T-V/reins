@@ -165,19 +165,23 @@ func findName(cfg config, args []string) error {
 		}
 	}
 	psDir, shDir := findDirs(dir)
-	stdout, err := runOpsDialect(cfg, agentID, findNamePS(psDir, pattern, max), findNameSh(shDir, pattern, max), 30)
+	res, err := runOpsDialectFull(cfg, agentID, findNamePS(psDir, pattern, max), findNameSh(shDir, pattern, max), 30)
 	if err != nil {
 		return fmt.Errorf("查找失败: %w", err)
 	}
-	if strings.TrimSpace(stdout) == "" {
+	if jsonMode {
+		outputOpsJSON(res) // 没找到时是 {"stdout": "", …}
+		return nil
+	}
+	if strings.TrimSpace(res.Stdout) == "" {
 		shown := dir
 		if shown == "" {
 			shown = "默认根目录"
 		}
-		fmt.Printf("（%s 下没有文件名含 %q 的文件）\n", shown, pattern)
+		textf("（%s 下没有文件名含 %q 的文件）\n", shown, pattern)
 		return nil
 	}
-	fmt.Println(stdout)
+	textln(res.Stdout)
 	return nil
 }
 
@@ -203,15 +207,19 @@ func findGrep(cfg config, args []string) error {
 		return err
 	}
 	filter := findExtFilter(a.Get("--ext"))
-	stdout, err := runOpsDialect(cfg, agentID, findGrepPS(dir, filter, pattern), findGrepSh(dir, filter, pattern), 60)
+	res, err := runOpsDialectFull(cfg, agentID, findGrepPS(dir, filter, pattern), findGrepSh(dir, filter, pattern), 60)
 	if err != nil {
 		return fmt.Errorf("搜索失败: %w", err)
 	}
-	if strings.TrimSpace(stdout) == "" {
-		fmt.Printf("（%s 下的 %s 文件里没有匹配 %q 的行）\n", dir, filter, pattern)
+	if jsonMode {
+		outputOpsJSON(res) // 没有匹配的行时是 {"stdout": "", …}
 		return nil
 	}
-	fmt.Println(stdout)
+	if strings.TrimSpace(res.Stdout) == "" {
+		textf("（%s 下的 %s 文件里没有匹配 %q 的行）\n", dir, filter, pattern)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -229,11 +237,15 @@ func findStat(cfg config, args []string) error {
 	if err := validNoControl("路径", filePath); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, findStatPS(filePath), findStatSh(filePath), 10)
+	res, err := runOpsDialectFull(cfg, agentID, findStatPS(filePath), findStatSh(filePath), 10)
 	if err != nil {
 		return fmt.Errorf("读取 %s 的属性失败: %w", filePath, err)
 	}
-	fmt.Println(stdout)
+	if jsonMode {
+		outputOpsJSON(res)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 
@@ -251,11 +263,15 @@ func findDu(cfg config, args []string) error {
 	if err := validNoControl("目录", dir); err != nil {
 		return err
 	}
-	stdout, err := runOpsDialect(cfg, agentID, findDuPS(dir), findDuSh(dir), 30)
+	res, err := runOpsDialectFull(cfg, agentID, findDuPS(dir), findDuSh(dir), 30)
 	if err != nil {
 		return fmt.Errorf("统计 %s 的大小失败: %w", dir, err)
 	}
-	fmt.Println(stdout)
+	if jsonMode {
+		outputOpsJSON(res)
+		return nil
+	}
+	textln(res.Stdout)
 	return nil
 }
 

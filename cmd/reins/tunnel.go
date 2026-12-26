@@ -91,11 +91,11 @@ func runTunnel(cfg config, agentID, localAddr, remoteTarget string) error {
 		return fmt.Errorf("本地监听失败 %s: %w", localAddr, err)
 	}
 
-	fmt.Printf("🔌 隧道已建立\n")
-	fmt.Printf("   本地: %s\n", ln.Addr().String())
-	fmt.Printf("   经由: %s (agent=%s)\n", cfg.relay, agentID)
-	fmt.Printf("   转发到: %s\n", remoteTarget)
-	fmt.Printf("   Ctrl+C 关闭\n\n")
+	textf("🔌 隧道已建立\n")
+	textf("   本地: %s\n", ln.Addr().String())
+	textf("   经由: %s (agent=%s)\n", cfg.relay, agentID)
+	textf("   转发到: %s\n", remoteTarget)
+	textf("   Ctrl+C 关闭\n\n")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -103,7 +103,7 @@ func runTunnel(cfg config, agentID, localAddr, remoteTarget string) error {
 	var wg sync.WaitGroup
 	go func() {
 		<-ctx.Done()
-		fmt.Println("\n关闭隧道...")
+		textln("\n关闭隧道...")
 		ln.Close()
 	}()
 
@@ -121,7 +121,7 @@ func runTunnel(cfg config, agentID, localAddr, remoteTarget string) error {
 		}
 		connID++
 		tunnelID := "tun-" + uuid.NewString()[:8]
-		fmt.Printf("→ [%s] 新连接 from %s\n", tunnelID, conn.RemoteAddr())
+		textf("→ [%s] 新连接 from %s\n", tunnelID, conn.RemoteAddr())
 
 		wg.Add(1)
 		go func(c net.Conn, tid string) {
@@ -217,7 +217,7 @@ func handleTunnelConn(cfg config, agentID, tunnelID, target string, localConn ne
 		fmt.Fprintf(os.Stderr, "✗ [%s] Agent 拒绝: %s\n", tunnelID, openResult.Reason)
 		return
 	}
-	fmt.Printf("✓ [%s] 隧道就绪 → %s\n", tunnelID, target)
+	textf("✓ [%s] 隧道就绪 → %s\n", tunnelID, target)
 
 	// 2. 启动读 goroutine:从 poll 端点读 Agent→本地
 	pollDone := make(chan struct{})
@@ -253,5 +253,5 @@ func handleTunnelConn(cfg config, agentID, tunnelID, target string, localConn ne
 		"reason":    "local closed",
 	}
 	apiPost(cfg, "/api/tunnel/close", closeBody, nil)
-	fmt.Printf("⏹ [%s] 连接关闭\n", tunnelID)
+	textf("⏹ [%s] 连接关闭\n", tunnelID)
 }

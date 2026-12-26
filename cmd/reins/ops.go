@@ -34,39 +34,40 @@ func cmdSysinfo(cfg config, args []string) error {
 	}
 	// 平台分派:Linux 走 sh(/proc+df 手拼同构 JSON),其余走 PowerShell(P1-4)。sh 版依赖 /proc,只认 Linux——
 	// macOS 的 Agent 没有 /proc,维持原行为(未验证)。
-	var stdout string
+	var res opsResult
 	if isLinuxAgent(cfg, agentID) {
-		stdout, err = runOpsScript(cfg, agentID, buildSysinfoScript(true), 15)
+		res, err = runOpsScriptFull(cfg, agentID, buildSysinfoScript(true), 15)
 	} else {
-		stdout, err = runOpsTask(cfg, agentID, buildSysinfoScript(false), 15)
+		res, err = runOpsTaskFull(cfg, agentID, buildSysinfoScript(false), 15)
 	}
 	if err != nil {
 		return err
 	}
-	// JSON 输出模式
+	stdout := res.Stdout
+	// JSON 输出模式:脚本输出本身就是 JSON,原样给出;万一不是(老 Agent / 被截断)就包成任务结果
 	if jsonMode {
-		fmt.Println(stdout)
+		outputOpsJSON(res)
 		return nil
 	}
 	// 解析格式化
 	var info map[string]interface{}
 	if err := json.Unmarshal([]byte(stdout), &info); err != nil {
-		fmt.Println(stdout) // 解析失败直接输出原文
+		textln(stdout) // 解析失败直接输出原文
 		return nil
 	}
-	fmt.Println("=== 系统体检 ===")
-	fmt.Printf("主机名:    %v\n", info["hostname"])
-	fmt.Printf("操作系统:  %v\n", info["os"])
-	fmt.Printf("CPU 使用率: %.1f%%\n", getFloat(info, "cpu_pct"))
-	fmt.Printf("内存:      %.1f / %.1f GB (%.1f%%)\n",
+	textln("=== 系统体检 ===")
+	textf("主机名:    %v\n", info["hostname"])
+	textf("操作系统:  %v\n", info["os"])
+	textf("CPU 使用率: %.1f%%\n", getFloat(info, "cpu_pct"))
+	textf("内存:      %.1f / %.1f GB (%.1f%%)\n",
 		getFloat(info, "mem_total_gb")-getFloat(info, "mem_free_gb"),
 		getFloat(info, "mem_total_gb"), getFloat(info, "mem_used_pct"))
-	fmt.Printf("运行时长:  %.1f 天\n", getFloat(info, "uptime_days"))
+	textf("运行时长:  %.1f 天\n", getFloat(info, "uptime_days"))
 	if disks, ok := info["disks"].([]interface{}); ok {
-		fmt.Println("\n磁盘:")
+		textln("\n磁盘:")
 		for _, d := range disks {
 			if dm, ok := d.(map[string]interface{}); ok {
-				fmt.Printf("  %s  %.1f GB (可用 %.1f GB, 已用 %.1f%%)\n",
+				textf("  %s  %.1f GB (可用 %.1f GB, 已用 %.1f%%)\n",
 					dm["dev"], getFloat(dm, "total_gb"), getFloat(dm, "free_gb"), getFloat(dm, "used_pct"))
 			}
 		}
@@ -134,11 +135,15 @@ func cmdService(cfg config, args []string) error {
 		if status != "" && !isServiceStatus(status) {
 			return fmt.Errorf("--status 应是 Running / Stopped 这样的状态名,实际 %q", status)
 		}
-		stdout, err := runOpsDialect(cfg, agentID, serviceListPS(status), serviceListSh(status), 30)
+		res, err := runOpsDialectFull(cfg, agentID, serviceListPS(status), serviceListSh(status), 30)
 		if err != nil {
 			return err
 		}
-		fmt.Println(stdout)
+		if jsonMode {
+			outputOpsJSON(res)
+			return nil
+		}
+		textln(res.Stdout)
 		return nil
 	case "start", "stop", "restart":
 		if len(a.pos) < 2 {
@@ -286,7 +291,7 @@ func runSvcAction(cfg config, agentID, action, svcName string) error {
 	if err != nil {
 		return fmt.Errorf("查询服务 %s 的状态失败: %w", svcName, err)
 	}
-	fmt.Printf("服务 %s 当前状态: %s\n", svcName, strings.TrimSpace(before))
+	textf("服务 %s 当前状态: %s\n", svcName, strings.TrimSpace(before))
 
 	if linux {
 		_, err = runOpsScript(cfg, agentID, serviceActionSh(action, svcName), 30)
@@ -304,7 +309,11 @@ func runSvcAction(cfg config, agentID, action, svcName string) error {
 	if !serviceReached(action, after, linux) {
 		return errTaskFailed(fmt.Sprintf("%s服务 %s 已执行,但状态是 %s(预期 %s)", serviceVerb[action], svcName, after, serviceExpect(action, linux)))
 	}
-	fmt.Printf("✅ 已%s服务 %s,当前状态: %s\n", serviceVerb[action], svcName, after)
+	if jsonMode {
+		outputJSON(map[string]string{"agent_id": agentID, "service": svcName, "action": action, "status": after})
+		return nil
+	}
+	textf("✅ 已%s服务 %s,当前状态: %s\n", serviceVerb[action], svcName, after)
 	return nil
 }
 
@@ -358,11 +367,15 @@ func cmdProc(cfg config, args []string) error {
 		if err != nil {
 			return err
 		}
-		stdout, err := runOpsDialect(cfg, agentID, procListPS(sortBy, n), procListSh(sortBy, n), 15)
+		res, err := runOpsDialectFull(cfg, agentID, procListPS(sortBy, n), procListSh(sortBy, n), 15)
 		if err != nil {
 			return err
 		}
-		fmt.Println(stdout)
+		if jsonMode {
+			outputOpsJSON(res)
+			return nil
+		}
+		textln(res.Stdout)
 		return nil
 	case "kill":
 		if len(a.pos) < 2 {
@@ -380,7 +393,11 @@ func cmdProc(cfg config, args []string) error {
 		if err != nil {
 			return fmt.Errorf("结束进程 %s 失败: %w", target, err)
 		}
-		fmt.Printf("✅ 已结束进程 %s\n", target)
+		if jsonMode {
+			outputJSON(map[string]string{"agent_id": agentID, "target": target, "status": "killed"})
+			return nil
+		}
+		textf("✅ 已结束进程 %s\n", target)
 		return nil
 	default:
 		return fmt.Errorf("未知 proc 子命令: %s", a.pos[0])
@@ -475,16 +492,20 @@ func cmdPower(cfg config, args []string) error {
 
 	// 二次确认(--yes 跳过)
 	if !yes {
-		fmt.Printf("⚠️  即将对 Agent %s 执行 [%s] 操作", agentID, op)
+		textf("⚠️  即将对 Agent %s 执行 [%s] 操作", agentID, op)
 		if delay > 0 {
-			fmt.Printf("(延迟 %ds)", delay)
+			textf("(延迟 %ds)", delay)
 		}
-		fmt.Println()
-		fmt.Print("确认? 输入 yes 继续: ")
+		textln()
+		textp("确认? 输入 yes 继续: ")
 		var input string
 		fmt.Scanln(&input)
 		if input != "yes" {
-			fmt.Println("已取消")
+			if jsonMode {
+				outputJSON(map[string]any{"agent_id": agentID, "op": op, "cancelled": true})
+				return nil
+			}
+			textln("已取消")
 			return nil
 		}
 	}
@@ -506,7 +527,11 @@ func cmdPower(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/power?"+q.Encode(), body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("✅ %s (agent=%s, task=%s)\n", resp.Message, resp.AgentID, resp.TaskID)
+	if jsonMode {
+		outputJSON(resp)
+		return nil
+	}
+	textf("✅ %s (agent=%s, task=%s)\n", resp.Message, resp.AgentID, resp.TaskID)
 	return nil
 }
 
@@ -586,8 +611,8 @@ func cmdMonitor(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/tasks", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("🔍 监测中 (agent=%s, mode=%s, interval=%ds, duration=%ds)\n", agentID, subCmd, interval, duration)
-	fmt.Printf("   Ctrl+C 停止\n\n")
+	textf("🔍 监测中 (agent=%s, mode=%s, interval=%ds, duration=%ds)\n", agentID, subCmd, interval, duration)
+	textf("   Ctrl+C 停止\n\n")
 
 	// 订阅 SSE 接收 task_progress
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -668,10 +693,10 @@ func printMonitorSample(s proto.MonitorSample) {
 
 	// 回到面板首行(首次 prevDashLines=0 不回退)
 	if prevDashLines > 0 {
-		fmt.Printf("\033[%dA", prevDashLines) // 光标上移
+		textf("\033[%dA", prevDashLines) // 光标上移
 	}
 	for _, line := range lines {
-		fmt.Printf("\033[2K\r%s\n", line) // 清行 + 打印
+		textf("\033[2K\r%s\n", line) // 清行 + 打印
 	}
 	prevDashLines = len(lines)
 }

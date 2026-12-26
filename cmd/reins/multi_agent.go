@@ -47,6 +47,7 @@ func cmdHealthCheck(cfg config, args []string) error {
 		}
 		count := 0
 		failed := 0
+		var createdRules []cronRuleCLI
 		for _, ag := range resp.Agents {
 			if tag != "" && !matchTag(ag.Tags, tag) {
 				continue
@@ -72,10 +73,15 @@ func cmdHealthCheck(cfg config, args []string) error {
 				failed++
 				continue
 			}
-			fmt.Printf("✅ %s 巡检已创建 (cron=%s, id=%s)\n", ag.AgentID, schedule, created.ID)
+			createdRules = append(createdRules, created)
+			textf("✅ %s 巡检已创建 (cron=%s, id=%s)\n", ag.AgentID, schedule, created.ID)
 			count++
 		}
-		fmt.Printf("\n共创建 %d 个巡检规则\n", count)
+		if jsonMode {
+			outputJSON(map[string]any{"schedule": schedule, "created": createdRules, "failed": failed})
+		} else {
+			textf("\n共创建 %d 个巡检规则\n", count)
+		}
 		if failed > 0 {
 			return errTaskFailed(fmt.Sprintf("%d 个 Agent 的巡检规则创建失败", failed))
 		}
@@ -87,7 +93,7 @@ func cmdHealthCheck(cfg config, args []string) error {
 	if tag != "" {
 		diagArgs = append(diagArgs, "--tag", tag)
 	}
-	fmt.Println("🏥 健康巡检(一次性)")
+	textln("🏥 健康巡检(一次性)")
 	return cmdDiagnose(cfg, diagArgs)
 }
 
@@ -222,32 +228,48 @@ func cmdHistory(cfg config, args []string) error {
 		agentCount[t.AgentID]++
 	}
 
-	fmt.Printf("📊 历史统计 (%d 条任务)\n\n", total)
+	if jsonMode {
+		out := map[string]any{
+			"total":     total,
+			"by_status": statusCount,
+			"by_type":   typeCount,
+			"by_agent":  agentCount,
+		}
+		if completed := statusCount["completed"] + statusCount["failed"]; completed > 0 {
+			out["succeeded"] = statusCount["completed"]
+			out["finished"] = completed
+			out["success_rate"] = float64(statusCount["completed"]) / float64(completed)
+		}
+		outputJSON(out)
+		return nil
+	}
+
+	textf("📊 历史统计 (%d 条任务)\n\n", total)
 
 	// 按状态
-	fmt.Println("按状态:")
+	textln("按状态:")
 	for s, c := range statusCount {
 		pct := float64(c) / float64(total) * 100
 		bar := strings.Repeat("█", c*20/total)
-		fmt.Printf("  %-14s %4d (%5.1f%%) %s\n", s, c, pct, bar)
+		textf("  %-14s %4d (%5.1f%%) %s\n", s, c, pct, bar)
 	}
 
 	// 按类型
-	fmt.Println("\n按类型:")
+	textln("\n按类型:")
 	for t, c := range typeCount {
-		fmt.Printf("  %-14s %4d\n", t, c)
+		textf("  %-14s %4d\n", t, c)
 	}
 
 	// 按 Agent
-	fmt.Println("\n按 Agent:")
+	textln("\n按 Agent:")
 	for a, c := range agentCount {
-		fmt.Printf("  %-30s %4d\n", a, c)
+		textf("  %-30s %4d\n", a, c)
 	}
 
 	// 成功率
 	if completed := statusCount["completed"] + statusCount["failed"]; completed > 0 {
 		rate := float64(statusCount["completed"]) / float64(completed) * 100
-		fmt.Printf("\n成功率: %.1f%% (%d/%d)\n", rate, statusCount["completed"], completed)
+		textf("\n成功率: %.1f%% (%d/%d)\n", rate, statusCount["completed"], completed)
 	}
 	return nil
 }

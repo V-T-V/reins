@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1270-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1286-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -347,6 +347,14 @@ Relay 配置优先级:**命令行 flag > 环境变量 > 默认值**。
 
 CLI 全局 flag:`--relay`(默认 `http://127.0.0.1:7780`)、`--token`、`--output text|json`、`--insecure`(跳过自签证书校验)、`--cacert`。
 
+### CLI 的 JSON 输出(`-o json` / `--output json` / `REINS_OUTPUT=json`)
+
+- **stdout 上只有 JSON。**每个命令成功时在 stdout 上给恰好一份 JSON 文档;给人看的文字(横幅 / 提示 / 进度 / 表格)走 stderr——`reins -o json … | jq`、`| ConvertFrom-Json` 直接接得上。命令失败时 stdout 为空,错误照旧在 stderr、退出码照旧。`help` / 用法在 JSON 模式下也走 stderr。
+- `events`、`monitor` 是**一行一份**的 JSON 流。
+- 「在 Agent 上跑一段脚本、看它输出什么」的命令(`service list`、`proc list`、`net ping/dns/trace/ports`、`find *`、`config get/diff`、`logs read/list/search`、`watch check`)给 `{stdout, stderr, exit_code, success}`;脚本自己出 JSON 的(`sysinfo`、`snapshot take`)原样给。
+- `file upload / download` 给传输结局(`direction / mode / bytes / sha256_verified`);`deploy run`、`workflow run` 给逐步的结局;`snapshot diff` 给 `{added, removed}`。
+- stdout 是**数据本身**的命令不变:`file download … -`、`task stream`(同 `-q`,结果摘要在 stderr)、`logs tail`、`inventory --format csv`、`completion`。
+
 ---
 
 ## 安全与负责任使用
@@ -668,12 +676,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 412 |
-| 代码行 | 42,100+(非测试 .go,`wc -l`,2026-12-26 实测) |
+| Go 文件 | 415 |
+| 代码行 | 42,600+(非测试 .go,`wc -l`,2026-12-26 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1270(`^func Test` 全仓口径,2026-12-26) |
+| 测试用例 | 1286(`^func Test` 全仓口径,2026-12-26) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
