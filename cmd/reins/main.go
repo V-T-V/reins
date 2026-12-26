@@ -927,15 +927,10 @@ func taskResult(cfg config, args []string) error {
 	}
 
 	if *watch {
-		// B2:轮询直到终态
+		// B2:轮询直到终态(P2-#11 同 task run:Ctrl+C 可中断)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		fmt.Printf("跟踪 task=%s (Ctrl+C 中止)...\n", taskID)
-		done, _ := waitResult(ctx, cfg, taskID, 3600) // 默认跟 1 小时
-		if !done {
-			fmt.Println("\n跟踪被中断")
-		}
-		return nil
+		return taskResultWatch(cfg, taskID, ctx)
 	}
 
 	// 单次查询
@@ -958,6 +953,28 @@ func taskResult(cfg config, args []string) error {
 	}
 	fmt.Printf("状态: %s\n", resp.Task.Status)
 	printResult(resp.Result)
+	return nil
+}
+
+// taskResultWatch 跟踪一个已经提交的任务直到终态(默认跟 1 小时)。ctx 被取消 = 用户 Ctrl+C 中断。
+//
+// 退出码跟着结局走(2026-12-26 起,第五轮第三十批;和 task run 等结果时一致):任务失败 → 2「任务执行失败」;
+// 跟踪被中断或超时 → 3(任务可能还在跑);成功 → 0。此前一律返回 nil、退出码 0。
+// JSON 模式下不打「跟踪 …」那一行:stdout 只留结果文档(以前前面混着一行文本,整段不是合法 JSON)。
+func taskResultWatch(cfg config, taskID string, ctx context.Context) error {
+	if !jsonMode {
+		fmt.Printf("跟踪 task=%s (Ctrl+C 中止)...\n", taskID)
+	}
+	done, err := waitResult(ctx, cfg, taskID, 3600)
+	if err != nil {
+		return err
+	}
+	if !done { // 中断或超时:waitResult 已经打过「已中断 / 等待超时」,这里只定退出码
+		return errWaitTimeout("跟踪被中断或超时,任务可能仍在运行,可用 `reins task result " + taskID + "` 稍后查询")
+	}
+	if taskFailed {
+		return errTaskFailed("任务执行失败")
+	}
 	return nil
 }
 

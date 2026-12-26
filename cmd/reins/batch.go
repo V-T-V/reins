@@ -97,6 +97,9 @@ func batchStatus(cfg config, args []string) error {
 	return nil
 }
 
+// batchWatchPollInterval `batch watch` 两次查询之间的间隔(用例调短)。
+var batchWatchPollInterval = time.Second
+
 // batchWatch 轮询跟踪到终态(比 SSE 简单可靠,输出同一条进度行刷新)。
 func batchWatch(cfg config, args []string) error {
 	if len(args) == 0 {
@@ -104,32 +107,45 @@ func batchWatch(cfg config, args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return batchWatchCtx(cfg, args[0], ctx)
+}
+
+// batchWatchCtx 跟踪的主体;ctx 被取消 = 用户 Ctrl+C 中断。
+//
+// 退出码跟着结局走(2026-12-26 起,第五轮第三十批;和 task run / dag status -w 一致):批次里有目标投递失败 → 2「任务执行失败」;
+// 跟踪被中断 → 3(批次可能还在跑);全部投递成功 → 0。此前一律返回 nil、退出码 0。
+//
+// 注意:Relay 的批次进度只数「投递」——任务帧交给了 Agent 就算 succeeded,不看任务后来的执行结果。
+// 命令在各台机器上跑失败了,这里仍是「成功 100%」、退出码 0;执行结果要拿 states 里的 task_id 另查 task result。
+func batchWatchCtx(cfg config, batchID string, ctx context.Context) error {
 	if !jsonMode {
-		fmt.Printf("跟踪批次 %s (Ctrl+C 中止)...\n", args[0])
+		fmt.Printf("跟踪批次 %s (Ctrl+C 中止)...\n", batchID)
 	}
 	for {
-		snap, err := fetchBatch(cfg, args[0])
+		snap, err := fetchBatch(cfg, batchID)
 		if err != nil {
 			return err
 		}
+		status, _ := snap["status"].(string)
+		finished := status == "finished"
 		if jsonMode {
-			if status, _ := snap["status"].(string); status == "finished" {
+			if finished {
 				outputJSON(snap)
-				return nil
 			}
 		} else {
 			printBatchProgress(snap)
 		}
-		if status, _ := snap["status"].(string); status == "finished" {
+		if finished {
+			if failed, _ := snap["failed"].(float64); failed > 0 {
+				ok, total := snap["succeeded"], snap["total"]
+				return errTaskFailed(fmt.Sprintf("批次 %s 有目标投递失败:投递成功 %.0f / 投递失败 %.0f / 共 %.0f(批次只统计投递,执行结果要另查 task result)", batchID, ok, failed, total))
+			}
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			if !jsonMode {
-				fmt.Println("\n已中断(可用 batch status 稍后查询)")
-			}
-			return nil
-		case <-time.After(1 * time.Second):
+			return errWaitTimeout("跟踪被中断,批次可能仍在运行,可用 `reins batch status " + batchID + "` 稍后查询")
+		case <-time.After(batchWatchPollInterval):
 		}
 	}
 }
