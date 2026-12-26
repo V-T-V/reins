@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1224-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1239-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -515,6 +515,7 @@ reins dag list
 | 上传初始化不占读循环 | Agent 收到 file_xfer_init 后占住 transferID 就返回,准备文件(续传时重算半截的哈希、.part 已满的快路径)放到自己的协程里,做完再回 ready(修前在读循环里同步做:重算多久读循环卡多久,这个 Agent 上别的隧道、任务全排队;实测 4GiB 没有检查点的半截,重算开始后连发三条任务,修前第一条 4.57 ~ 5.02 秒 → 修后三条都在 0.88 ~ 1.18 秒)。初始化期间取消 / 中断先到:做完再办、不回 ready;断线:算到当前一块就收手、什么都不登记;直连的初始化不跟着控制通道作废 |
 | 路径占用只属于上传 | 同一条路径上的上传互斥(第二次被拒,409);下载不占路径,下载退出也不会放掉正在进行的上传的占用;控制通道重连不会把直连下载的路径当成占用(修前下载一退出,同一路径的第二次上传就被接受、还被当成第一次的续传,两个会话往同一个 .part 里接着写;真机实测) |
 | 上传互斥按文件算 | 同一条路径上的上传互斥按解析出来的文件算(绝对路径 + 符号链接 + Windows 的目录联接 + 统一小写 + 去掉长路径前缀):大小写不同、经由符号链接 / 目录联接的另一种写法不再绕过(修前会被接受、还被当成第一次的续传,两个会话往同一个 .part 里接着写;真机实测);8.3 短名、映射盘符对 UNC 路径不处理 |
+| 下载的本地互斥 | 两个 CLI 同时往同一个本地文件下载,第二个立刻被拒(退出码 1,说得出是谁拿着);整文件 / 分片 / 直连回落中继拿同一把锁(`<目标>.reins-dl.lock`);持有者被 Ctrl+C / 杀掉之后,下一次按「进程不在了」直接接管(修前两边共写分片和 .dlpart,一边报分片大小不匹配或拼出坏文件;真机实测)。只管 CLI 自己,SDK 不在此列 |
 | 死连接 watchdog | 半开连接(NAT 超时)2×心跳无收包则强制重连,秒级恢复 |
 | 能力协商 | 分片下载需 Agent `xfer_offset` 能力,旧 Agent 显式拒绝 |
 
@@ -665,12 +666,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 396 |
-| 代码行 | 41,400+(非测试 .go,`wc -l`,2026-12-25 实测) |
+| Go 文件 | 404 |
+| 代码行 | 41,700+(非测试 .go,`wc -l`,2026-12-26 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1224(`^func Test` 全仓口径,2026-12-25) |
+| 测试用例 | 1239(`^func Test` 全仓口径,2026-12-26) |
 | 基准测试 | 35 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |

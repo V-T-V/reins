@@ -37,7 +37,7 @@ bash .zcode/skills/verify-go-rmm/verify.sh launch --port 28631
 bash .zcode/skills/verify-go-rmm/verify.sh doctor
 ```
 
-go build ./...（7 核心包）+ go vet ./... + `go test ./proto/` 快测 + 活实例探活。relay 包全测约 10s+、16 包全量按需手动 `go test ./... -count=1`（Windows 1211 PASS + 4 既有 SKIP、Linux 1182 PASS + 24 SKIP〔PowerShell 依赖用例；Linux 的数按对账规则推算、以 CI 为准〕；函数口径 1224——AGENTS 同源，2026-12-25 同步）。
+go build ./...（7 核心包）+ go vet ./... + `go test ./proto/` 快测 + 活实例探活。relay 包全测约 10s+、16 包全量按需手动 `go test ./... -count=1`（Windows 1226 PASS + 4 既有 SKIP、Linux 1197 PASS + 24 SKIP〔PowerShell 依赖用例；Linux 的数按对账规则推算、以 CI 为准〕；函数口径 1239——AGENTS 同源，2026-12-26 同步）。
 
 ## Drive（probe 探针组）
 
