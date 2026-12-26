@@ -137,14 +137,11 @@ func cmdInventory(cfg config, args []string) error {
 		defer w.Flush()
 		w.Write([]string{"agent_id", "hostname", "os", "version", "capabilities", "tags"})
 		for _, a := range resp.Agents {
-			var tagParts []string
-			for k, v := range a.Tags {
-				tagParts = append(tagParts, k+"="+v)
-			}
+			// tags 列按名字排序(第五轮第三十三批——此前按 map 的遍历序,同一台 Agent 每次导出的先后都不同)
 			w.Write([]string{
 				a.AgentID, a.Hostname, a.OS, a.Version,
 				strings.Join(a.Capabilities, ";"),
-				strings.Join(tagParts, ";"),
+				strings.Join(sortedTagPairs(a.Tags), ";"),
 			})
 		}
 	default:
@@ -246,9 +243,12 @@ func cmdHistory(cfg config, args []string) error {
 
 	textf("📊 历史统计 (%d 条任务)\n\n", total)
 
+	// 三段统计都按名字排序(第五轮第三十三批——此前按 map 的遍历序,每次运行的行序都不同)
+
 	// 按状态
 	textln("按状态:")
-	for s, c := range statusCount {
+	for _, s := range sortedKeys(statusCount) {
+		c := statusCount[s]
 		pct := float64(c) / float64(total) * 100
 		bar := strings.Repeat("█", c*20/total)
 		textf("  %-14s %4d (%5.1f%%) %s\n", s, c, pct, bar)
@@ -256,14 +256,14 @@ func cmdHistory(cfg config, args []string) error {
 
 	// 按类型
 	textln("\n按类型:")
-	for t, c := range typeCount {
-		textf("  %-14s %4d\n", t, c)
+	for _, t := range sortedKeys(typeCount) {
+		textf("  %-14s %4d\n", t, typeCount[t])
 	}
 
 	// 按 Agent
 	textln("\n按 Agent:")
-	for a, c := range agentCount {
-		textf("  %-30s %4d\n", a, c)
+	for _, a := range sortedKeys(agentCount) {
+		textf("  %-30s %4d\n", a, agentCount[a])
 	}
 
 	// 成功率

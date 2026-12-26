@@ -161,11 +161,10 @@ func workflowRun(cfg config, args []string) error {
 			}
 		}
 
-		// 变量替换 ${var}
-		cmd := step.Command
-		for k, v := range vars {
-			cmd = strings.ReplaceAll(cmd, "${"+k+"}", v)
-		}
+		// 变量替换 ${var}:和 deploy run 同一个函数——单遍扫描,值里的占位符不展开。
+		// 第五轮第三十三批——此前按 map 的遍历序逐个 ReplaceAll:一个变量的值里含另一个变量的占位符时,
+		// 展得开展不开看哪个先被替换,同一条工作流时好时坏。
+		cmd := substituteVars(step.Command, vars)
 		oc.Command = cmd
 
 		textf("[%d/%d] %s\n", i+1, len(wf.Steps), step.Name)

@@ -15,6 +15,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -431,7 +433,8 @@ type ProgressSnapshot struct {
 	States     []TargetState
 }
 
-// Snapshot 返回当前进度快照(并发安全)。
+// Snapshot 返回当前进度快照(并发安全)。States 按 Agent ID 升序
+// (第五轮第三十三批——此前是 map 的遍历序,`batch status` / `batch watch` 每次轮询行序都换一遍)。
 func (p *BatchProgress) Snapshot() ProgressSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -439,6 +442,7 @@ func (p *BatchProgress) Snapshot() ProgressSnapshot {
 	for _, st := range p.states {
 		states = append(states, *st)
 	}
+	slices.SortFunc(states, func(a, b TargetState) int { return strings.Compare(a.AgentID, b.AgentID) })
 	done := p.succeeded + p.failed
 	pending := p.total - p.dispatched
 	if pending < 0 {

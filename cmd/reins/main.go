@@ -287,13 +287,10 @@ func agentList(cfg config, args []string) error {
 		if a.OnlineSince > 0 {
 			onlineSince = time.UnixMilli(a.OnlineSince).Format("15:04:05")
 		}
+		// 标签按名字排序(第五轮第三十三批——此前按 map 的遍历序,同一台 Agent 每次运行的先后都不同)
 		tagsStr := ""
 		if len(a.Tags) > 0 {
-			var parts []string
-			for k, v := range a.Tags {
-				parts = append(parts, k+"="+v)
-			}
-			tagsStr = " [" + strings.Join(parts, ",") + "]"
+			tagsStr = " [" + formatTags(a.Tags) + "]"
 		}
 		textf("%-24s %-20s %-12s %-12s %s%s (在线自 %s)\n",
 			a.AgentID, a.Hostname, a.OS, a.Version,
