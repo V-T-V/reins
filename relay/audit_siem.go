@@ -15,18 +15,32 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+)
+
+// auditExportDefault / auditExportCap 导出一次最多给的条数(默认值与上限;上限防超大审计文件撑爆内存)。
+const (
+	auditExportDefault = 1000
+	auditExportCap     = 20000
 )
 
 // handleAuditExport GET /api/audit/export —— 导出审计日志(SIEM 格式)。
 //
 // 参数:
 //
-//	format=cef|json|syslog (默认 json)
-//	since=1h|24h|7d       (默认 1h,只导出最近)
-//	limit=1000            (默认 1000)
+//	format=cef|json|syslog     (默认 json;不分大小写)
+//	since=1h|24h|7d|0s         (默认 1h;写法见 parseAuditSince,0s = 不限)
+//	limit=1000                 (默认 1000,1 ~ auditExportCap)
+//	event=task_blocked,task_failed   精确匹配,逗号分隔多值(控制台的「导出」一直带着它,此前被忽略)
+//	agent_id=agent-1           精确匹配
+//
+// 参数写错一律 400 并说明怎么写(第五轮第三十四批——此前 since 写错悄悄按 1 小时、limit 用不查错的 fmt.Sscanf、
+// format 写错悄悄按 json)。
+//
+// 导出按文件顺序(旧的在前)。匹配的条数比 limit 多时只给最早的 limit 条,应答头带 X-Audit-Truncated: 1——
+// 要接着导,把上一批最后一条的 ts 当 since(毫秒时间戳)再请求一次。
 func (r *Relay) handleAuditExport(w http.ResponseWriter, req *http.Request) {
 	// 2026 租户加固:导出按调用者租户过滤(admin 全量);cookie 路径(<a> 下载)身份同样生效
 	_, id, err := r.authenticateCtx(req)
@@ -39,28 +53,47 @@ func (r *Relay) handleAuditExport(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	format := req.URL.Query().Get("format")
+	q := req.URL.Query()
+	format := strings.ToLower(q.Get("format"))
 	if format == "" {
 		format = "json"
 	}
-	sinceStr := req.URL.Query().Get("since")
-	if sinceStr == "" {
-		sinceStr = "1h"
+	switch format {
+	case "cef", "syslog", "json":
+	default:
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("format 只认 cef / syslog / json,实际 %q", q.Get("format"))))
+		return
 	}
-	since, err := time.ParseDuration(sinceStr)
+	since := q.Get("since")
+	if since == "" {
+		since = "1h"
+	}
+	sinceMs, err := parseAuditSince(since, time.Now())
 	if err != nil {
-		since = time.Hour
+		writeJSON(w, http.StatusBadRequest, errMap(err))
+		return
 	}
-	sinceMs := time.Now().Add(-since).UnixMilli()
-
-	limit := 1000
-	if l := req.URL.Query().Get("limit"); l != "" {
-		fmt.Sscanf(l, "%d", &limit)
+	limit := auditExportDefault
+	if l := q.Get("limit"); l != "" {
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 || n > auditExportCap {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("limit 只认 1 ~ %d 的整数,实际 %q", auditExportCap, l)))
+			return
+		}
+		limit = n
 	}
 
-	// 读审计文件 + 过滤(2026 租户加固:租户范围由服务端绑定身份决定)
-	auditPath := filepath.Join(dataDir(), "audit.log")
-	entries := readAuditEntries(auditPath, sinceMs, limit, id.Tenant)
+	// 读审计文件 + 过滤:租户范围由服务端绑定身份决定;event / agent_id 与查询端点同一个语义
+	f := auditQueryFilter{SinceMs: sinceMs, AgentID: q.Get("agent_id"), Tenant: id.Tenant}
+	for _, s := range strings.Split(q.Get("event"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			f.Events = append(f.Events, s)
+		}
+	}
+	entries, truncated := exportAuditEntries(r.audit.Path(), f, limit)
+	if truncated {
+		w.Header().Set("X-Audit-Truncated", "1")
+	}
 
 	// 按 format 输出
 	switch format {
@@ -84,33 +117,49 @@ func (r *Relay) handleAuditExport(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// readAuditEntries 读审计文件,过滤时间范围与租户(2026 租户加固:tenant 非空=只导该租户,
-// 旧记录无租户 → 不导出,fail-closed;空=admin 全量)。
-func readAuditEntries(path string, sinceMs int64, limit int, tenant string) []auditRecord {
-	f, err := os.Open(path)
+// exportAuditEntries 顺序读审计文件,按条件过滤(时间下界 / 事件 / Agent / 租户),最多给 limit 条;
+// truncated = 过滤之后还有更多条(导出被 limit 截断时调用方要告诉对方——此前截断了没有任何标记)。
+// 租户语义与查询一致(2026 租户加固:tenant 非空=只导该租户,旧记录无租户 → 不导出,fail-closed;空=admin 全量)。
+func exportAuditEntries(path string, f auditQueryFilter, limit int) (out []auditRecord, truncated bool) {
+	fh, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	defer f.Close()
-	var out []auditRecord
-	scanner := bufio.NewScanner(f)
+	defer fh.Close()
+	eventSet := make(map[string]bool, len(f.Events))
+	for _, e := range f.Events {
+		eventSet[e] = true
+	}
+	scanner := bufio.NewScanner(fh)
 	scanner.Buffer(make([]byte, 0, 256*1024), 256*1024) // 大 buffer
 	for scanner.Scan() {
-		line := scanner.Bytes()
 		var rec auditRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
+		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
 			continue
 		}
-		if tenant != "" && rec.Tenant != tenant {
+		if f.Tenant != "" && rec.Tenant != f.Tenant {
 			continue
 		}
-		if rec.TS >= sinceMs {
-			out = append(out, rec)
-			if len(out) >= limit {
-				break
-			}
+		if f.SinceMs != 0 && rec.TS < f.SinceMs {
+			continue
 		}
+		if len(eventSet) > 0 && !eventSet[rec.Event] {
+			continue
+		}
+		if f.AgentID != "" && rec.AgentID != f.AgentID {
+			continue
+		}
+		if len(out) >= limit {
+			return out, true
+		}
+		out = append(out, rec)
 	}
+	return out, false
+}
+
+// readAuditEntries 只看时间下界与租户的导出(既有单测的入口)。
+func readAuditEntries(path string, sinceMs int64, limit int, tenant string) []auditRecord {
+	out, _ := exportAuditEntries(path, auditQueryFilter{SinceMs: sinceMs, Tenant: tenant}, limit)
 	return out
 }
 
