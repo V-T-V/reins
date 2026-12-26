@@ -511,9 +511,12 @@ paths:
       responses:
         "200":
           description: |
-            进度快照:status(running|finished)/total/dispatched/succeeded/failed/
-            pending/percent/elapsed_ms/eta_ms/states[](各目标状态机)+
-            终态附 success_rate(0-1)。
+            进度快照:status(running|finished)/total/dispatched/succeeded/failed/executing/
+            pending/percent/elapsed_ms/eta_ms/states[](各目标状态机:pending→running→executing→succeeded|failed)
+            + 终态附 success_rate(0-1)。
+            succeeded / failed / success_rate 数的是**任务的执行结果**(2026-12-26 起):投递成功的目标先进 executing,
+            等结果回来才定成败(投递失败 / 执行失败 / 被取消 / 超时没有结果都算 failed,原因在 states[].Error);
+            status 为 finished 只会在每个目标都有了结局之后。
         "404": { description: 批次不存在或已过期(TTL 1h) }
 
   /api/batch/{id}/progress:

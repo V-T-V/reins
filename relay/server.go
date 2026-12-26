@@ -530,6 +530,7 @@ type Relay struct {
 	updateRepo *UpdateRepo    // Agent 版本仓库(自更新分发),可为 nil
 	tenants    *TenantManager // 多租户组织管理(P0-1),可为 nil(禁用租户校验)
 	batches    sync.Map       // P0-1 批量分发注册表: batchID → *trackedBatch(TTL 懒清理)
+	batchTasks sync.Map       // 异步批次里的任务: taskID → batchTaskRef(结果回流时找到批次;取走即删)
 	dags       sync.Map       // v4.6 DAG 编排注册表: dagID → *trackedDAG(TTL 懒清理)
 
 	// 2026 租户加固:服务端凭据索引(凭据 → 固定身份;credentialIndex 惰性构建)。
@@ -1194,6 +1195,8 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 			Tenant:  resultTenant,
 		})
 	}
+	// 异步批次里的任务:把结局记回批次进度(批次按执行结果计数,不按投递;2026-12-26 第五轮第三十一批)
+	r.noteBatchOutcome(res.TaskID, res.Success, taskFailureDetail(res))
 	// F11:webhook 告警(任务失败)
 	if !res.Success {
 		notifyTaskFailed(agentID, res.TaskID, res.Error)

@@ -31,14 +31,19 @@ type BatchRequest struct {
 	MaxRetries int      // 失败重试次数(0=不重试)
 }
 
-// TargetResult 单个目标的执行结果。
+// TargetResult 单个目标的结局。
+//
+// 2026-12-26 起(第五轮第三十一批)异步批次里 Success 说的是**任务的执行结果**:投递成功只算 Delivered,
+// 要等 Agent 把结果送回来才定成败。此前投递函数一返回就记 Success——命令在目标上跑失败了,批次照样「成功率 100%」。
+// 引擎的同步入口(Dispatch / DispatchWithRetry / DispatchTracked,投递函数是假的)没有「等结果」这一段,Success 仍等于投递成功。
 type TargetResult struct {
-	AgentID string
-	TaskID  string
-	Success bool
-	Output  string
-	Error   string
-	Attempt int // 实际投递次数
+	AgentID   string
+	TaskID    string
+	Delivered bool // 任务帧交给了 Agent
+	Success   bool // 任务执行成功(同步入口里等于 Delivered)
+	Output    string
+	Error     string
+	Attempt   int // 实际投递次数
 }
 
 // BatchResult 批量任务聚合结果。
@@ -112,6 +117,7 @@ func (d *batchDispatcher) Dispatch(ctx context.Context, req BatchRequest) BatchR
 			if err != nil {
 				tr.Error = err.Error()
 			} else {
+				tr.Delivered = true
 				tr.Success = true
 			}
 			br.Targets[idx] = tr
@@ -158,6 +164,7 @@ func (d *batchDispatcher) DispatchWithRetry(ctx context.Context, req BatchReques
 				aid := base.Targets[i].AgentID
 				taskID, err := d.dispatchOne(ctx, req, aid, attempt+1)
 				if err == nil {
+					base.Targets[i].Delivered = true
 					base.Targets[i].Success = true
 					base.Targets[i].Error = ""
 					base.Targets[i].TaskID = taskID
@@ -195,14 +202,18 @@ func (d *batchDispatcher) dispatchOne(ctx context.Context, req BatchRequest, age
 //   - 控制台 SSE /api/batch/:id/progress 实时拉取。
 //   - CLI `batch status <id>` 轮询。
 //
-// 状态机:pending → running → (succeeded | failed)。重试时 failed 可回退 running。
+// 状态机:pending → running → executing →(任务结果)succeeded | failed。投递失败重试时 failed → running。
+// succeeded / failed 数的是**任务的结局**(2026-12-26 起,第五轮第三十一批):异步批次里投递成功的目标先记 executing,
+// 等 Agent 把结果送回来才定成败;此前投递成功就记 succeeded,命令在目标上跑失败了批次也报「成功率 100%」。
+// 引擎的同步入口(投递函数是假的、没有结果回流)仍由投递成功直接记 succeeded。
 
 // 目标状态。
 const (
 	TargetPending   = "pending"   // 未投递
 	TargetRunning   = "running"   // 投递中(含重试)
-	TargetSucceeded = "succeeded" // 成功
-	TargetFailed    = "failed"    // 失败(已耗尽重试)
+	TargetExecuting = "executing" // 已投递,等任务的执行结果
+	TargetSucceeded = "succeeded" // 任务执行成功
+	TargetFailed    = "failed"    // 投递失败(重试用尽)/ 任务执行失败 / 被取消 / 超时没有结果
 )
 
 // TargetState 单个目标的实时状态。
@@ -223,7 +234,8 @@ type BatchProgress struct {
 	states     map[string]*TargetState // agentID → state
 	succeeded  int
 	failed     int
-	dispatched int // 已投递(running+succeeded+failed)
+	executing  int // 已投递、还没出结果的
+	dispatched int // 已投递(executing+succeeded+failed)
 }
 
 // newBatchProgress 构造进度跟踪器,total 为目标数。
@@ -255,13 +267,15 @@ func (p *BatchProgress) markRunning(agentID, taskID string, attempt int) {
 		p.failed--
 	case TargetSucceeded:
 		p.succeeded--
+	case TargetExecuting:
+		p.executing--
 	}
 	st.Status = TargetRunning
 	st.Attempt = attempt
 	st.TaskID = taskID
 }
 
-// markSucceeded 标记某目标成功。
+// markSucceeded 标记某目标成功(任务的执行结果;同步入口里投递成功就直接记成功)。
 func (p *BatchProgress) markSucceeded(agentID, taskID string, attempt int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -281,6 +295,8 @@ func (p *BatchProgress) markSucceeded(agentID, taskID string, attempt int) {
 		st.TaskID = taskID
 		st.Error = ""
 		return
+	case TargetExecuting:
+		p.executing--
 	}
 	p.succeeded++
 	st.Status = TargetSucceeded
@@ -289,7 +305,7 @@ func (p *BatchProgress) markSucceeded(agentID, taskID string, attempt int) {
 	st.Error = ""
 }
 
-// markFailed 标记某目标失败(本次投递失败,不一定是终态——还会重试)。
+// markFailed 标记某目标失败(投递失败——不一定终态,还会重试;或任务的执行结果)。
 func (p *BatchProgress) markFailed(agentID string, attempt int, errStr string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -302,12 +318,14 @@ func (p *BatchProgress) markFailed(agentID string, attempt int, errStr string) {
 	// 离开旧终态前扣减计数
 	switch st.Status {
 	case TargetFailed:
-		// 已是失败,幂等:仅刷新字段,不重复计数
+		// 已是失败,幂等:仅刷新字段
 		st.Attempt = attempt
 		st.Error = errStr
 		return
 	case TargetSucceeded:
 		p.succeeded--
+	case TargetExecuting:
+		p.executing--
 	}
 	p.failed++
 	st.Status = TargetFailed
@@ -315,15 +333,98 @@ func (p *BatchProgress) markFailed(agentID string, attempt int, errStr string) {
 	st.Error = errStr
 }
 
+// markDelivered 任务帧交给了 Agent:目标进 executing,等执行结果。
+// 结果可能比「投递函数返回」还早(Agent 几毫秒就回结果):那时目标已是终态,保持不动、只补任务 ID。
+func (p *BatchProgress) markDelivered(agentID, taskID string, attempt int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.states[agentID]
+	if !ok {
+		st = &TargetState{AgentID: agentID, Status: TargetPending}
+		p.states[agentID] = st
+		p.dispatched++
+	}
+	if st.TaskID == "" {
+		st.TaskID = taskID
+	}
+	st.Attempt = attempt
+	switch st.Status {
+	case TargetSucceeded, TargetFailed, TargetExecuting:
+		return // 结果已经到了(或早被判失败)/ 已经在等结果
+	}
+	st.Status = TargetExecuting
+	st.Error = ""
+	p.executing++
+}
+
+// markExecuted 任务的结局到了:记成 succeeded / failed。已是终态的不改(重复的结果、已经被判超时的)。
+// 不动 Attempt——投递次数是投递那一段的事。
+func (p *BatchProgress) markExecuted(agentID, taskID string, success bool, errStr string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.states[agentID]
+	if !ok {
+		st = &TargetState{AgentID: agentID, Status: TargetPending}
+		p.states[agentID] = st
+		p.dispatched++
+	}
+	switch st.Status {
+	case TargetSucceeded, TargetFailed:
+		return
+	case TargetExecuting:
+		p.executing--
+	}
+	st.TaskID = taskID
+	if success {
+		p.succeeded++
+		st.Status = TargetSucceeded
+		st.Error = ""
+		return
+	}
+	p.failed++
+	st.Status = TargetFailed
+	st.Error = errStr
+}
+
+// expireExecuting 还在等结果的目标一律按失败收尾(到了批次等待的上限),返回收尾的目标数。
+func (p *BatchProgress) expireExecuting(errStr string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, st := range p.states {
+		if st.Status != TargetExecuting {
+			continue
+		}
+		p.executing--
+		p.failed++
+		st.Status = TargetFailed
+		st.Error = errStr
+		n++
+	}
+	return n
+}
+
+// stateOf 取某个目标的当前状态。
+func (p *BatchProgress) stateOf(agentID string) (TargetState, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	st, ok := p.states[agentID]
+	if !ok {
+		return TargetState{}, false
+	}
+	return *st, true
+}
+
 // ProgressSnapshot 进度只读快照。
 type ProgressSnapshot struct {
 	BatchID    string
 	Total      int
 	Dispatched int
-	Succeeded  int
-	Failed     int
+	Succeeded  int // 任务执行成功
+	Failed     int // 投递失败 / 任务执行失败 / 被取消 / 超时没有结果
+	Executing  int // 已投递、还没出结果
 	Pending    int // total - dispatched
-	Done       int // Succeeded + Failed
+	Done       int // Succeeded + Failed(已出结局)
 	Percent    float64
 	Elapsed    int64 // ms
 	ETA        int64 // ms,按当前吞吐估算(0=无法估算)
@@ -348,11 +449,11 @@ func (p *BatchProgress) Snapshot() ProgressSnapshot {
 	if p.total > 0 {
 		percent = float64(done) / float64(p.total) * 100
 	}
-	// ETA:按已完成平均耗时估算剩余
+	// ETA:按已出结局的平均耗时估算剩余(没投的 + 在跑的)
 	var eta int64
 	if done > 0 {
 		avg := elapsed / int64(done)
-		eta = avg * int64(pending)
+		eta = avg * int64(pending+p.executing)
 	}
 	return ProgressSnapshot{
 		BatchID:    p.batchID,
@@ -360,6 +461,7 @@ func (p *BatchProgress) Snapshot() ProgressSnapshot {
 		Dispatched: p.dispatched,
 		Succeeded:  p.succeeded,
 		Failed:     p.failed,
+		Executing:  p.executing,
 		Pending:    pending,
 		Done:       done,
 		Percent:    percent,
@@ -399,6 +501,7 @@ func (d *batchDispatcher) DispatchTracked(ctx context.Context, req BatchRequest)
 				tr.Error = err.Error()
 				progress.markFailed(agentID, 1, err.Error())
 			} else {
+				tr.Delivered = true
 				tr.Success = true
 				progress.markSucceeded(agentID, taskID, 1)
 			}
@@ -419,6 +522,10 @@ func (d *batchDispatcher) DispatchWithRetryTracked(ctx context.Context, req Batc
 
 // dispatchWithRetryTracked 主体:progress 由调用方传入——异步端点(P0-1 批量
 // 分发端点化)需要在 goroutine 启动前就持有跟踪器,否则查询端点拿不到进度。
+//
+// 这里只管投递:投递成功的目标停在 executing,等调用方(异步端点)把任务的执行结果记进来
+// (markExecuted / awaitBatchOutcomes)才是终态。重试只针对投递失败的目标——任务跑失败了不重投
+// (重跑一条已经执行过的命令可能不是幂等的)。
 func (d *batchDispatcher) dispatchWithRetryTracked(ctx context.Context, req BatchRequest, progress *BatchProgress) BatchResult {
 	base := BatchResult{
 		BatchID:   req.BatchID,
@@ -440,10 +547,11 @@ func (d *batchDispatcher) dispatchWithRetryTracked(ctx context.Context, req Batc
 				progress.markRunning(aid, "", attempt)
 				taskID, err := d.dispatchOne(ctx, req, aid, attempt)
 				if err == nil {
-					base.Targets[idx].Success = true
+					// 投递成功只是「交给 Agent 了」:记 executing,成败等任务结果(第五轮第三十一批)
+					base.Targets[idx].Delivered = true
 					base.Targets[idx].Error = ""
 					base.Targets[idx].TaskID = taskID
-					progress.markSucceeded(aid, taskID, attempt)
+					progress.markDelivered(aid, taskID, attempt)
 				} else {
 					base.Targets[idx].Error = err.Error()
 					progress.markFailed(aid, attempt, err.Error())
@@ -466,11 +574,11 @@ func (d *batchDispatcher) dispatchWithRetryTracked(ctx context.Context, req Batc
 		base.FinishedAt = time.Now().UnixMilli()
 		return base
 	}
-	// 重试:只对失败目标
+	// 重试:只对投递失败的目标
 	for attempt := 1; attempt <= req.MaxRetries; attempt++ {
 		var failedIdx []int
 		for i, t := range base.Targets {
-			if !t.Success {
+			if !t.Delivered {
 				failedIdx = append(failedIdx, i)
 			}
 		}

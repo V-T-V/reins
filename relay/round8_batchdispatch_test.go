@@ -310,6 +310,8 @@ func TestBatchProgressPartialFailure(t *testing.T) {
 }
 
 // TestBatchProgressRetryRecovers 验证重试恢复后进度反映最终成功。
+// 2026-12-26 起(第五轮第三十一批)这条路径上的「成功」是任务的执行结果:投递(含重试)结束时两个目标都只是在跑,
+// 执行结果记进来之后才是 2 成功。此前断言的是投递一结束就 SuccessRate()==1、Succeeded==2(按投递计成败)。
 func TestBatchProgressRetryRecovers(t *testing.T) {
 	// a2 首次失败,重试成功
 	var a2Calls int32
@@ -324,12 +326,25 @@ func TestBatchProgressRetryRecovers(t *testing.T) {
 	d := newBatchDispatcher(fn)
 	req := BatchRequest{BatchID: "p3", AgentIDs: []string{"a1", "a2"}, MaxRetries: 3}
 	br, progress := d.DispatchWithRetryTracked(context.Background(), req)
-	if br.SuccessRate() != 1.0 {
-		t.Fatalf("重试后应全成功, got %f", br.SuccessRate())
-	}
 	s := progress.Snapshot()
-	if s.Succeeded != 2 || s.Failed != 0 {
-		t.Fatalf("最终进度应 2 成功 0 失败, got Succeeded=%d Failed=%d", s.Succeeded, s.Failed)
+	if s.Executing != 2 || s.Succeeded != 0 || s.Failed != 0 || progress.IsDone() {
+		t.Fatalf("投递结束:应在跑 2 / 成功 0 / 失败 0 / 没完, got %+v", s)
+	}
+	if br.SuccessRate() != 0 {
+		t.Fatalf("没有执行结果之前不该有成功, got %f", br.SuccessRate())
+	}
+	for _, tg := range br.Targets {
+		if !tg.Delivered || tg.Success || tg.TaskID == "" {
+			t.Fatalf("投递成功只算 Delivered、带着任务 ID,成败等执行结果: %+v", tg)
+		}
+		progress.markExecuted(tg.AgentID, tg.TaskID, true, "")
+	}
+	s = progress.Snapshot()
+	if s.Succeeded != 2 || s.Failed != 0 || s.Executing != 0 || !progress.IsDone() {
+		t.Fatalf("执行结果都到了:应 2 成功 0 失败、没有在跑的、已完, got %+v", s)
+	}
+	if a2Calls != 2 {
+		t.Fatalf("a2 应重试了一次, got %d", a2Calls)
 	}
 }
 
