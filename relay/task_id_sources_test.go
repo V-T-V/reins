@@ -222,6 +222,9 @@ func TestPowerTaskWithACollidingIDDoesNotOverwriteTheFirstOne(t *testing.T) {
 	if n := countTaskPrefix(s, "power-power-agent-"); n != 1 {
 		t.Fatalf("store 里应只有一条,实际 %d 条", n)
 	}
+	// 电源任务是受理之后异步投递的:先等它到 Agent 再数。此前发完请求立刻数,Agent 还没收到就判了 0 条
+	//(第五轮第三十九批的门禁里偶发红;2026-12-27)。
+	waitBacklog(t, "Agent 没收到电源任务", 3*time.Second, func() bool { return a.receivedPrefix("power-power-agent-") >= 1 })
 	if n := a.receivedPrefix("power-power-agent-"); n != 1 {
 		t.Fatalf("Agent 应只收到一条电源任务,实际 %d 条", n)
 	}
@@ -240,6 +243,8 @@ func TestCronTaskWithACollidingIDDoesNotOverwriteTheEarlierRun(t *testing.T) {
 	sched.executeRule(rule)
 	sched.executeRule(rule)
 
+	// 同上:投递是异步的,先等第一条到 Agent 再数
+	waitBacklog(t, "Agent 没收到 cron 任务", 3*time.Second, func() bool { return a.receivedPrefix("cron-every-second-") >= 1 })
 	if n := a.receivedPrefix("cron-every-second-"); n != 1 {
 		t.Fatalf("ID 撞上时第二次触发不该再投:Agent 应只收到 1 条,实际 %d 条", n)
 	}

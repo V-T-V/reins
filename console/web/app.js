@@ -72,7 +72,10 @@
   function sseURL(path) { return api(path); }
 
   // --- Agent 列表 ---
+  // 最近一次 agent_online / agent_offline 事件到达的时刻。轮询的应答比它旧时不动列表(见 refreshAgents)。
+  var lastAgentEvent = 0;
   async function refreshAgents() {
+    var requestedAt = Date.now();
     try {
       const r = await apiFetch("/api/agents");
       const data = await r.json();
@@ -83,6 +86,22 @@
         state.agents.set(a.agent_id, a);
         onlineIds.add(a.agent_id);
       });
+      // 列表里没有的 Agent 要从列表里拿掉(第五轮第三十九批)。onlineIds 此前只填不用:掉线只靠 SSE 的 agent_offline,
+      // 而那一帧的 agent_id 在顶层、不在 data 里(事件处理认的是 data.agent_id),整帧被丢掉——于是 Agent 掉线之后
+      // 页面一直显示它在线。真机:Relay 已记「离线」、指标面板「在线 Agent 0」,17 秒后左侧仍是「在线 Agent (1) · ● 在线」,
+      // 选着它下发任务只会得到「agent 不在线」。
+      // 只在应答正常(2xx 且带 agents 数组)时删:出错应答里没有 agents,照着删会把整张列表清空。
+      // 这份应答发出之后才到的 agent 事件比它新:这一轮不删,否则刚上线的事件会被晚到的旧应答抹掉(下一轮才回来)。
+      if (r.ok && Array.isArray(data.agents) && lastAgentEvent <= requestedAt) {
+        var removedSelected = false;
+        Array.from(state.agents.keys()).forEach(function (id) {
+          if (onlineIds.has(id)) return;
+          state.agents.delete(id);
+          if (state.selected === id) removedSelected = true;
+        });
+        // 选中的那个掉线了:表单跟着回到「请先选择 Agent」(与 SSE 掉线事件同一处理)
+        if (removedSelected) { state.selected = null; renderTaskForm(); }
+      }
       renderAgentList();
       // P2：0 Agent 时显示安装引导
       var overlay = document.getElementById("setup-overlay");
@@ -336,16 +355,18 @@
       const data = eventData(e);
       if (!data || typeof data.agent_id !== "string" || !data.agent_id) return;
       state.agents.set(data.agent_id, data);
+      lastAgentEvent = Date.now();
       renderAgentList();
     });
     es.addEventListener("agent_offline", (e) => {
-      const data = eventData(e);
-      if (!data || typeof data.agent_id !== "string") return;
-      const id = data.agent_id;
+      // agent_id 从帧的顶层或 data 里取(第五轮第三十九批):Relay 的 agent_offline 没有 data,agent_id 在顶层;
+      // 此前只认 data.agent_id,这一帧整帧被丢掉,列表里的 Agent 从不因掉线而消失。
+      const id = eventAgentID(e);
+      if (!id) return;
+      lastAgentEvent = Date.now();
       state.agents.delete(id);
-      if (state.selected === id) state.selected = null;
+      if (state.selected === id) { state.selected = null; renderTaskForm(); }
       renderAgentList();
-      renderTaskForm();
     });
     es.addEventListener("task_progress", (e) => {
       const data = eventData(e);
@@ -398,11 +419,17 @@
     if (!confirm("确认取消任务 " + taskId + "？")) return;
     const agentID = state.selected || "";
     try {
-      await apiFetch("/api/tasks/cancel", {
+      const r = await apiFetch("/api/tasks/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ task_id: taskId, agent_id: agentID, reason: "用户手动取消" }),
       });
+      // Relay 拒绝了(任务已不在 / Agent 不在线 404、转发失败 502 …)要说出来。此前不看应答:卡片还挂着「执行中」,
+      // 点了取消却什么都不发生(第五轮第三十九批,真机:Agent 掉线后点取消,Relay 回 404,页面上没有一句话)
+      if (!r.ok) {
+        var j = await r.json().catch(() => null);
+        alert("取消失败: " + (j && j.error ? String(j.error) : "HTTP " + r.status));
+      }
     } catch (e) {
       alert("取消失败: " + e.message);
     }
@@ -505,7 +532,7 @@
           if (shot) body += `<img class="result-img" src="${shot}">`;
           if (dataObj.content_b64) {
             let decoded;
-            try { decoded = atob(String(dataObj.content_b64)); } catch (e) { decoded = "(base64 解码失败)"; }
+            try { decoded = decodeB64Text(dataObj.content_b64); } catch (e) { decoded = "(base64 解码失败)"; }
             body += `<div class="result-stdout">文件内容 (${num(dataObj.bytes || decoded.length)} bytes):\n${esc(decoded)}</div>`;
           }
           if (dataObj.steps) {
@@ -620,6 +647,30 @@
     return isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
   }
   function stepsOf(v) { return Array.isArray(v) ? v : []; }
+  // base64 → 文本(file(读)任务的文件内容)。atob 给的是「二进制串」(一个字符一个字节),直接当文本显示,
+  // 中文这类多字节的 UTF-8 就是 ç¬¬äº 这样的乱码(第五轮第三十九批,真机:读一个含「第二行」的文件,卡片与历史详情里
+  // 都是乱码)。按字节解:带 BOM 的按 BOM(PowerShell 5.1 的 > / Out-File 默认写 UTF-16LE),其余按 UTF-8,
+  // 解不了的字节给替换符;纯 ASCII 原样。没有 BOM、又不是合法 UTF-8 的,按 GBK 再解一次——中文 Windows 上
+  // Set-Content / Out-File -Encoding Default / cmd 的重定向写出来的就是这种(不带 BOM),按 UTF-8 解是一串替换符。
+  function decodeB64Text(v) {
+    var bin = atob(String(v));
+    if (/^[\x00-\x7F]*$/.test(bin)) return bin;
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (typeof TextDecoder !== "function") return bin; // 老浏览器:维持原样
+    var b0 = bytes[0], b1 = bytes[1], b2 = bytes[2];
+    if (b0 === 0xff && b1 === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+    if (b0 === 0xfe && b1 === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+    if (b0 === 0xef && b1 === 0xbb && b2 === 0xbf) return new TextDecoder("utf-8").decode(bytes.subarray(3));
+    var text = new TextDecoder("utf-8").decode(bytes);
+    if (/\uFFFD/.test(text)) {
+      try {
+        var gbk = new TextDecoder("gbk").decode(bytes);
+        if (!/\uFFFD/.test(gbk)) text = gbk; // GBK 也解不出替换符才采用
+      } catch (e) { /* 这个浏览器不认 gbk 标签:维持 UTF-8 的结果 */ }
+    }
+    return text;
+  }
   // imageSrc 只放行内嵌位图 data URL(截图执行器的输出形态);其余 scheme 一律不渲染
   function imageSrc(v) {
     return typeof v === "string" && /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=]+$/.test(v) ? v : "";
@@ -629,6 +680,15 @@
     const o = safeParse(e.data);
     const d = o && typeof o === "object" ? o.data : null;
     return d && typeof d === "object" && !Array.isArray(d) ? d : null;
+  }
+  // eventAgentID 取事件帧里 Agent 的 ID。Relay 的 agent_offline 没有 data,agent_id 在帧的顶层;带 data 的帧
+  //(agent_online)从 data 里取。只认 data.agent_id 时 agent_offline 整帧被丢掉(第五轮第三十九批)。
+  function eventAgentID(e) {
+    const o = safeParse(e.data);
+    if (!o || typeof o !== "object") return "";
+    const d = o.data;
+    if (d && typeof d === "object" && typeof d.agent_id === "string") return d.agent_id;
+    return typeof o.agent_id === "string" ? o.agent_id : "";
   }
   // own 表查找(不命中原型链上的 constructor 之类的键)
   function own(map, key) {
@@ -672,24 +732,46 @@
       if (!r.ok) { term.innerHTML = '<span style="color:#f85149">开启失败: ' + esc(data.error || "") + "</span>"; return; }
       state.shellSession = data.session_id;
       state.shellOutput = "";
-      // I1：内联终端 UI（输出区 + 输入框 + 关闭按钮）
+      // I1：内联终端 UI（输出区 + 输入框 + 发送 / 关闭按钮）。事件在 attachShellControls 里挂,这里不再写内联事件属性
       term.innerHTML =
         '<div style="margin-bottom:8px"><span style="color:#3fb950">● 终端已连接</span> ' +
         '<span style="color:#8b949e;font-size:12px">session=' + esc(data.session_id) + '</span>' +
-        ' <button class="cancel-btn" onclick="window.__closeShell()">关闭</button></div>' +
+        ' <button class="cancel-btn" id="shell-close">关闭</button></div>' +
         '<pre id="shell-content" style="white-space:pre-wrap;word-break:break-all;max-height:400px;overflow-y:auto;margin:0"></pre>' +
         '<div style="margin-top:8px;display:flex;gap:8px">' +
         '<input id="shell-input" placeholder="输入命令，Enter 发送..." ' +
-        'style="flex:1;background:#0d1117;border:1px solid #30363d;color:#c9d1d9;padding:6px;border-radius:4px;font-family:monospace" ' +
-        'onkeydown="if(event.key===\'Enter\'){window.__sendInput(this.value);this.value=\'\';}">' +
-        '<button onclick="window.__sendInput(document.getElementById(\'shell-input\').value+\'\\n\');document.getElementById(\'shell-input\').value=\'\'">发送</button>' +
+        'style="flex:1;background:#0d1117;border:1px solid #30363d;color:#c9d1d9;padding:6px;border-radius:4px;font-family:monospace">' +
+        '<button id="shell-send">发送</button>' +
         '</div>';
-      // 自动聚焦输入框
+      attachShellControls();
       setTimeout(function() { var i = document.getElementById("shell-input"); if (i) i.focus(); }, 100);
     } catch (e) {
       term.innerHTML = '<span style="color:#f85149">错误: ' + esc(e.message) + "</span>";
     }
   };
+
+  // 终端的输入框与两个按钮。Enter 与「发送」走同一个函数:发「输入框里的内容 + 换行」。
+  // 此前 Enter 是输入框上的内联 onkeydown,只发文本不带换行——按了 Enter 命令不执行,下一条命令粘在同一行上才被执行
+  //(第五轮第三十九批,真机:Write-Output a [Enter] Write-Output b [发送] → 执行的是「Write-Output aWrite-Output b」)。
+  // 空输入按 Enter / 点「发送」发一个换行,和真终端一样只是多出一个提示符。
+  function attachShellControls() {
+    var input = document.getElementById("shell-input");
+    var send = document.getElementById("shell-send");
+    var closeBtn = document.getElementById("shell-close");
+    if (!input) return;
+    var sendLine = function () {
+      var text = input.value;
+      input.value = "";
+      window.__sendInput(text + "\n");
+    };
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter") return;
+      if (ev.preventDefault) ev.preventDefault();
+      sendLine();
+    });
+    if (send) send.addEventListener("click", sendLine);
+    if (closeBtn) closeBtn.addEventListener("click", window.__closeShell);
+  }
 
   window.__shellSend = async function (text) {
     if (!state.shellSession) return;
@@ -698,8 +780,9 @@
 
   window.__sendInput = async function (text) {
     if (!state.shellSession) return;
+    var why = "";
     try {
-      await apiFetch("/api/shell/input", {
+      var r = await apiFetch("/api/shell/input", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -708,7 +791,25 @@
           data_b64: btoa(unescape(encodeURIComponent(text))),
         }),
       });
-    } catch (e) {}
+      if (r.ok) return;
+      var j = await r.json().catch(function () { return null; });
+      why = j && j.error ? String(j.error) : "HTTP " + r.status;
+    } catch (e) {
+      why = e.message;
+    }
+    // 这条输入没有送到 Agent(命令策略拦截 403 / Agent 不在线 404 / 转发失败 502,或网络错误):写进终端。
+    // 此前应答和异常都不看——输入就这么没了,终端里什么也不出现(第五轮第三十九批,真机:输入 Format-Volume
+    // 被 Relay 的策略拦下,页面上没有一句话)。
+    var content = document.getElementById("shell-content");
+    if (!content) return;
+    var line = document.createElement("span");
+    line.style.color = "#f85149";
+    line.textContent = "[发送失败: " + why + "]"; // 文本节点:原因里带 < > 也不进 HTML
+    content.appendChild(document.createTextNode("\n"));
+    content.appendChild(line);
+    content.appendChild(document.createTextNode("\n"));
+    var term = document.getElementById("terminal");
+    if (term) term.scrollTop = term.scrollHeight;
   };
 
   window.__closeShell = async function () {
@@ -1118,7 +1219,7 @@
         }
         if (dataObj.content_b64) {
           var decoded;
-          try { decoded = atob(String(dataObj.content_b64)); } catch (e) { decoded = "(base64 解码失败)"; }
+          try { decoded = decodeB64Text(dataObj.content_b64); } catch (e) { decoded = "(base64 解码失败)"; }
           body += '<div class="kv">文件内容 (' + num(dataObj.bytes || decoded.length) + " bytes)</div><div class=\"detail-pre\">" + esc(decoded) + "</div>";
         }
         if (dataObj.steps) {

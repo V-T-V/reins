@@ -178,12 +178,8 @@
         <div class="panel">
           <div class="panel-header">运行指标</div>
           <div class="panel-body" id="metrics-panel" style="display:flex;flex-wrap:wrap;gap:16px"></div>
-        </div>
-        <div class="panel">
-          <div class="panel-header">实时结果流 <span class="sub">(SSE 实时推送,页面刷新后可在「任务历史」回看)</span></div>
-          <div class="panel-body" id="result-stream" style="padding:0">
-            <div class="empty small">暂无结果——在「任务执行」页下发第一个任务</div>
-          </div>
+          <!-- 结果流挪走以后,落地页上留一句指路(原来靠结果流的空状态提示「去任务执行页下发」) -->
+          <div class="panel-body small" style="padding-top:0;color:#8b949e">下发任务与实时结果流、批量分发、交互式终端、大文件传输都在「任务执行」页签。</div>
         </div>
       </section>
 
@@ -193,6 +189,14 @@
           <div class="panel-header">下发任务</div>
           <div class="panel-body" id="task-form-host">
             <div class="empty" id="no-agent-hint">请先在左侧选择一个 Agent</div>
+          </div>
+        </div>
+        <!-- 实时结果流在「下发任务」正下方(第五轮第三十九批从「概览」挪过来:在「任务执行」里点「下发任务」,
+             卡片却画在另一页签上——当前页没有任何反馈,取消按钮也在看不见的地方) -->
+        <div class="panel">
+          <div class="panel-header">实时结果流 <span class="sub">(SSE 实时推送,页面刷新后可在「任务历史」回看)</span></div>
+          <div class="panel-body" id="result-stream" style="padding:0">
+            <div class="empty small">暂无结果——在上方下发第一个任务</div>
           </div>
         </div>
         <!-- P2-8 批量分发(按 tag 一对多,异步批次+实时进度) -->
