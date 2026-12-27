@@ -28,6 +28,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -62,6 +63,8 @@ func (lib *ScriptLibrary) scopeDir(scope string) (string, bool) {
 // 背景:GET/DELETE /api/scripts/{name} 原先未校验 name,
 // /api/scripts/../../etc/passwd 经 filepath.Join 清理后逃逸出脚本目录,
 // 可读取/删除脚本目录外任意文件(CVE 级路径穿越)。
+//
+// 2026-12-27 第五轮第四十二批加第三道:名字得在哪个平台上都建得出来、读得回同一个文件(scriptNameIsPortable)。
 func validateScriptNameIn(dir, name string) (string, bool) {
 	if dir == "" || name == "" {
 		return "", false
@@ -80,7 +83,64 @@ func validateScriptNameIn(dir, name string) (string, bool) {
 	if !strings.HasPrefix(resolvedDir, absDir+string(filepath.Separator)) && resolvedDir != absDir {
 		return "", false
 	}
-	return name, true
+	// 第三道:建得出来、对得上号。
+	return name, scriptNameIsPortable(name)
+}
+
+// scriptNameIsPortable 脚本名是不是在哪个平台上都建得出来、读得回同一个文件。
+//
+// 修前只拦路径穿越,别的名字一直放到落盘那一步才出错(真机上量到的,2026-12-27):
+//   - 「.」「  」和控制字符:Windows 上回 500「is a directory / 文件名、目录名或卷标语法不正确」——是 I/O 出错,
+//     应答里还带着服务器上的绝对路径;
+//   - 冒号:「x.ps1:hidden」在 NTFS 上是备用数据流——落盘后列表里多出一个 0 字节的 x.ps1,内容藏在流里;
+//   - 结尾的点或空格:「a.ps1.」落盘成 a.ps1,列表里是另一个名字(与之后上传的 a.ps1 互相覆盖);
+//   - Windows 设备名:「CON.ps1」「COM1.bat」这种带扩展名的写法是从 Windows 11 起才放开的(Go 的 internal/filepathlite
+//     里也是这么记的),Server 2019 / 2022 上 CreateFile 把主干当成设备,脚本根本落不了盘。
+//
+// 不是白名单:中文、空格、括号、多个点、不带扩展名的名字照常可用。
+func scriptNameIsPortable(name string) bool {
+	if name == "." || strings.TrimSpace(name) != name || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.ContainsAny(name, `<>"|?*`) || strings.ContainsRune(name, ':') {
+		return false
+	}
+	return !windowsDeviceName(name)
+}
+
+// windowsDeviceName 名字的主干(第一个点或冒号之前;主干末尾的空格 Windows 会忽略)是不是 Windows 的设备名——不分大小写。
+// 清单与 Windows 文档、Go 的 internal/filepathlite.isReservedBaseName 一致:CON / PRN / AUX / NUL、COM1 ~ COM9、LPT1 ~ LPT9
+// (上标 ¹ ² ³ 也算数字)、CONIN$ / CONOUT$。COM0 / LPT0 不在其中,照常可用。
+func windowsDeviceName(name string) bool {
+	base := name
+	if i := strings.IndexAny(base, ".:"); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.TrimRight(base, " ")
+	if len(base) < 3 {
+		return false
+	}
+	switch strings.ToUpper(base[:3]) {
+	case "CON", "PRN", "AUX", "NUL":
+		if len(base) == 3 {
+			return true
+		}
+	case "COM", "LPT":
+		rest := base[3:]
+		if len(rest) == 1 && rest[0] >= '1' && rest[0] <= '9' {
+			return true
+		}
+		switch rest {
+		case "\u00b2", "\u00b3", "\u00b9":
+			return true
+		}
+	}
+	return (len(base) == 6 && strings.EqualFold(base, "CONIN$")) || (len(base) == 7 && strings.EqualFold(base, "CONOUT$"))
 }
 
 // validateScriptName 根命名空间(admin 域)的名字校验(既有调用方与测试沿用)。
@@ -124,12 +184,22 @@ func (lib *ScriptLibrary) ListIn(scope string) []ScriptInfo {
 	if err != nil {
 		return nil
 	}
+	return scriptInfos(entries)
+}
+
+// scriptInfos 把目录条目变成脚本元信息。条目的 Info() 拿不到信息(ReadDir 之后文件没了、或这个文件系统给不出)就跳过——
+// 修前 info 为 nil 时接着取 info.Size(),整个列表请求 panic 被 net/http 掐掉连接(2026-12-27 第五轮第四十二批;
+// Windows 上 Info() 回的是缓存、实际撞不上,Unix 上 ReadDir 之后文件被删就会撞上)。
+func scriptInfos(entries []os.DirEntry) []ScriptInfo {
 	var infos []ScriptInfo
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		info, _ := e.Info()
+		info, err := e.Info()
+		if err != nil || info == nil {
+			continue
+		}
 		name := e.Name()
 		lang := "ps1"
 		if strings.HasSuffix(name, ".sh") {
@@ -244,6 +314,14 @@ func (r *Relay) handleScriptList(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"scripts": scripts, "count": len(scripts), "enabled": true})
 }
 
+// scriptSizeLimit 脚本库里单个脚本的大小上限(上传时量 content 的字节数)。
+// 修前没有上限:8 MiB + 1 字节的脚本照样 201,整段读进内存再写盘;真拿去运行又在任务体的 16 MiB 闸上被拒
+// (2026-12-27 第五轮第四十二批;上限是常量,要调留给所有者)。
+const scriptSizeLimit = 8 << 20
+
+// scriptBodyLimit POST /api/scripts 请求体的上限:content 进了 JSON 要转义(换行变两个字节),按上限的两倍再留 4 KiB 给其余字段。
+const scriptBodyLimit = 2*scriptSizeLimit + (4 << 10)
+
 // handleScriptUpload POST /api/scripts — 上传脚本(落到调用者的命名空间)。
 func (r *Relay) handleScriptUpload(w http.ResponseWriter, req *http.Request) {
 	req, id, err := r.authenticateCtx(req)
@@ -259,12 +337,26 @@ func (r *Relay) handleScriptUpload(w http.ResponseWriter, req *http.Request) {
 		Name    string `json:"name"`
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(err))
+	// 请求体按上限截着读:修前整段读进内存再解析,脚本多大都收
+	raw, err := io.ReadAll(io.LimitReader(req.Body, scriptBodyLimit+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
+		return
+	}
+	if len(raw) > scriptBodyLimit {
+		writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("请求体过大:脚本本身的上限是 %d MiB", scriptSizeLimit>>20)))
+		return
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("解析失败: %w", err)))
 		return
 	}
 	if body.Name == "" || body.Content == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("name 和 content 不能为空")))
+		return
+	}
+	if len(body.Content) > scriptSizeLimit {
+		writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("脚本过大:%d 字节,上限 %d MiB(大脚本请走文件传输落到 Agent 上,再按路径执行)", len(body.Content), scriptSizeLimit>>20)))
 		return
 	}
 	scope, ok := r.scriptScope(req, id)
@@ -272,9 +364,9 @@ func (r *Relay) handleScriptUpload(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("tenant 参数非法")))
 		return
 	}
-	// 安全:禁止路径穿越(与 get/delete/run 共用校验器)
+	// 安全:名字与 get/delete/run 共用同一道校验(路径穿越,以及「在哪个平台上都建得出来」)
 	if _, ok := scriptLib.validateScriptName(body.Name); !ok {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("name 含非法字符")))
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("name 非法(含路径分隔符或 ..、控制字符、Windows 设备名、< > : \" | ? *、开头或结尾的空白、结尾的点)")))
 		return
 	}
 	if err := scriptLib.SaveIn(scope, body.Name, body.Content); err != nil {

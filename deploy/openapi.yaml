@@ -749,9 +749,11 @@ paths:
 
   /api/secrets:
     post:
-      summary: 写入 Secret(引用式凭据,TTL+一次性,不落 audit)
+      summary: 写入 Secret(凭据存在 Relay 内存里,按 ref 取回;TTL 默认 3600 秒,不给 one_time 就是一次性;不落 audit)
       responses:
-        "200": { description: secret key }
+        "201": { description: "已存储;应答带 ref、ttl、one_time 与取值方法。注意:任务 payload 里的 secret_ref 不会被自动替换(Relay / Agent 都没有这一步)" }
+        "400": { description: "value 为空、请求体不是 JSON、ttl 为负或超过 9223372036 秒、tenant 非法" }
+        "413": { description: 请求体超过 64 KiB }
 
   /api/secrets/{key}:
     get:
@@ -780,9 +782,11 @@ paths:
       responses:
         "200": { description: 脚本列表 }
     post:
-      summary: 保存脚本到库(远端存储+复用;名称校验防路径穿越)
+      summary: 保存脚本到库(远端存储+复用;名称校验防路径穿越,并要求在哪个平台上都建得出来:不含控制字符与 Windows 设备名、不含冒号,不以点或空格结尾)
       responses:
-        "200": { description: 已保存 }
+        "201": { description: 已保存(应答带 name 与 size) }
+        "400": { description: "name / content 为空,或名字不合法(路径穿越、分隔符、控制字符、Windows 设备名、冒号、结尾的点或空格)" }
+        "413": { description: 脚本超过 8 MiB }
 
   /api/scripts/{name}:
     get:
@@ -794,6 +798,7 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: 脚本内容 }
+        "400": { description: 名字不合法(与上传同一道校验) }
         "404": { description: 不存在 }
     delete:
       summary: 删除脚本
@@ -804,6 +809,8 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: 已删除 }
+        "400": { description: 名字不合法(与上传同一道校验) }
+        "404": { description: 不存在 }
 
   /api/scripts/{name}/run:
     post:

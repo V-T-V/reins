@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-1380-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1398-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -44,7 +44,7 @@ It is an open-source alternative to Teleport (access plane) and MeshCentral/Tact
 | **Windows remote operations, first-class** | PowerShell execution, interactive shell, service/process control, scheduled tasks, screenshots, GUI & browser automation, power ops — see the [Windows capability map](#windows-fleets-first-class) below. |
 | **Enterprise security primitives** | mTLS with built-in CA, per-device client certs, CRL revocation, credentials bound **server-side** to a tenant and role (`tenant:role:secret` — a claimed prefix never decides identity), object-level tenant isolation (agents, tasks, audit, live events, secrets), enforced roles (`viewer` is read-only), command black/allow-lists enforced on both Relay and Agent, append-only audit hash chain, session recording (asciinema v2), secrets with TTL + one-time use. |
 | **Ops, not just remote desktop** | Batch dispatch with retries & live progress, DAG orchestration (dependency graphs, concurrency caps, failure cascade skip), deploy playbooks, process watchdog, cron, snapshots, network diagnostics, log aggregation. |
-| **AI-agent native** | An MCP server (14 tools) plus a Go SDK (30+ tools) drive the whole platform from Claude Desktop / Cursor / any MCP client — and `.reins/rules.md` gates machine operations: automation must *read the project's operation rules and carry a content-fingerprint ack* before executing; stale acks are rejected when rules change. |
+| **AI-agent native** | An MCP server (16 tools) plus a Go SDK (30+ tools) drive the whole platform from Claude Desktop / Cursor / any MCP client — and `.reins/rules.md` gates machine operations: automation must *read the project's operation rules and carry a content-fingerprint ack* before executing; stale acks are rejected when rules change. |
 
 ## AI-agent quickstart — Claude on a real Windows box
 
@@ -85,7 +85,7 @@ Then just ask your agent:
 
 > *"List my machines, then run `hostname` and `Get-Service App*` on the Windows one."*
 
-14 curated tools (`reins_run_command`, `reins_task_run` covering all 9 executor types incl. screenshot / browser / GUI-click, `reins_batch_run`, `reins_power`, cron management, …) — full list and per-client configs in [docs/mcp.md](./docs/mcp.md).
+16 curated tools (`reins_run_command`, `reins_task_run` covering all 9 executor types incl. screenshot / browser / GUI-click, `reins_batch_run`, `reins_power`, cron management incl. enable / disable, …) — full list and per-client configs in [docs/mcp.md](./docs/mcp.md).
 
 **Why this is safe to actually want.** Every mutation request — MCP, SDK or CLI — passes the same execution-layer gate: the agent must first read the managed project's `.reins/rules.md` and carry a content-fingerprint ack; edit the rules and stale acks are rejected instantly (the rejection never echoes the fingerprint, so "skip reading, replay the ack" doesn't work). On top of that: mTLS device identity with CRL revocation, command allow/deny lists enforced on *both* Relay and Agent, and an append-only audit hash chain exportable to your SIEM. Details in [AI agents on your fleet](#ai-agents-on-your-fleet).
 
@@ -216,14 +216,14 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 }
 ```
 
-14 curated tools (`reins_run_command`, `reins_list_agents`, `reins_batch_run`, `reins_power`, cron, …) with JSON-Schema inputs — the [AI-agent quickstart](#ai-agent-quickstart--claude-on-a-real-windows-box) above is this path. Full tool list and per-client configs: [docs/mcp.md](./docs/mcp.md); TypeScript reference implementation: [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp). The rules gate applies regardless of client — MCP, SDK or CLI hit the same execution-layer checkpoint. Tool arguments are validated in the server first: a missing required field or an out-of-range number comes back as `isError` naming the parameter, and nothing is sent to the Relay.
+16 curated tools (`reins_run_command`, `reins_list_agents`, `reins_batch_run`, `reins_power`, cron (incl. enable / disable), …) with JSON-Schema inputs — the [AI-agent quickstart](#ai-agent-quickstart--claude-on-a-real-windows-box) above is this path. Full tool list and per-client configs: [docs/mcp.md](./docs/mcp.md); TypeScript reference implementation: [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp). The rules gate applies regardless of client — MCP, SDK or CLI hit the same execution-layer checkpoint. Tool arguments are validated in the server first: a missing required field or an out-of-range number comes back as `isError` naming the parameter, and nothing is sent to the Relay.
 
 ## Project stats
 
 | | |
 |---|---|
-| Go files / LOC | 442 / 43,700+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
-| Tests / benchmarks | 1380 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
+| Go files / LOC | 446 / 44,000+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
+| Tests / benchmarks | 1398 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
@@ -234,6 +234,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 - **Single Relay is the only deployment shape today.** `TaskStore` is an interface, but bbolt is its only persistent implementation: a Redis backend and event federation between Relays are **not implemented** (the early stubs were removed in v4.2 and never had a Redis client). Agents can list backup Relays (`relay_urls`) and move to the next one when one is unreachable, but Relays do not share state, and the single-Relay ceiling has not been load-tested.
 - **Tenant isolation is not a hard multi-tenant boundary.** Everyone on a Relay shares one process, one command policy and one update repository, and the Relay operator can do anything. Isolate customers or clearance levels with separate Relays.
 - **Size limits are fixed constants, not settings.** A task body over 16 MiB (serialized) is refused at every entry point with 413 — nothing is queued. The Agent keeps at most the first 8 MiB each of stdout and stderr in a result; the result carries `truncated`, `stdout_bytes`, `stderr_bytes` and a one-line note at the end of the cut stream, and a result frame is never larger than 24 MiB (structured `data` that cannot fit is dropped and the result fails with a reason). A cron rule's request body is capped at 1 MiB. Large scripts and files go through file transfer and run from disk on the Agent. Agents and Relays from before these limits still drop the connection on an oversized frame — upgrade both ends.
+- **Secrets are stored, not injected.** `POST /api/secrets` keeps a value in Relay memory under a `sec_…` ref (default TTL 1 hour, one-time unless `one_time:false`). Nothing resolves a `secret_ref` inside a task payload — neither Relay nor Agent substitutes it; a stored secret is only ever fetched explicitly with `GET /api/secrets/{ref}`. Likewise the script library (`POST /api/scripts`) is a store, not a sandbox: names must be portable across platforms (no Windows device names, no `:`, no trailing dot or space, no control characters — 400 otherwise), a script is capped at 8 MiB and a secret request body at 64 KiB (413).
 - Command blacklist is best-effort by design; enable allow-only mode (`-policy-allow` on Relay, `policy_allow` on Agent) for strict environments.
 - **The web console UI is Chinese-language only.** Its labels, buttons and messages have not been localized, and part of the CLI's output is Chinese as well.
 

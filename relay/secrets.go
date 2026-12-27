@@ -1,21 +1,23 @@
 // Package main — Secret Management(XL1 神级提升)。
 //
-// 安全凭据管理:任务引用 secret 引用而非明文传递,凭据不下落 audit/bbolt。
+// 安全凭据管理:把数据库密码 / API Key 这类凭据暂存在 Relay 侧(内存,TTL 到期即清),调用方按 ref 取回;审计只记 ref、不记值。
 //
-// 用途:下发含数据库密码/API Key 的命令时,凭据存 Relay 侧 secret store,
-// 任务 payload 只引用 secret_ref。Agent 执行前用短期 token 拉取 secret 值,
-// 审计日志只记录 ref 不记录值。
+// 用途:下发含数据库密码/API Key 的命令时,先把凭据存进 Relay 侧的 secret store 拿到 ref,任务下发前由调用方按 ref 取回值再组装 payload。
+//
+// 注意(2026-12-27 第五轮第四十二批更正):任务 payload 里的 secret_ref **不会**被自动替换——Relay、Agent 都没有「按 ref 取值
+// 再注入任务」这一步。此前的注释与应答说「任务 payload 只引用 secret_ref / Agent 执行前用短期 token 拉取」,并没有这回事,
+// 照着做任务会原样执行、凭据纹丝不动。要不要做自动替换留给所有者;现在文档与应答只说实际有的东西。
 //
 // API:
 //
 //	POST /api/secrets        — 存储凭据(返回 ref)
-//	GET  /api/secrets/{ref}  — Agent 拉取凭据(短期 token 鉴权)
+//	GET  /api/secrets/{ref}  — 取回凭据值(需要 secret.get;一次性的读一次即删)
 //	DELETE /api/secrets/{ref} — 删除凭据
 //
 // 安全:
 //   - 凭据存内存(不落盘,Relay 重启清空)
 //   - TTL 自动过期(默认 1 小时)
-//   - 一次性(被 Agent 拉取后自动删除,防重放)
+//   - 一次性(默认;被读一次后自动删除,防重放)
 //   - 审计只记 ref 不记值
 package main
 
@@ -24,6 +26,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -154,8 +158,23 @@ func generateSecretRef() (string, error) {
 // secrets 全局实例。
 var secretStore = NewSecretStore()
 
+// secretBodyLimit POST /api/secrets 请求体的上限(凭据连载荷一起)。凭据是口令 / API Key / 证书这一类,64 KiB 绰绰有余;
+// 修前不设上限——多大的请求体都整段读进内存再解析(2026-12-27 第五轮第四十二批)。
+const secretBodyLimit = 64 << 10
+
+// maxSecretTTLSec ttl 能取的最大秒数:再大 time.Duration(纳秒,int64)就装不下了。
+// 修前 1e18 秒照样 201,存进去一条已经过期的,应答里的 ttl 还是个负数。
+const maxSecretTTLSec = math.MaxInt64 / int64(time.Second)
+
 // handleSecretPut POST /api/secrets —— 存储凭据(返回 ref)。
 // RequireRole("secret.put") 已完成鉴权并把身份写入上下文。
+//
+// 2026-12-27 第五轮第四十二批(真机上量到的三处,修前 = 第四十一批合并之后):
+//   - 一次性的默认值跟着 ttl 翻转:只给 ttl 不给 one_time,凭据变成可重复读的;显式 one_time:false 又被改成一次性
+//     (想存一条可复用的凭据,读一次就没了)。现在 one_time 是指针:不给就是一次性,与 ttl 无关;显式 false 照办。
+//   - ttl 为负或溢出照样 201 → 现在 400。
+//   - 请求体没有上限 → 现在 64 KiB → 413。
+//   - 应答里说「任务 payload 中用 secret_ref 引用」,可没有任何环节会替换它 → 改成说怎么取值。
 func (r *Relay) handleSecretPut(w http.ResponseWriter, req *http.Request) {
 	id, ok := r.identityOf(req)
 	if !ok {
@@ -163,15 +182,26 @@ func (r *Relay) handleSecretPut(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var body struct {
-		Value   string `json:"value"`    // 凭据明文(不记入 audit)
-		TTL     int    `json:"ttl"`      // 秒,默认 3600
-		OneTime bool   `json:"one_time"` // 一次性(默认 true)
+		Value string `json:"value"` // 凭据明文(不记入 audit)
+		TTL   int64  `json:"ttl"`   // 秒,默认 3600
+		// OneTime 一次性:不给 = true(与给不给 ttl 无关),显式 false 照办。
+		// 修前是普通 bool,又只在「不给 ttl」时置 true——只给 ttl 的凭据成了可重复读的,显式 false 的被改成一次性。
+		OneTime *bool `json:"one_time"`
 		// Tenant 把凭据放进指定租户的作用域。只有全局 admin 可以指定
 		// (否则 admin 创建的凭据全落在 admin 域,租户永远用不上 Secret);
 		// 租户身份的凭据固定在本租户,此字段被忽略。
 		Tenant string `json:"tenant"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(req.Body, secretBodyLimit+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
+		return
+	}
+	if len(raw) > secretBodyLimit {
+		writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("请求体过大:超过 %d KiB(凭据连载荷一起的上限)", secretBodyLimit>>10)))
+		return
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("解析失败: %w", err)))
 		return
 	}
@@ -187,12 +217,19 @@ func (r *Relay) handleSecretPut(w http.ResponseWriter, req *http.Request) {
 		}
 		scope = body.Tenant
 	}
-	ttl := time.Duration(body.TTL) * time.Second
-	oneTime := body.OneTime
-	if body.TTL == 0 {
-		ttl = time.Hour
-		oneTime = true // 默认一次性
+	if body.TTL < 0 {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("ttl 不能为负数(实际 %d 秒)", body.TTL)))
+		return
 	}
+	if body.TTL > maxSecretTTLSec {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("ttl 过大:最多 %d 秒(实际 %d 秒)", maxSecretTTLSec, body.TTL)))
+		return
+	}
+	ttl := time.Duration(body.TTL) * time.Second
+	if ttl == 0 {
+		ttl = time.Hour
+	}
+	oneTime := body.OneTime == nil || *body.OneTime // 默认一次性
 	ref, err := secretStore.Put(body.Value, ttl, oneTime, scope)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errMap(err))
@@ -206,7 +243,8 @@ func (r *Relay) handleSecretPut(w http.ResponseWriter, req *http.Request) {
 		"ref":      ref,
 		"ttl":      int(ttl.Seconds()),
 		"one_time": oneTime,
-		"message":  "凭据已存储,任务 payload 中用 secret_ref 引用",
+		// 不说「任务 payload 中用 secret_ref 引用」:没有任何环节会替换它(见包注释)
+		"message": "凭据已存储:取值走 GET /api/secrets/<ref>(需要 secret.get 权限;一次性凭据读一次即删)。任务 payload 不会自动代入这个值——要的话先取出来",
 	})
 }
 

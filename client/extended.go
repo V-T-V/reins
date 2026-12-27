@@ -157,14 +157,34 @@ type CronService struct{ c *Client }
 // Cron 返回定时任务服务。
 func (c *Client) Cron() *CronService { return &CronService{c: c} }
 
-// CronRule 定时规则。
+// CronRule 定时规则(与 REST 的应答同形)。
+//
+// 2026-12-27 第五轮第四十二批:此前只有前六个字段——规则建没建成启用、上次 / 下次什么时候跑,SDK 的调用方都看不到。
+// 后六个字段只用来解应答,**不要**拿这个结构体当请求体发:enabled 是普通 bool,零值 false 进了请求体就是「显式 enabled:false」,
+// Relay 会把规则建成禁用(请求体见 cronAddRequest)。
 type CronRule struct {
-	ID       string          `json:"id"`
+	ID        string            `json:"id"`
+	CronExpr  string            `json:"cron_expr"`
+	TaskType  string            `json:"task_type"`
+	AgentID   string            `json:"agent_id"`
+	Payload   json.RawMessage   `json:"payload"`
+	Timeout   int               `json:"timeout"`
+	Enabled   bool              `json:"enabled"`
+	CreatedAt int64             `json:"created_at"`
+	LastRun   int64             `json:"last_run"`
+	NextRun   int64             `json:"next_run"`
+	Tags      map[string]string `json:"tags,omitempty"`
+	Tenant    string            `json:"tenant,omitempty"`
+}
+
+// cronAddRequest 新建规则的请求体:只带规则本身的字段。Enabled 不给就是启用(与 REST 一致);AddDisabled 显式带 false。
+type cronAddRequest struct {
 	CronExpr string          `json:"cron_expr"`
 	TaskType string          `json:"task_type"`
 	AgentID  string          `json:"agent_id"`
 	Payload  json.RawMessage `json:"payload"`
 	Timeout  int             `json:"timeout"`
+	Enabled  *bool           `json:"enabled,omitempty"`
 }
 
 // List 列出定时规则。
@@ -178,19 +198,60 @@ func (s *CronService) List() ([]CronRule, error) {
 	return resp.Crons, nil
 }
 
-// Add 添加定时规则。
+// Add 添加定时规则(建成即启用)。
 func (s *CronService) Add(agentID, cronExpr, taskType string, payload json.RawMessage, timeout int) (*CronRule, error) {
-	rule := CronRule{CronExpr: cronExpr, TaskType: taskType, AgentID: agentID, Payload: payload, Timeout: timeout}
+	return s.add(agentID, cronExpr, taskType, payload, timeout, nil)
+}
+
+// AddDisabled 添加定时规则,建成禁用(之后用 Enable 启用;启用前 Relay 会再过一遍归属、角色、命令策略与任务体大小)。
+func (s *CronService) AddDisabled(agentID, cronExpr, taskType string, payload json.RawMessage, timeout int) (*CronRule, error) {
+	no := false
+	return s.add(agentID, cronExpr, taskType, payload, timeout, &no)
+}
+
+func (s *CronService) add(agentID, cronExpr, taskType string, payload json.RawMessage, timeout int, enabled *bool) (*CronRule, error) {
+	// 修前直接把 CronRule 当请求体发——那时它还没有 enabled 字段,所以没出事;补上字段之后零值 false 就是「显式禁用」
 	var created CronRule
-	if err := s.c.post("/api/crons", rule, &created); err != nil {
+	if err := s.c.post("/api/crons", cronAddRequest{CronExpr: cronExpr, TaskType: taskType, AgentID: agentID, Payload: payload, Timeout: timeout, Enabled: enabled}, &created); err != nil {
 		return nil, err
 	}
 	return &created, nil
 }
 
-// Delete 删除定时规则。
+// Enable 启用定时规则(POST /api/crons/{id}/enable,2026-12-27 第四十批加的端点)。规则不存在时错误里带 Relay 的原因。
+func (s *CronService) Enable(ruleID string) error { return s.setEnabled(ruleID, true) }
+
+// Disable 禁用定时规则(POST /api/crons/{id}/disable):规则留在库里、不再排程。
+func (s *CronService) Disable(ruleID string) error { return s.setEnabled(ruleID, false) }
+
+func (s *CronService) setEnabled(ruleID string, enabled bool) error {
+	path := "/api/crons/" + url.PathEscape(ruleID) + "/disable"
+	if enabled {
+		path = "/api/crons/" + url.PathEscape(ruleID) + "/enable"
+	}
+	return s.c.post(path, nil, nil)
+}
+
+// CronDeleteResult 删除定时规则的应答。规则攒下的、还没投递的任务会一并作废,CancelledPending 是作废的条数
+// (已经投递出去与已经结束的不动——那些是规则还在的时候开始的)。
+type CronDeleteResult struct {
+	ID               string `json:"id"`
+	Deleted          bool   `json:"deleted"`
+	CancelledPending int    `json:"cancelled_pending"`
+}
+
+// Delete 删除定时规则(只要错误;行为不变)。
 func (s *CronService) Delete(ruleID string) error {
 	return s.c.delete("/api/crons/" + url.PathEscape(ruleID))
+}
+
+// DeleteWithResult 删除定时规则,连同应答(作废了几条排队任务在里面)。
+func (s *CronService) DeleteWithResult(ruleID string) (*CronDeleteResult, error) {
+	var res CronDeleteResult
+	if err := s.c.deleteJSON("/api/crons/"+url.PathEscape(ruleID), &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 // === Secret 管理 ===
