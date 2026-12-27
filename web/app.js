@@ -1202,16 +1202,60 @@
     if (off < (state.auditTotal || 0)) window.__loadAudit(off);
   };
 
-  // SIEM 导出(新窗口下载 JSON Lines;format 可改 cef/syslog)
-  window.__exportAudit = function () {
+  // SIEM 导出:走 fetch 再落盘(第五轮第三十六批——此前走 window.open:看不到 X-Audit-Truncated、被截断了没人知道,
+  // Relay 回 400 / 503 时新标签页里只有一串 JSON,一次只给默认的 1000 条,文件名取自地址、没有扩展名)。
+  // export 认 event / agent_id 过滤(第三十四批起;此前被忽略)。审计文件是旧的在前,截断时留下的是最早的那些——提示里说清楚。
+  var EXPORT_LIMIT = 20000; // 与 Relay 的导出上限(/api/audit/export 的 limit 上限)一致
+  function setAuditNote(html) {
+    var note = document.getElementById("audit-note");
+    if (note) note.innerHTML = html;
+  }
+  // relayErrorText 取 Relay 用 errMap 给的原因(4xx / 5xx 的 JSON 应答);取不到给空串
+  async function relayErrorText(r) {
+    try {
+      var j = await r.json();
+      return j && j.error ? String(j.error) : "";
+    } catch (e) {
+      return "";
+    }
+  }
+  // exportFileName 从 Content-Disposition 取文件名(只留安全字符);没有就用 fallback
+  function exportFileName(disposition, fallback) {
+    var m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition || "");
+    return m ? m[1].trim().replace(/[^\w.\-]/g, "_") : fallback;
+  }
+  window.__exportAudit = async function () {
     var since = (document.getElementById("audit-since") || {}).value || "24h";
     var ev = (document.getElementById("audit-event") || {}).value || "";
     var agent = (document.getElementById("audit-agent") || {}).value || "";
-    var url = api("/api/audit/export?format=json&since=" + encodeURIComponent(since));
-    if (ev) url += "&event=" + encodeURIComponent(ev); // export 认 event / agent_id 过滤(第三十四批起;此前被忽略)
-    if (agent) url += "&agent_id=" + encodeURIComponent(agent);
-    // 凭证由同源 cookie 携带
-    window.open(url, "_blank");
+    var q = "/api/audit/export?format=json&since=" + encodeURIComponent(since) + "&limit=" + EXPORT_LIMIT;
+    if (ev) q += "&event=" + encodeURIComponent(ev);
+    if (agent) q += "&agent_id=" + encodeURIComponent(agent);
+    setAuditNote('<span style="color:#d29922">⏳ 导出中…</span>');
+    try {
+      // 凭证:apiFetch 自动带 Authorization / 同源 cookie
+      var r = await apiFetch(q);
+      if (!r.ok) {
+        setAuditNote('<span style="color:#f85149">' + esc("导出失败 HTTP " + r.status + ": " + await relayErrorText(r)) + "</span>");
+        return;
+      }
+      var truncated = r.headers.get("X-Audit-Truncated") === "1";
+      var blob = await r.blob();
+      var name = exportFileName(r.headers.get("Content-Disposition"), "audit-" + since + ".ndjson");
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 60000); // 下载开始之前这个地址要活着
+      setAuditNote(truncated
+        ? '<span style="color:#d29922">⚠ 这个范围里的记录超过 ' + EXPORT_LIMIT + " 条,文件里是最早的 " + EXPORT_LIMIT + " 条;更新的记录请缩小时间范围,或按事件 / Agent 筛选后再导(" + esc(name) + ")</span>"
+        : '<span style="color:#3fb950">✓ 已导出 ' + esc(name) + "</span>");
+    } catch (e) {
+      setAuditNote('<span style="color:#f85149">' + esc("导出失败: " + (e && e.message ? e.message : e)) + "</span>");
+    }
   };
 
   // --- 分页条渲染(hist/audit 共用) ---

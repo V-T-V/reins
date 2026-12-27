@@ -94,6 +94,8 @@ func (r *Relay) handleAuditExport(w http.ResponseWriter, req *http.Request) {
 	if truncated {
 		w.Header().Set("X-Audit-Truncated", "1")
 	}
+	// 文件名给下载方用(浏览器另存、curl -J、控制台的「SIEM 导出」都读它;头要在写正文之前设)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+auditExportFileName(format, time.Now())+`"`)
 
 	// 按 format 输出
 	switch format {
@@ -115,6 +117,19 @@ func (r *Relay) handleAuditExport(w http.ResponseWriter, req *http.Request) {
 			w.Write([]byte("\n"))
 		}
 	}
+}
+
+// auditExportFileName 导出文件名:audit-<YYYYMMDD-HHMMSS>.<ext>(json → ndjson、cef → cef、syslog → log)。
+// 只用 ASCII——头里的文件名不能直接放非 ASCII(要放得走 RFC 5987 的 filename*,没必要)。
+func auditExportFileName(format string, now time.Time) string {
+	ext := "ndjson"
+	switch format {
+	case "cef":
+		ext = "cef"
+	case "syslog":
+		ext = "log"
+	}
+	return "audit-" + now.Format("20060102-150405") + "." + ext
 }
 
 // exportAuditEntries 顺序读审计文件,按条件过滤(时间下界 / 事件 / Agent / 租户),最多给 limit 条;

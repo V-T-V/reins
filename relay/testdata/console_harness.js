@@ -31,6 +31,10 @@ const SVG = (m) => "<svg onload=" + m + "()>";
 const records = [];      // 每次 innerHTML 赋值
 const violations = [];
 const calls = [];        // fetch 调用
+const clicks = [];       // 元素上的 click()(SIEM 导出用隐藏 <a download> 落盘——第五轮第三十六批)
+const opens = [];        // window.open 调用
+const objectURLs = [];   // URL.createObjectURL 发出去的 blob
+const revokedURLs = [];  // URL.revokeObjectURL
 const sources = [];      // EventSource 实例
 let phase = "startup";
 const setPhase = (p) => { phase = p; };
@@ -71,7 +75,7 @@ function makeEl(tag, id) {
     querySelector(sel) { return findAll(el, sel)[0] || null; },
     querySelectorAll(sel) { return findAll(el, sel); },
     addEventListener(type, fn) { (el._listeners[type] = el._listeners[type] || []).push(fn); },
-    focus() {}, click() {},
+    focus() {}, click() { clicks.push({ phase, tag: el.tagName, href: el.href, download: el.download }); },
   };
   Object.defineProperty(el, "id", {
     get() { return el._id; },
@@ -146,7 +150,9 @@ function fakeFetch(url, opts) {
   const data = typeof h === "function" ? h(u, opts) : h;
   const status = data && data.__status ? data.__status : 200;
   const ok = status >= 200 && status < 300;
-  return Promise.resolve({ ok, status, json: async () => (ok ? data : data || {}), text: async () => JSON.stringify(data || {}) });
+  // headers / blob:SIEM 导出走 fetch(第五轮第三十六批)——路由数据里用 __headers 给应答头
+  return Promise.resolve({ ok, status, json: async () => (ok ? data : data || {}), text: async () => JSON.stringify(data || {}),
+    headers: { get: (k) => (data && data.__headers && data.__headers[k]) || null }, blob: async () => ({ __blob: true }) });
 }
 let lastXHR = null;
 class FakeXMLHttpRequest {
@@ -187,7 +193,11 @@ const sandbox = {
   alert(msg) { calls.push({ phase, alert: String(msg) }); },
   prompt() { return null; },
   confirm() { return true; },
-  open() {},
+  open(url) { opens.push({ phase, url: String(url) }); },
+  URL: {
+    createObjectURL(b) { objectURLs.push(b); return "blob:mock-" + objectURLs.length; },
+    revokeObjectURL(u) { revokedURLs.push(u); },
+  },
 };
 sandbox.window = sandbox;
 sandbox.document = {
@@ -526,6 +536,48 @@ async function main() {
   await flush();
   if (!byId("audit-note").innerHTML.includes("&lt;img")) {
     violations.push({ phase, rule: "harness", detail: "截断提示里的 total 没有按文本转义: " + byId("audit-note").innerHTML.slice(0, 120) });
+  }
+
+  // ---- SIEM 导出(第五轮第三十六批):走 fetch 再落盘;被截断要有提示;Relay 回 4xx / 5xx 要把原因显示出来;不用 window.open ----
+  setPhase("audit-export");
+  byId("audit-since").value = "0s";
+  byId("audit-event").value = "task_blocked";
+  byId("audit-agent").value = "agent-x";
+  routes.set("/api/audit/export", { __headers: { "X-Audit-Truncated": "1", "Content-Disposition": 'attachment; filename="audit-20261227-073000.ndjson"' } });
+  guard("__exportAudit(截断)", () => sandbox.__exportAudit());
+  await flush();
+  {
+    const req = calls.filter((c) => c.phase === "audit-export" && c.key.startsWith("/api/audit/export")).pop();
+    if (!req) violations.push({ phase, rule: "harness", detail: "导出没有走 fetch(还在用 window.open?)" });
+    else if (!/[?&]limit=20000(&|$)/.test(req.key) || !/[?&]since=0s(&|$)/.test(req.key) || !/[?&]event=task_blocked(&|$)/.test(req.key) || !/[?&]agent_id=agent-x(&|$)/.test(req.key)) {
+      violations.push({ phase, rule: "harness", detail: "导出请求的参数不对(应带 limit=20000 与三个筛选条件): " + req.key });
+    }
+    const click = clicks.filter((c) => c.phase === "audit-export").pop();
+    if (!click || click.tag !== "A" || !/^blob:/.test(click.href) || click.download !== "audit-20261227-073000.ndjson") {
+      violations.push({ phase, rule: "harness", detail: "没有用 Relay 给的文件名落盘(隐藏 <a download>): " + JSON.stringify(click) });
+    }
+    const note = byId("audit-note").innerHTML;
+    if (!note.includes("超过 20000 条")) violations.push({ phase, rule: "harness", detail: "导出被截断时没有提示: " + JSON.stringify(note).slice(0, 120) });
+  }
+  if (opens.some((o) => o.phase === "audit-export")) violations.push({ phase, rule: "harness", detail: "导出还在用 window.open(看不到截断头、出错时新标签页里只有 JSON)" });
+  const before400 = clicks.length;
+  routes.set("/api/audit/export", { __status: 400, error: "since 不认识 " + TAG("boomExportErr") + ":写成 30m / 24h / 7d" });
+  guard("__exportAudit(400)", () => sandbox.__exportAudit());
+  await flush();
+  {
+    const note = byId("audit-note").innerHTML;
+    if (!note.includes("导出失败 HTTP 400") || !note.includes("&lt;img")) {
+      violations.push({ phase, rule: "harness", detail: "导出失败时要显示 Relay 给的原因(按文本转义): " + JSON.stringify(note).slice(0, 160) });
+    }
+    if (clicks.length !== before400) violations.push({ phase, rule: "harness", detail: "导出失败时不该落盘" });
+  }
+  routes.set("/api/audit/export", { __headers: { "Content-Disposition": 'attachment; filename="audit-20261227-073101.ndjson"' } });
+  guard("__exportAudit(正常)", () => sandbox.__exportAudit());
+  await flush();
+  {
+    const note = byId("audit-note").innerHTML;
+    if (!note.includes("已导出") || note.includes("超过")) violations.push({ phase, rule: "harness", detail: "导出成功时应提示已导出、不带截断: " + JSON.stringify(note).slice(0, 120) });
+    if (clicks.length !== before400 + 1) violations.push({ phase, rule: "harness", detail: "导出成功时应落盘一次,实际新增 " + (clicks.length - before400) + " 次" });
   }
 
   // ---- SSE 断线重连:新连接必须带着全部监听器 ----
