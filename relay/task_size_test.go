@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -454,7 +455,9 @@ func TestOversizedFrameFromAnOldAgentIsExplainedInTheLog(t *testing.T) {
 	tp := h2Dial(t, srv, isoAdmin, agent, nil)
 	isoWaitOnline(t, r, agent, true)
 
-	var logs bytes.Buffer
+	// 日志落点要带锁:Relay 的别的协程(这条连接的 serveAgent、后台的调度 / 回收)也在往里写,测试协程同时在读。
+	// 修前这里是裸的 bytes.Buffer——PR 的 CI 开着 -race,当场报数据竞争;Windows 上不开 -race 的门禁看不见。
+	var logs b41LogSink
 	prev := log.Writer()
 	log.SetOutput(&logs)
 	defer log.SetOutput(prev)
@@ -475,6 +478,24 @@ func TestOversizedFrameFromAnOldAgentIsExplainedInTheLog(t *testing.T) {
 		t.Errorf("超过读上限时应当再说一行:是哪回事、该怎么办。得到: %q", b41TailOf(got, 400))
 	}
 	isoWaitOnline(t, r, agent, false)
+}
+
+// b41LogSink 可并发写的日志落点(log 的输出端会被好几条协程同时写;读它的内容要与写互斥)。
+type b41LogSink struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *b41LogSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *b41LogSink) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
 }
 
 // b41TailOf 字符串末尾最多 n 字节。
