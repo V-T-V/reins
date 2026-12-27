@@ -2,6 +2,65 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-27 控制台「下载文件」：从上线起就没成功过——GET 打在只认 POST 的路由上，下载被浏览器取消、页面还写「下载已启动」（测试 1314 → 1315）
+
+第五轮第三十七批，接第三十六批。控制台「任务执行」页底部「大文件传输」里的「从 Agent 下载」：
+
+- 路由 `/api/transfer/download` 从 J2（`bc3e200`）起注册的就是 `POST /api/transfer/download`——GET 一律 405。
+- 控制台的按钮从首版（`73ddbbd`，内嵌 Web UI）起发的是 GET：先是没写 method 的 `fetch()`；Q3（`ee9bae5`，v4.8.0 起）为了不把大文件读进内存，改成隐藏的 `<a download>`——还是 GET。
+- 结果：点「下载」，浏览器里出现一个被取消的下载（Chromium 里 `failure = canceled`，没有文件），页面 2 秒后写「✓ 下载已启动（浏览器原生下载管理器）」。Relay 拒绝（Agent 不在线、路径策略、凭证丢了）与顺利下载在页面上长得一模一样。
+- 没被发现的原因：控制台的下载没进过任何真机验证；夹具（`console_harness.js`）的阶段里有「上传」没有「下载」；Relay 侧的下载用例都是 POST，没人问页面上那个按钮发的什么。
+
+真机复现（修前 = 4a1a4a6，与主线相同；修后 = 工作树；Windows；两边各起一个真实 Relay + 真实 Agent（前台模式）+ 无头 Chromium，选中 Agent、填路径、点「下载」，用 `page.on("download")` 把文件真的下下来）：
+
+- 文本文件：修后下到的 32 字节与 Agent 上的文件逐字节相同，文件名 `hello-1.txt`（取自 Relay 的 `Content-Disposition`），页面写「✓ 下载已交给浏览器」；修前下载项 `canceled`、没有文件，页面写「✓ 下载已启动」。
+- 3 MB 随机文件：修后 sha256 与源文件相同；修前同样 `canceled`。
+- 路径不在 Agent 的允许根目录里：修后不落盘，页面红字「下载失败: agent 拒绝: 路径策略拒绝: 路径 … 不在任何允许根目录内([…\workspace …])」；修前照样 `canceled` + 「下载已启动」。
+- 清掉同源 cookie 再点：修后不落盘，页面「下载失败: 无效的鉴权 token」；修前照样 `canceled` + 「下载已启动」。
+- 审计：修后 `file_download` 两条（文本 + 3 MB）；修前 0 条（405 在鉴权之前就回了）。
+- 两边页面脚本错误都是 0；状态行的截图逐张看过。
+
+### 修复（控制台三份副本的 `app.js`；Relay 的代码没动）
+
+- `__downloadFile` 改成**隐藏表单 POST 到隐藏 iframe**：`<form method="post" action="/api/transfer/download?…">`、`target` 指向一个 `display:none` 的 iframe（`#xfer-dl-frame`，第一次下载时创建、之后复用）。
+  - 为什么是表单：这个路由只认 POST；凭证走同源 cookie（`reins_token`），`Authorization` 头设不了；浏览器原生流式落盘，不把文件读进内存（保住 Q3 的初衷）；文件名取 Relay 的 `Content-Disposition`。
+  - 为什么是 iframe：Relay 拒绝时回的是 JSON——能在 iframe 里显示的应答才会触发 `load`；真正的附件下载不会让 iframe 导航。`load` 里读 `contentDocument.body.innerText`，把 Relay 的 `error`（转义）写进 `#xfer-progress`；不是 JSON（网关的 HTML 错误页）就给前 200 字。
+  - 被拒之后定时器不再把提示翻成成功；顺利时 2 秒后只说「已交给浏览器（进度与保存位置看浏览器的下载管理器）」——不说「已启动」，更不说「成功」。
+  - 表单 `submit()` 之后立刻拿掉不影响下载（真机试过：立刻拿掉 / 不拿掉 / 100ms 后拿掉，三种都下到了完整文件）。
+- 路由不放开 GET：新增 `TestTransferDownloadRejectsGET`（GET / HEAD → 405 + `Allow: POST`；POST 进得到处理函数）。能从 Agent 往管理员机器上拉文件的下载，不做成一个链接就能触发的 GET。
+
+### 验证
+
+- 控制台夹具（`relay/testdata/console_harness.js`）多一个「下载」阶段：提交的是 `method=post` 的表单、地址 / 路径 / `transfer_id` 对、指向 `#xfer-dl-frame`；不点隐藏 `<a>`；Relay 拒绝（JSON）时提示里有「下载失败」和 Relay 给的原因（转义后原样出现）、之后定时器不翻成成功；非 JSON 应答也要显示；顺利时定时器之后是「已交给浏览器」。桩 DOM 补了 `submit()` / `removeChild()` / `contentDocument`。**修前的 `app.js` 上红**（`b37-console-red.txt`，四条：没提交表单、点了隐藏 `<a>`、提示是「下载已启动」、两次下载零次表单）；修后绿。
+- 新增 1 个测试函数（relay 449 → 450，测试文件 79 → 80），全仓 1314 → 1315。`TestTransferDownloadRejectsGET` 是契约钉子——Relay 这一批没改，修前修后都绿；红在夹具。
+- 变异体 12 个全部被杀：控制台「表单用 GET」「不指向隐藏 iframe」「不提交表单」「被拒不记状态」「失败原因不转义」「被拒之后定时器照样写成功」「改点隐藏 `<a>`」「地址不带 transfer_id」「iframe 不登记 id」「iframe 载入了应答也不报」「不显示 Relay 给的原因、写死一句」（三份副本一起改）；Relay「下载路由也认 GET」（被新用例杀）。
+- 真机端到端（`D:/Temp/reins-r3/tools/e2e-b37.mjs`；修前 = 4a1a4a6）：11 项全过、0 项红、2 条记录（「弹出来的 alert」与「页面脚本错误」各一条）——上面五行各成断言。
+- 本批 13 条用例（新 1 + 控制台 2 + 既有的下载用例 10）连跑 30 遍全绿（13 × 30 = 390）。
+- 门禁：Windows 全量测试 1302 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）。Linux 原生测试与竞态检测没在本地跑（WSL 仍卡着），以 PR 的 CI 为准。
+
+### 行为变更
+
+- 没有 API 变化。控制台「下载」从 GET 改成 POST（同源 cookie 带凭证），不再写「下载已启动」这种没根据的话。
+
+### 边界（如实）
+
+- 页面只能说「已交给浏览器」：进度、保存位置、成没成，页面看不到（浏览器原生下载管理器的事）。
+- 新控制台对旧 Relay 照样能用（Relay 这一批没改）。
+- 只在无头 Chromium 里量过；Firefox / Safari 的「表单 POST 到 iframe」与 `<a download>` 拿到 405 时的表现没量。
+- Agent 掉线的情形在页面里造不出来（列表里没了这个 Agent，按钮只会弹「请先选择 Agent」）；Relay 侧「不在线 → 404」有包内用例。
+- 上传按钮（XHR POST）这一批没在真机上过。
+- 文件名取自 Relay 的 `Content-Disposition`（`filepath.Base(path)` 原样放进引号里）；非 ASCII 文件名靠浏览器自己解，没单独验。
+
+### 顺带：做这一批的验证时自己撞到的几件事
+
+- ★**动手前写下的「浏览器把 Method Not Allowed 存成目标文件」是错的。**真机量到的是 Chromium 把这个下载取消（`failure = canceled`，把 `<a>` 留在 DOM 里也一样）。注释、用例说明、夹具提示都按量到的改了。没量之前别写结论。
+- ★**首版其实更诚实。**`fetch()`（GET）拿到 405，应答不是 JSON、`resp.json()` 抛错，页面显示「错误: …」；Q3 为了不占内存换成 `<a download>`，从此点下去什么都看不出来。改调用方式时要确认请求本身（method / 鉴权 / 应答怎么读）没变。
+- **Agent 前台模式只允许 `[exe 目录\workspace, exe 目录]` 里的路径**：第一次真机把文件放在别的目录，两边都被路径策略拒绝——「拒绝的原因能显示出来」倒是先看到了。
+- **「Agent 掉线」那一步走不通**：列表里没了这个 Agent，`selected` 被清空，点「下载」只弹 alert，两边都到不了 Relay，证不了任何东西 → 去掉。
+- **截图里状态行在首屏以下**：先把 `#xfer-progress` 滚进视口再截。
+- **工具的小坑**：Bash 工具的 heredoc 会吃掉反斜杠（JS 正则里的 `\(`、路径里的 `\\` 到了文件里只剩一个）——要留反斜杠的脚本用编辑器写；多行的 `node -e` 会静默不执行——写成脚本文件。
+- **门禁被自己的启动命令挡了一下**：启动命令里带了工作树路径，`stopgate` 把启动器自己数成了「另一个门禁」→ 启动命令里不要带工作树路径。
+
 ## [未发布] — 2026-12-27 控制台的「SIEM 导出」：看不到截断、出错只有一串 JSON、默认只给 1000 条、没有文件名（测试 1313 → 1314）
 
 第五轮第三十六批，接第三十五批。控制台「审计日志」页的「SIEM 导出」走的是 `window.open("/api/audit/export?format=json&since=…")`：
