@@ -818,6 +818,9 @@ paths:
             X-Audit-Truncated:
               schema: { type: string, enum: ["1"] }
               description: 导出被 limit 截断(没截断时不带这个头)
+            Content-Disposition:
+              schema: { type: string }
+              description: 'attachment; filename="audit-<YYYYMMDD-HHMMSS>.<ndjson|cef|log>"(下载方用它当文件名)'
         "400": { description: "format / since / limit 写错(应答里说明怎么写)" }
         "503": { description: 审计未启用 }
 
