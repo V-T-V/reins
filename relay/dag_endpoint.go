@@ -160,6 +160,10 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		if !r.requireTaskTypeRole(w, id, n.Type) {
 			return
 		}
+		if nsize, tooBig := payloadTooLarge(n.Type, n.Payload); tooBig {
+			r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: n.Type, Payload: n.Payload, AgentID: n.AgentID}, nsize, "编排 "+body.Name+"/"+n.ID)
+			return
+		}
 		if err := r.policy.CheckCommandPayload(n.Type, n.Payload); err != nil {
 			log.Printf("[policy] DAG 节点被拦截 name=%s node=%s type=%s: %v", body.Name, n.ID, n.Type, err)
 			metrics.Inc("blocked")

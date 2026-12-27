@@ -261,6 +261,11 @@ type TaskResult struct {
 	Data     json.RawMessage `json:"data,omitempty"` // 结构化结果（截图 base64、元素坐标等）
 	Duration int             `json:"duration_ms"`
 	Error    string          `json:"error,omitempty"`
+	// 2026-12-27 第五轮第四十一批:stdout / stderr 因超过上限被截断(保留开头部分,末尾有一行说明);
+	// 放不下整帧的结构化数据(data)被放弃时也置位。StdoutBytes / StderrBytes 是截断前的完整字节数——只在被截时带。
+	Truncated   bool  `json:"truncated,omitempty"`
+	StdoutBytes int64 `json:"stdout_bytes,omitempty"`
+	StderrBytes int64 `json:"stderr_bytes,omitempty"`
 }
 
 // TaskProgress 长任务的流式进度。

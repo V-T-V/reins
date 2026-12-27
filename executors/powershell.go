@@ -72,20 +72,29 @@ func (e *PowerShellExecutor) Exec(ctx context.Context, payload []byte, progress 
 	if policy == "" {
 		policy = "Bypass"
 	}
-	stdout, stderr, err := e.execInline(ctx, policy, command, progress)
-	return exitResult(ctx, stdout, stderr, err)
+	// 采集封顶(2026-12-27 第五轮第四十一批):进程打印多少,结果里的 stdout / stderr 各最多留 maxCaptureBytes,
+	// 截断了在末尾说明、在字段里记完整长度——整帧超过 Relay 读上限的结果会让 Relay 断开这条 Agent 连接。
+	drops := captureDrops{}
+	stdout, stderr, err := e.execInline(ctx, policy, command, progress, &drops)
+	result := exitResult(ctx, stdout, stderr, err)
+	applyTruncation(&result, drops)
+	return result
 }
 
-// execInline 选调用方式并执行;交回去的 stderr 一律是纯文本。
-func (e *PowerShellExecutor) execInline(ctx context.Context, policy, command string, progress ProgressFunc) (stdout, stderr string, err error) {
+// execInline 选调用方式并执行;交回去的 stderr 一律是纯文本。drops 记采集时丢掉了多少字节(nil = 不记)。
+func (e *PowerShellExecutor) execInline(ctx context.Context, policy, command string, progress ProgressFunc, drops *captureDrops) (stdout, stderr string, err error) {
 	if hasTopLevelExitWord(command) {
-		return e.execLegacy(ctx, policy, command, progress)
+		return e.execLegacyDropping(ctx, policy, command, progress, drops)
 	}
 	nonce := e.nonceFunc()()
-	stdout, stderr, err = e.run(ctx, e.stdinCommand(ctx, policy, nonce), command, progress)
+	stdout, stderr, err = e.run(ctx, e.stdinCommand(ctx, policy, nonce), command, progress, drops)
 	if wrapperUnsupported(stdout, err, nonce) {
 		// 包装脚本没跑起来(受约束语言模式):用户脚本一个字都没执行,按老方式再来一遍。
-		return e.execLegacy(ctx, policy, command, progress)
+		// 上一次的 stdout 只有那个标记,不算截断。
+		if drops != nil {
+			*drops = captureDrops{}
+		}
+		return e.execLegacyDropping(ctx, policy, command, progress, drops)
 	}
 	return stdout, addSyntaxHints(stderr), err
 }
@@ -93,16 +102,20 @@ func (e *PowerShellExecutor) execInline(ctx context.Context, policy, command str
 // execLegacy 此前的调用方式:「UTF-8 前缀 + 用户脚本」整体 -EncodedCommand。stderr 上的 CLIXML 在这里解掉
 // (没报错时 5.1 也会写一条进度记录,解码时一并丢掉)。
 func (e *PowerShellExecutor) execLegacy(ctx context.Context, policy, command string, progress ProgressFunc) (stdout, stderr string, err error) {
+	return e.execLegacyDropping(ctx, policy, command, progress, nil)
+}
+
+func (e *PowerShellExecutor) execLegacyDropping(ctx context.Context, policy, command string, progress ProgressFunc, drops *captureDrops) (stdout, stderr string, err error) {
 	fullCmd := psOutputEncodingPrefix + command
 	encoded := encodePowerShellCommand(fullCmd)
 	cmd := exec.CommandContext(ctx, "powershell", psCommonArgs(policy, "-EncodedCommand", encoded)...)
-	stdout, stderr, err = e.run(ctx, cmd, "", progress)
+	stdout, stderr, err = e.run(ctx, cmd, "", progress, drops)
 	return stdout, clixml.Filter(stderr), err
 }
 
 // run 起进程、接好三条流、放进 Job 对象跑完。stdin 非空时经管道送进去;stdout 接旁路(收到的字节
-// 分块经 progress 外送,结果里的字节不变)。
-func (e *PowerShellExecutor) run(ctx context.Context, cmd *exec.Cmd, stdin string, progress ProgressFunc) (stdout, stderr string, err error) {
+// 分块经 progress 外送,结果里的字节不变——只是超过 maxCaptureBytes 的部分不留在结果里,见 capped.go)。
+func (e *PowerShellExecutor) run(ctx context.Context, cmd *exec.Cmd, stdin string, progress ProgressFunc, drops *captureDrops) (stdout, stderr string, err error) {
 	setProcAttr(cmd) // P1-A1:进程组,防孙进程孤儿
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -110,13 +123,17 @@ func (e *PowerShellExecutor) run(ctx context.Context, cmd *exec.Cmd, stdin strin
 	if len(e.extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), e.extraEnv...)
 	}
-	var out, errb bytes.Buffer
-	tee := newStdoutTee(&out, progress)
+	var out bytes.Buffer
+	errb := newCappedBuffer(maxCaptureBytes)
+	tee := newStdoutTeeKeeping(&out, progress, maxCaptureBytes)
 	defer tee.Close() // 残片送完之后才把结果交回去
 	cmd.Stdout = tee
-	cmd.Stderr = &errb
+	cmd.Stderr = errb
 
 	err = runManaged(ctx, cmd)
+	if drops != nil {
+		drops.stdout, drops.stderr = tee.Dropped(), errb.Dropped()
+	}
 	return out.String(), errb.String(), err
 }
 

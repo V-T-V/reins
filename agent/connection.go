@@ -23,6 +23,10 @@ import (
 // 进程级变量，在 Run 启动时设置。
 var agentBizID string
 
+// agentReadLimit Agent 读 Relay 一帧的上限(控制连接与数据连接共用,与 Relay 那头相同)。超过的帧读不完,
+// Agent 断开这条连接——Relay 的入口按它给任务体留了余量(relay/tasksize.go:任务体上限 16 MiB)。
+const agentReadLimit = 32 << 20
+
 // currentAgent 进程级 Agent 实例(update 任务 download 模式取 token/mTLS 凭证用)。
 var currentAgent *Agent
 
@@ -159,6 +163,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		} else {
 			log.Printf("[agent] 连接 %s 断开: %v", chosen, err)
 		}
+		// 超过读上限的那一帧读不完,连接只能断(2026-12-27 第五轮第四十一批)。新版 Relay 不会发这么大的帧
+		// (任务体在入口就拒,见 relay/tasksize.go);走到了这里多半是旧版 Relay 把超大的任务直接发了过来——
+		// 日志得说清是哪回事、该怎么办,光一行「read limited at 33554433 bytes」看不出来。
+		if strings.Contains(err.Error(), "message too big") || websocket.CloseStatus(err) == websocket.StatusMessageTooBig {
+			log.Printf("[agent] Relay 发来的帧超过读上限 %d MiB:多半是旧版 Relay 把超大的任务直接发了过来(这条任务没有执行)"+
+				"——把 Relay 升级到带大小上限的版本", agentReadLimit>>20)
+		}
 		// S1:full jitter 退避,防 thundering herd
 		reconnectsTotal.Add(1) // P2-10:重连计数(含首次连接失败的重试)
 		jittered := time.Duration(rng.Int63n(int64(backoff)))/10*9 + backoff/10
@@ -241,7 +252,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		return err
 	}
 	defer c.CloseNow()
-	c.SetReadLimit(32 << 20) // 32MiB，支持大截图
+	c.SetReadLimit(agentReadLimit)
 
 	wc := newWSConn(c)
 	log.Printf("[agent] 已连接到 Relay %s", relay)
@@ -633,6 +644,13 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 
 // sendResult 把结果经队列发送，并补发队列中积压的结果。
 func (a *Agent) sendResult(parent context.Context, wc *wsConn, result proto.TaskResult) {
+	// 发送前的最后一道大小闸(2026-12-27 第五轮第四十一批,见 resultlimit.go):序列化后超过单帧上限的先缩小——
+	// 超了的那一帧读不完,Relay 会断开这条 Agent 连接,结果丢了、任务被重投。
+	if fitted, changed := fitResult(result); changed {
+		log.Printf("[agent] 结果 %s 超过单帧上限 %d MiB,已缩小(truncated=%v stdout_bytes=%d stderr_bytes=%d)",
+			result.TaskID, maxResultFrame>>20, fitted.Truncated, fitted.StdoutBytes, fitted.StderrBytes)
+		result = fitted
+	}
 	// 构造 Envelope 入队
 	env, err := proto.NewEnvelope(proto.TypeTaskResult, a.cfg.AgentID, "relay", result)
 	if err != nil {

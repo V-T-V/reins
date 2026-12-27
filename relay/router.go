@@ -297,6 +297,10 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 	if !r.requireTaskTypeRole(w, id, body.Type) {
 		return
 	}
+	if n, tooBig := payloadTooLarge(body.Type, body.Payload); tooBig {
+		r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: body.Type, Payload: body.Payload}, n, "同步批量 tag="+body.Tag)
+		return
+	}
 	// P1-1 修复（致命安全洞）：批量下发必须经过命令策略校验，否则可绕过 S4 下发 Format-Volume
 	if err := r.policy.CheckCommandPayload(body.Type, body.Payload); err != nil {
 		log.Printf("[policy] 批量任务被拦截 tag=%s type=%s: %v", body.Tag, body.Type, err)
@@ -680,6 +684,12 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 	if !r.requireTaskTypeRole(w, id, task.Type) {
 		return
 	}
+	// 单帧上限(2026-12-27 第五轮第四十一批,见 tasksize.go):超大的任务在落盘 / 排队之前就拒掉——
+	// 排了也投不出去,投出去 Agent 那头会断连接
+	if n, tooBig := taskTooLarge(task); tooBig {
+		r.rejectOversizedPayload(w, id, task, n, "单发")
+		return
+	}
 	// task_id 由调用方指定,已存在的 ID 一律 409:此前 SaveTask 无条件覆盖——用他人任务的
 	// task_id 提交一次,对方记录就划进了自己租户,随后能读到原任务的结果。
 	if r.store != nil {
@@ -869,6 +879,13 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 					task.TaskID, existing.Tenant, connTenant)
 				return false, fmt.Errorf("任务 %s 归属租户与目标连接不符", task.TaskID)
 			}
+			// 单帧上限兜底(2026-12-27 第五轮第四十一批,见 tasksize.go):闸之前排进存储的超大任务在这里转 failed,
+			// 不发帧——发出去 Agent 那头会断连接,没 ACK、reaper 回退重投、再断,直到投递次数用完。
+			// 留 dispatchSlackBytes 的余量:入口只按类型 + 载荷量过,别把入口收下的任务在这里判成过大
+			if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
+				r.failOversizedTask(task, len(env.Payload))
+				return false, fmt.Errorf("%w: %s(%d 字节),已转 failed", errTaskTooLarge, task.TaskID, len(env.Payload))
+			}
 			// E2/W1:maxAttempts 兜底,防 poison task 无限重投
 			if existing.Attempt >= MaxTaskAttempts {
 				log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
@@ -900,6 +917,10 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 		// 在途 +1 要在帧写出去**之前**:Agent 拒收 / 回结果可以快到赶在下发的收尾之前——
 		// 先减后加的话,减的那一下被钳在 0,任务结束了在途却还多 1。
 		r.agents.IncInFlight(task.AgentID) // H2
+	}
+	// 不经持久化的超大任务(没地方记失败):同样不发帧
+	if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
+		return false, fmt.Errorf("%w: %s(%d 字节)", errTaskTooLarge, task.TaskID, len(env.Payload))
 	}
 
 	// 用独立 ctx(不绑请求生命周期,因 Agent 可能慢)
@@ -1406,9 +1427,19 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var rule CronRule
-	raw, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(req.Body, cronBodyLimit+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
+		return
+	}
+	// 请求体超上限:413 并说清上限(2026-12-27 第五轮第四十一批)。修前读满 1 MiB 就截断,接着按「JSON 解析失败」
+	// 回 400——调用方照着「请求体解析失败」改不出来。
+	if len(raw) > cronBodyLimit {
+		log.Printf("[cron] 拒绝超大请求体: %d 字节 > 上限 %d 字节", len(raw), cronBodyLimit)
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "task_oversized", Operator: id.auditLabel(), Detail: fmt.Sprintf("定时规则请求体:%d 字节,上限 %d MiB", len(raw), cronBodyLimit>>20), Tenant: id.Tenant})
+		}
+		writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("请求体过大:超过 %d MiB(定时规则连载荷一起的上限;大脚本请走文件传输,在 Agent 上落地后再执行)", cronBodyLimit>>20)))
 		return
 	}
 	if err := json.Unmarshal(raw, &rule); err != nil {
@@ -1590,6 +1621,11 @@ func (r *Relay) handleSetCronEnabled(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if !r.requireTaskTypeRole(w, id, rule.TaskType) {
+			return
+		}
+		// 单帧上限与新建规则同一道(规则可能是闸之前建下的;见 tasksize.go)
+		if n, tooBig := payloadTooLarge(rule.TaskType, rule.Payload); tooBig {
+			r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: rule.TaskType, Payload: rule.Payload, AgentID: rule.AgentID}, n, "定时规则 "+ruleID)
 			return
 		}
 		if err := r.policy.CheckCommandPayload(rule.TaskType, rule.Payload); err != nil {

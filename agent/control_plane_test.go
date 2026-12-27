@@ -104,6 +104,7 @@ type scriptedRelay struct {
 	registered chan string
 	inbox      chan proto.Envelope
 	send       chan []byte
+	readLimit  int64 // 主连接的读上限;0 = 1 MiB。考结果大小的用例要放到与真 Relay 一样(32 MiB,relay/server.go)
 
 	mu   sync.Mutex
 	conn *websocket.Conn
@@ -123,7 +124,11 @@ func newScriptedRelay(t *testing.T) *scriptedRelay {
 			return
 		}
 		defer c.CloseNow()
-		c.SetReadLimit(1 << 20)
+		limit := sr.readLimit
+		if limit == 0 {
+			limit = 1 << 20
+		}
+		c.SetReadLimit(limit)
 		sr.mu.Lock()
 		sr.conn = c
 		sr.mu.Unlock()

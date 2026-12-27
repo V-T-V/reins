@@ -102,15 +102,19 @@ func (e *ScriptExecutor) Exec(ctx context.Context, payload []byte, progress Prog
 	setProcAttr(cmd) // P1-A1:进程组,防孙进程孤儿
 
 	// 强制 UTF-8（仅 ps1 有效，bat 忽略）
-	// stdout 接旁路:收到的字节分块经 progress 外送(step=proto.StepStdout),结果里的字节不变
-	var stdout, stderr bytes.Buffer
-	tee := newStdoutTee(&stdout, progress)
+	// stdout 接旁路:收到的字节分块经 progress 外送(step=proto.StepStdout),结果里的字节不变——
+	// 只是超过 maxCaptureBytes 的部分不留在结果里(采集封顶,2026-12-27 第五轮第四十一批,见 capped.go)
+	var stdout bytes.Buffer
+	stderr := newCappedBuffer(maxCaptureBytes)
+	tee := newStdoutTeeKeeping(&stdout, progress, maxCaptureBytes)
 	defer tee.Close() // 残片送完之后才把结果交回去
 	cmd.Stdout = tee
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 
 	err = runManaged(ctx, cmd)
 	_ = filepath.Base(tmpPath) // tmpPath 仅用于日志
-	return exitResult(ctx, stdout.String(), stderr.String(), err)
+	result := exitResult(ctx, stdout.String(), stderr.String(), err)
+	applyTruncation(&result, captureDrops{stdout: tee.Dropped(), stderr: stderr.Dropped()})
+	return result
 }

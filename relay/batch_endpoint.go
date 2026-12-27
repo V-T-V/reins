@@ -169,6 +169,10 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 	if !r.requireTaskTypeRole(w, id, body.Type) {
 		return
 	}
+	if n, tooBig := payloadTooLarge(body.Type, body.Payload); tooBig {
+		r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: body.Type, Payload: body.Payload}, n, "异步批量 tag="+body.Tag)
+		return
+	}
 	// 策略校验(与 handleBatchTask 同款,批量是策略绕过的高危面)
 	if err := r.policy.CheckCommandPayload(body.Type, body.Payload); err != nil {
 		log.Printf("[policy] 异步批次被拦截 tag=%s type=%s: %v", body.Tag, body.Type, err)
