@@ -40,7 +40,11 @@ type Metrics struct {
 	DownloadBytes    int64 // 累计下载字节(发给 Console 的)
 	UploadFailures   int64 // 上传失败次数(Agent 校验失败/中断)
 	DownloadFailures int64 // 下载失败次数(ctx 超时/连接断)
-	StartedAt        time.Time
+	// 第五轮第四十三批:webhook 告警(往一个地址发一次算一次;修前发没发出去都没有数)
+	WebhookSent    int64 // 发成功次数
+	WebhookFailed  int64 // 没发成功次数(连不上、超时、HTTP ≥ 400、钉钉 / 企业微信 errcode ≠ 0)
+	WebhookDropped int64 // 队列满了丢掉的告警条数
+	StartedAt      time.Time
 }
 
 var metrics = &Metrics{StartedAt: time.Now()}
@@ -68,6 +72,12 @@ func (m *Metrics) Inc(field string) {
 		atomic.AddInt64(&m.AuditDropped, 1)
 	case "reaped":
 		atomic.AddInt64(&m.TasksReaped, 1)
+	case "webhook_sent":
+		atomic.AddInt64(&m.WebhookSent, 1)
+	case "webhook_failed":
+		atomic.AddInt64(&m.WebhookFailed, 1)
+	case "webhook_dropped":
+		atomic.AddInt64(&m.WebhookDropped, 1)
 	}
 }
 
@@ -112,6 +122,9 @@ func (m *Metrics) Snapshot() map[string]any {
 		"xfer_download_bytes":    atomic.LoadInt64(&m.DownloadBytes),
 		"xfer_upload_failures":   atomic.LoadInt64(&m.UploadFailures),
 		"xfer_download_failures": atomic.LoadInt64(&m.DownloadFailures),
+		"webhook_sent_total":     atomic.LoadInt64(&m.WebhookSent),
+		"webhook_failed_total":   atomic.LoadInt64(&m.WebhookFailed),
+		"webhook_dropped_total":  atomic.LoadInt64(&m.WebhookDropped),
 		"uptime_seconds":         int(time.Since(m.StartedAt).Seconds()),
 		"goroutines":             runtime.NumGoroutine(),
 	}
@@ -209,6 +222,10 @@ func (r *Relay) handlePromMetrics(w http.ResponseWriter, req *http.Request) {
 	writeProm("reins_tasks_acked_total", "收到 ACK 数", "counter", toInt64(snap["tasks_acked"]))
 	writeProm("reins_tasks_nacked_total", "收到 NACK 数", "counter", toInt64(snap["tasks_nacked"]))
 	writeProm("reins_audit_dropped_total", "审计丢弃数", "counter", toInt64(snap["audit_dropped"]))
+	// 第五轮第四十三批:webhook 告警
+	writeProm("reins_webhook_sent_total", "webhook 发成功次数(按地址计)", "counter", toInt64(snap["webhook_sent_total"]))
+	writeProm("reins_webhook_failed_total", "webhook 没发成功次数(按地址计)", "counter", toInt64(snap["webhook_failed_total"]))
+	writeProm("reins_webhook_dropped_total", "队列满了丢掉的告警条数", "counter", toInt64(snap["webhook_dropped_total"]))
 	fmt.Fprintf(w, "# HELP reins_task_duration_ms 任务执行耗时分布\n# TYPE reins_task_duration_ms histogram\n")
 	for i, b := range durationBoundaries {
 		fmt.Fprintf(w, "reins_task_duration_ms_bucket{le=\"%d\"} %d\n", b, atomic.LoadInt64(&metrics.taskDurBuckets[i]))

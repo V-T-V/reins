@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1398-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1416-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -227,7 +227,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | **Secret 管理** | 凭据 TTL+一次性,不落 audit |
 | **Session 录屏** | asciinema v2,可回放 |
 | **可观测性** | slog + Prometheus + pprof;Agent 本地 `127.0.0.1:7781/metrics`(xfer 计数/会话/重连/uptime) |
-| **Webhook 告警** | Slack/钉钉/企业微信;5 事件(任务失败/Agent 离线/策略拦截/电源操作/证书撤销),`-webhooks` flag 或 `REINS_WEBHOOKS` |
+| **Webhook 告警** | Slack / 钉钉 / 企业微信(每项可带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带按主机名认;其余地址发通用 JSON);5 事件(任务失败〔带退出码与 stderr 末尾〕/ Agent 离线〔带主机名〕/ 策略拦截 / 电源操作 / 证书撤销),`-webhooks` flag 或 `REINS_WEBHOOKS`;每个地址一条队列,钉钉 / 企业微信每 3 秒至多一条;发成功 / 失败 / 丢弃有三个计数 |
 | **水平扩展** | 没有实现(`TaskStore` 接口已留,目前只有 bbolt);单 Relay + Agent 的备用 Relay 列表(`relay_urls`,各 Relay 状态不共享) |
 | **智能调度** | `GET /api/scheduler/best` 按 CPU*0.4+内存*0.3+在途任务*10 选最低载 Agent;CPU/内存取 monitor 采样回流(2 分钟 TTL,过期按无数据处理) |
 | **AI Agent SDK** | `client.New()` → 45+ 方法 + 流式执行 |
@@ -341,7 +341,7 @@ Relay 配置优先级:**命令行 flag > 环境变量 > 默认值**。
 | `-tls-key` | `REINS_RELAY_TLS_KEY` | — | Relay TLS 私钥文件 |
 | `-external-url` | `REINS_EXTERNAL_URL` | — | 外部访问地址(经反代/TLS 终端时用),如 `https://host/rmm` |
 | `-policy-allow` | `REINS_POLICY_ALLOW` | (黑名单模式) | 命令白名单(逗号分隔正则);非空则 allow-only |
-| `-webhooks` | `REINS_WEBHOOKS` | — | Webhook 告警地址(逗号分隔) |
+| `-webhooks` | `REINS_WEBHOOKS` | — | Webhook 告警地址(逗号分隔;每项可带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带按主机名认;写坏的启动时点名并忽略) |
 
 配置校验(`Config.Validate()`):`addr` 不能为空;mTLS 模式必须配证书;token 长度建议 ≥8。
 
@@ -678,12 +678,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 446 |
-| 代码行 | 44,000+(非测试 .go,`wc -l`,2026-12-27 实测) |
+| Go 文件 | 448 |
+| 代码行 | 44,400+(非测试 .go,`wc -l`,2026-12-27 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1398(`^func Test` 全仓口径,2026-12-27) |
+| 测试用例 | 1416(`^func Test` 全仓口径,2026-12-28) |
 | 基准测试 | 37 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
@@ -695,6 +695,7 @@ info, _ := c.Sysinfo("agent-1")
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
 - **大小上限是写死的常量,不是配置项**:任务体序列化后超过 16 MiB 的,所有入口都回 413,不排队;Agent 的结果里 stdout、stderr 各最多留开头 8 MiB,带 `truncated` / `stdout_bytes` / `stderr_bytes` 与末尾一行说明,结果帧不超过 24 MiB(放不进一帧的结构化数据会放弃、任务结果改成失败并说明原因);定时规则的请求体上限 1 MiB。大脚本、大文件请走文件传输,落到 Agent 上再执行。升级之前的 Agent / Relay 遇到超大帧还是会断连接——两端都要升级。
 - **Secret 是「存」,不是「注入」**:`POST /api/secrets` 把值存在 Relay 内存里、给一个 `sec_…` 的 ref(默认 1 小时过期,不给 `one_time:false` 就是一次性)。任务 payload 里的 `secret_ref` 没有任何环节会替换——Relay、Agent 都不做这一步,存进去的凭据只能用 `GET /api/secrets/{ref}` 显式取。脚本库(`POST /api/scripts`)同理是「存」不是「沙箱」:名字要在哪个平台上都建得出来(不含 Windows 设备名、冒号、结尾的点或空格、控制字符——否则 400),单个脚本上限 8 MiB、Secret 的请求体上限 64 KiB(超过 413)。
+- **Webhook 告警是尽力而为**:`-webhooks` / `REINS_WEBHOOKS` 的每一项可以带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带前缀按主机名认(`hooks.slack.com` / `oapi.dingtalk.com` / `qyapi.weixin.qq.com`),其余地址发通用 JSON。没发成功(HTTP ≥ 400、连不上、钉钉 / 企业微信 errcode ≠ 0)记进 `webhook_failed_total`(`/api/metrics` 与 `/metrics` 都有),每个地址每分钟至多一条 WARN;不重试。每个地址一条队列(1024 条,满了丢最旧);钉钉 / 企业微信地址每 3 秒至多一条——积压的告警晚到,不丢。请求没有签名,也没有「Agent 恢复上线」事件。任务失败告警带退出码与 stderr 的末尾 500 字节——任务输出里别放敏感信息。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
 - **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。
 

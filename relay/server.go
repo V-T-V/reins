@@ -809,6 +809,8 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 	var agentID string
 	cleanup := func() {
 		if agentID != "" {
+			// 第五轮第四十三批:主机名要在注销之前取(注销之后注册表里就没有它了);修前离线通知里写死了空串
+			hostname := r.agents.Hostname(agentID)
 			if r.agents.Unregister(agentID, wc) {
 				r.backlog.forget(agentID)
 				r.console.Broadcast(Event{
@@ -818,7 +820,7 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 				})
 				log.Printf("[agent] %s 离线", agentID)
 				// F11:webhook 告警(Agent 离线)
-				notifyAgentOffline(agentID, "")
+				notifyAgentOffline(agentID, hostname)
 			}
 		}
 		// P1-#5 修复:Agent 断线时关闭所有传输通道,
@@ -1210,9 +1212,9 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 	}
 	// 异步批次里的任务:把结局记回批次进度(批次按执行结果计数,不按投递;2026-12-26 第五轮第三十一批)
 	r.noteBatchOutcome(res.TaskID, res.Success, taskFailureDetail(res))
-	// F11:webhook 告警(任务失败)
+	// F11:webhook 告警(任务失败;带退出码与 stderr 的末尾——第五轮第四十三批)
 	if !res.Success {
-		notifyTaskFailed(agentID, res.TaskID, res.Error)
+		notifyTaskFailed(agentID, res.TaskID, res)
 	}
 	r.console.Broadcast(Event{
 		Kind:    proto.TypeTaskResult,

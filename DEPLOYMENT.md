@@ -310,11 +310,18 @@ scrape_configs:
 ### Webhook 告警
 
 ```bash
-# flag(优先)或环境变量,二选一
-reins-relay -webhooks "https://hooks.slack.com/xxx,https://oapi.dingtalk.com/yyy"
+# flag(优先)或环境变量,二选一;每一项可以带格式前缀 slack= / dingtalk= / wecom= / json=
+reins-relay -webhooks "https://hooks.slack.com/xxx,dingtalk=https://oapi.dingtalk.com/robot/send?access_token=yyy,http://ops.example.com/hook"
 export REINS_WEBHOOKS="https://hooks.slack.com/xxx"
-# 自动触发:任务失败/Agent离线/策略拦截(单任务/批量/DAG)/电源操作/证书撤销
+# 自动触发:任务失败(带 exit_code 与 stderr 末尾 500 字节)/Agent 离线(带主机名)/策略拦截(单任务/批量/DAG)/电源操作/证书撤销
 ```
+
+- 不带前缀的地址按主机名认:`hooks.slack.com` → Slack、`oapi.dingtalk.com` → 钉钉、`qyapi.weixin.qq.com` → 企业微信;其余地址发通用 JSON(`source` / `event` / `timestamp` / `data`)。
+- Slack / 钉钉 / 企业微信收到的是一行文字:`[reins] 事件名 k=v … (时间)`——钉钉 / 企业微信机器人的「关键词」安全设置填 `reins`。
+- 启动时逐条校验地址:写坏的在 WARN 里点名并忽略;日志里只写主机名与地址指纹(三家的地址里都带着 token,不进日志)。
+- 发不出去看得见:HTTP ≥ 400、连不上 / 超时、钉钉 / 企业微信回 200 但 `errcode ≠ 0` 都算失败——`/api/metrics` 与 `/metrics` 里有 `webhook_sent_total` / `webhook_failed_total` / `webhook_dropped_total`,每个地址每分钟至多一条 WARN。不重试。
+- 每个地址一条队列(1024 条,满了丢最旧的);钉钉 / 企业微信每个机器人每分钟 20 条,同一个地址两次发送间隔不足 3 秒会等一等——积压的告警晚到,不丢。
+- 请求没有签名,接收端无法验证它来自这台 Relay;也没有「Agent 恢复上线」事件。任务失败告警带 stderr 的末尾(最多 500 字节)。
 
 ### 健康检查
 

@@ -31,6 +31,8 @@ type Config struct {
 	PolicyAllow string
 	// F11 webhook 告警(逗号分隔 URL)。触发:task_failed/agent_offline/policy_blocked/
 	// power_executed/agent_revoked;flag 优先,空则回退 REINS_WEBHOOKS 环境变量。
+	// 2026-12-27 第五轮第四十三批:每一项可以带格式前缀 slack= / dingtalk= / wecom= / json=,不带按主机名认
+	// (hooks.slack.com / oapi.dingtalk.com / qyapi.weixin.qq.com),认不出的发通用 JSON;写坏的地址启动时点名并忽略。
 	Webhooks string
 }
 
@@ -53,7 +55,7 @@ func parseFlags() Config {
 	// P1-6:命令策略白名单(黑名单 best-effort 可绕,白名单 allow-only 收紧)
 	flag.StringVar(&c.PolicyAllow, "policy-allow", getEnv("REINS_POLICY_ALLOW", ""), "命令白名单(逗号分隔正则;非空则 allow-only:须命中白名单且不碰黑名单)")
 	// F11:webhook 告警(空则回退 REINS_WEBHOOKS 环境变量)
-	flag.StringVar(&c.Webhooks, "webhooks", getEnv("REINS_WEBHOOKS", ""), "webhook 告警 URL(逗号分隔;触发 task_failed/agent_offline/policy_blocked/power_executed/agent_revoked)")
+	flag.StringVar(&c.Webhooks, "webhooks", getEnv("REINS_WEBHOOKS", ""), "webhook 告警 URL(逗号分隔;每项可带 slack= / dingtalk= / wecom= / json= 前缀,不带按主机名认;触发 task_failed/agent_offline/policy_blocked/power_executed/agent_revoked)")
 	flag.Parse()
 	return c
 }

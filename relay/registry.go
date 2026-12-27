@@ -108,6 +108,17 @@ func (r *Registry) Unregister(agentID string, conn *wsConn) bool {
 	return true
 }
 
+// Hostname Agent 注册上来的主机名;不在线返回空串(2026-12-27 第五轮第四十三批:离线通知里要带它——
+// 得在 Unregister 之前取,注销之后注册表里就没有了)。
+func (r *Registry) Hostname(agentID string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if e, ok := r.agents[agentID]; ok {
+		return e.info.Hostname
+	}
+	return ""
+}
+
 // --- Phase2 数据面连接池 ---
 
 // BindDataConn 绑定一条数据面连接(Agent 主连接须在线)。index 仅诊断。
