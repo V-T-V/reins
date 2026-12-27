@@ -2,6 +2,63 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-27 控制台的「SIEM 导出」：看不到截断、出错只有一串 JSON、默认只给 1000 条、没有文件名（测试 1313 → 1314）
+
+第五轮第三十六批，接第三十五批。控制台「审计日志」页的「SIEM 导出」走的是 `window.open("/api/audit/export?format=json&since=…")`：
+
+- 不带 `limit`，一次只拿到默认的 1000 条；第三十四批给导出加了 `X-Audit-Truncated`，可新标签页里没人读这个头——窗口里超过 1000 条时拿到的就是最早的 1000 条，没有任何提示。
+- Relay 回 400 / 503（参数写错、审计没启用）时，新标签页里只有一串 JSON（`{"error":"since 不认识 …"}`），审计页上什么都不显示。
+- Relay 没给文件名，浏览器拿地址的最后一段当文件名——一个没有扩展名的 `export`。
+
+真机复现（修前 = ab1b017，与主线相同；修后 = 工作树；Windows；真实 Relay + 无头 Chromium，在各自的「审计日志」页选「全部」后点「SIEM 导出」，把文件真的下下来数行数）：
+
+- 30 条：两边都下到 30 行；文件名修前是 `export`，修后是 `audit-<YYYYMMDD-HHMMSS>.ndjson`；修前页面上没有提示，修后有「✓ 已导出 audit-….ndjson」。
+- 20050 条：修前下到 **1000 行**、页面上没有任何提示；修后下到 **20000 行**（上限），页面上提示「这个范围里的记录超过 20000 条,文件里是最早的 20000 条;更新的记录请缩小时间范围,或按事件 / Agent 筛选后再导(文件名)」。
+- `since` 写成 `7x`：修前弹出一个新标签页、里面是 `{"error":"since 不认识 \"7x\":…"}`、审计页没有提示；修后不落盘、不弹页，审计页上红字「导出失败 HTTP 400: since 不认识 "7x":写成 30m / 24h / 7d 这样的时长,或毫秒时间戳;0s = 不限」。
+
+### 修复（`relay/audit_siem.go` + 控制台三份副本的 `app.js`）
+
+- **Relay**：导出应答带 `Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHMMSS>.<ext>"`（json → `.ndjson`、cef → `.cef`、syslog → `.log`；只用 ASCII；`auditExportFileName`）。浏览器另存、`curl -J`、别的下载方都读它。头在写正文之前设，参数错（400）时不带。
+- **控制台**：`__exportAudit` 改成 `apiFetch` 取 → blob → 隐藏的 `<a download>` 落盘：
+  - 带 `limit=20000`（与 Relay 的导出上限一致）。
+  - 读 `X-Audit-Truncated`：截断时在筛选栏下面（第三十五批加的 `#audit-note`）给黄色提示，说清「文件里是最早的 20000 条、更新的请缩小时间范围或筛选后再导」；成功时给绿色「✓ 已导出 <文件名>」。
+  - Relay 回 4xx / 5xx：不落盘，红色提示「导出失败 HTTP <状态码>: <Relay 给的原因>」（原因经 `esc` 转义）；应答不是 JSON 时只显示状态码。
+  - 文件名从 `Content-Disposition` 取（只留安全字符），没有这个头（新控制台对着旧 Relay）时退回 `audit-<since>.ndjson`。
+  - 导出中显示「⏳ 导出中…」；blob 地址 60 秒后释放。
+- `deploy/openapi.yaml`：`/api/audit/export` 的 200 应答多一个 `Content-Disposition` 头。
+
+### 验证
+
+- 新增 1 个测试函数（relay 448 → 449，测试文件 78 → 79），全仓 1313 → 1314。
+  - `TestAuditExportContentDisposition`（`relay/audit_export_name_test.go`，只用修前代码上就有的东西）：json / cef / syslog 三种格式的文件名与扩展名；截断的导出也带；`format=xml`（400）不带。**修前红**（`b36-red1.txt`）。
+  - 控制台夹具（`relay/testdata/console_harness.js`）多一个「导出」阶段：断言请求带 `limit=20000` 与 since / event / agent_id；隐藏链接的地址是 `blob:`、`download` 是 Relay 给的文件名；截断时提示里有「超过 20000 条」；成功时提示「已导出」且只点一次；400 时提示里有「导出失败 HTTP 400」与转义后的原因、不落盘；全程不调 `window.open`。**修前的 `app.js` 上红**（`b36-console-red.txt`，七条）；修后绿。夹具的桩 DOM 多了 `click()` / `remove()`、`headers.get` / `blob()`、`URL.createObjectURL` / `revokeObjectURL`。
+- 变异体 11 个全部被杀：Relay「不带 Content-Disposition」「cef 的扩展名写成 log」「文件名不带时刻」；控制台「只要 1000 条」「不看截断头」「失败时不显示原因」「失败原因不转义」「不用 Relay 给的文件名」「不触发落盘」「400 也当成功」「没截断也说截断」（三份副本一起改）。
+- 真机端到端（`D:/Temp/reins-r3/tools/e2e-b36.mjs`；修前 = ab1b017；真实 Relay + 无头 Chromium；两边审计文件各 20050 条；`page.on("download")` 真的把文件下下来）：11 项全过、0 项红、2 条记录——上面三组数共 9 条断言（修后 6 + 修前 3），外加窄屏（820 × 620）下截断提示折成三行（63 px 高）、右边在视口内、下沿不压表头、页面没有横向溢出（两边都没有）；页面脚本错误两边都是 0。截图（1280 × 900 下的三种提示、窄屏）逐张看过。
+- 本批 5 条用例（新 1 + 控制台 2 + 既有的导出用例 2）连跑 30 遍全绿（5 条 × 30 = 150）。
+- 门禁：Windows 全量测试 1301 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）。Linux 原生测试与竞态检测没在本地跑（WSL 仍卡着），以 PR 的 CI 为准。
+
+### 行为变更
+
+- `GET /api/audit/export` 的 200 应答多一个 `Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHMMSS>.<ext>"`。`curl` / 脚本照旧读正文；按地址最后一段起名的下载方现在会拿到带时间戳的文件名（`curl -O` 仍用地址里的名字）。
+- 控制台「SIEM 导出」不再开新标签页：在原页面里下载，一次最多 20000 条（此前 1000），截断 / 失败都在页面上提示。
+
+### 边界（如实）
+
+- 导出是文件顺序、旧的在前，截断时留下的是**最早**的 20000 条——「一段一段接着导」仍要靠调用方拿上一批最后一条的 `ts` 当 `since`；控制台不自动接着导，只提示。
+- 新控制台对着旧 Relay：拿得到正文与 `X-Audit-Truncated`（第三十四批起），但没有 `Content-Disposition`，文件名退回 `audit-<since>.ndjson`；旧控制台对新 Relay 没有变化（仍是新标签页下载，文件名来自新的头）。
+- 导出的文件先整个读进浏览器内存再落盘（最多 20000 条；本机 20050 条种子记录的审计文件是 2.3 MB，真实记录带详情会更长）；更多的要分次导。
+- 失败原因取自 Relay 的 JSON 应答（`error` 字段）；应答不是 JSON（网关的错误页）时只显示状态码。
+- reins-mcp（TS）没动；它不走这个页面。
+- 留所有者（此前列的没动）：截断时 `total` 不是实数、查询仍整读审计文件（改前就是这样）。
+
+### 顺带：做这一批的验证时自己撞到的几件事
+
+- ★**加了应答头，要顺着查每个调用方拿不拿得到。**第三十四批给导出加了 `X-Audit-Truncated`，可控制台上唯一的调用方走 `window.open`——响应头对新标签页不可见，这个头页面上从来没读到过。给「会被浏览器直接打开」的端点加头时，页面上那个入口要一起改。
+- ★**真机要下到文件才算数。**夹具里的桩 `click()` 只记一笔「点过了」；落不落盘、落几行、文件名是什么，只有真浏览器知道——修前的文件名是 `export`（地址的最后一段、没有扩展名）就是下下来才看到的。
+- **真机脚本三处小错**（都是脚本的问题，产品行为是对的）：先等表格里出现行、后才种数据（等 20 秒超时）；取证文件的路径多拼了一层目录；种子的序号两边共用一个计数器（修后那一边从 20050 起种，判定里写的 `t-0 … t-29` 对不上）。每处改完重跑。
+- **桩 DOM 少 `remove()`**：控制台落盘后用 `a.remove()` 把隐藏链接拿掉，夹具的桩元素没有这个方法——第一遍里有「`remove is not a function`」，给桩补上。
+- **变异体的锚点撞了 5 次**：`if (!r.ok) {` 这一行在 `app.js` 里出现 5 次，锚点改成三行。
+
 ## [未发布] — 2026-12-27 审计查询的上限：超过 20000 条时，最新的记录翻不到（测试 1308 → 1313）
 
 第五轮第三十五批。`GET /api/audit/query`（控制台「审计日志」页、reins-mcp 的 `reins_query_audit` / `reins_audit_tail` / `reins_verify_audit_chain` 都走它）有一条单次查询的上限 `auditQueryCap = 20000`。修前的扫描是从文件头开始、数到第 20000 条匹配就停——审计文件是旧的在前，留下的是**最早**的 20000 条；再按新的在前排序、分页。窗口里的记录一超过 20000 条，最新的那些就永远翻不到：应答里 `total` 就写 20000，没有任何「被截断」的标记。
