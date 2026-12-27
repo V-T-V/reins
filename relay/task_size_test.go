@@ -8,6 +8,8 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -201,9 +203,18 @@ func TestOversizedPayloadIsRejectedAtEveryEntryPoint(t *testing.T) {
 		})
 	}
 
-	// 脚本库运行:库里的大小两份脚本(上传本身的大小上限是另一批的事),运行大的那份 413
+	// 脚本库运行:库里的两份脚本。大的那份从第四十二批起传不上来了(上传有 8 MiB 的上限,回 413)——
+	// 直接写进脚本库目录,扮「上限之前就在库里」的旧文件;运行它的那一道闸照旧要拦。
 	for _, s := range []struct{ name, content string }{{"b41-small.ps1", "Write-Output ok"}, {"b41-big.ps1", b41BigPayload(17 << 20)["content"].(string)}} {
-		isoWantCode(t, isoRequest(t, srv, "POST", "/api/scripts", isoAdmin, map[string]any{"name": s.name, "content": s.content}), http.StatusCreated, "上传脚本 "+s.name)
+		res := isoRequest(t, srv, "POST", "/api/scripts", isoAdmin, map[string]any{"name": s.name, "content": s.content})
+		if len(s.content) > 8<<20 {
+			isoWantCode(t, res, http.StatusRequestEntityTooLarge, "上传超限的脚本 "+s.name)
+			if err := os.WriteFile(filepath.Join(scriptLib.dir, s.name), []byte(s.content), 0644); err != nil {
+				t.Fatalf("直接写进脚本库: %v", err)
+			}
+			continue
+		}
+		isoWantCode(t, res, http.StatusCreated, "上传脚本 "+s.name)
 	}
 	isoWantCode(t, isoRequest(t, srv, "POST", "/api/scripts/b41-small.ps1/run", isoAdmin, map[string]any{"agent_id": agent}), http.StatusAccepted, "运行库里的脚本(正常大小)")
 	isoWantCode(t, isoRequest(t, srv, "POST", "/api/scripts/b41-big.ps1/run", isoAdmin, map[string]any{"agent_id": agent}), http.StatusRequestEntityTooLarge, "运行库里的脚本(超大)")

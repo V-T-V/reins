@@ -196,6 +196,12 @@ func (c *Client) post(path string, body any, v any) error {
 
 // delete 发 DELETE 请求;Relay 拒绝 / 找不到时返回带原因的错误。
 func (c *Client) delete(path string) error {
+	return c.deleteJSON(path, nil)
+}
+
+// deleteJSON 与 delete 相同,只是不丢掉应答体:v 非空时解进 v
+// (2026-12-27 第五轮第四十二批:删定时规则的应答里带着「一并作废了几条排队任务」,只回 error 的话调用方拿不到)。
+func (c *Client) deleteJSON(path string, v any) error {
 	req, err := http.NewRequest("DELETE", c.baseURL+path, nil)
 	if err != nil {
 		return err
@@ -210,6 +216,9 @@ func (c *Client) delete(path string) error {
 	defer func() { drainBody(resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
 		return statusError("DELETE", path, resp)
+	}
+	if v != nil {
+		return json.NewDecoder(resp.Body).Decode(v)
 	}
 	return nil
 }

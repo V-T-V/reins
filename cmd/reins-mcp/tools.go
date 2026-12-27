@@ -1,4 +1,4 @@
-// Package main — MCP 工具注册表:curated 14 工具,逐个映射到 client SDK 导出方法。
+// Package main — MCP 工具注册表:curated 16 工具,逐个映射到 client SDK 导出方法。
 // inputSchema 用 JSON Schema(object)描述,由 AI 客户端自动生成参数表单。
 //
 // 参数先在这里校验(必填项、数值范围),不对就 isError 并说明是哪个参数,一个请求都不发给 Relay。
@@ -342,7 +342,7 @@ var registry = []mcpTool{
 	},
 	{
 		Name:        "reins_cron_delete",
-		Description: "删除定时任务规则。",
+		Description: "删除定时任务规则。它攒下的、还没投递的任务一并作废(应答里的 cancelled_pending 是作废的条数;已经投递出去的不动)。",
 		InputSchema: schema(map[string]any{
 			"rule_id": prop("规则 ID", "string", nil),
 		}, "rule_id"),
@@ -353,7 +353,46 @@ var registry = []mcpTool{
 			if err := decodeArgs(args, &a); err != nil {
 				return nil, err
 			}
-			return "ok", c.Cron().Delete(a.RuleID)
+			// 应答原样交给模型:deleted 与「一并作废了几条排队任务」(2026-12-27 第五轮第四十二批;修前只回一个 "ok")
+			return c.Cron().DeleteWithResult(a.RuleID)
+		},
+	},
+	{
+		Name:        "reins_cron_enable",
+		Description: "启用定时任务规则(建成时是禁用的、或被 reins_cron_disable 停掉的)。启用前 Relay 会再过一遍目标 Agent 归属、任务类型的角色、命令策略与任务体大小。",
+		InputSchema: schema(map[string]any{
+			"rule_id": prop("规则 ID(reins_cron_list 返回的 id)", "string", nil),
+		}, "rule_id"),
+		Handler: func(c *client.Client, args json.RawMessage) (any, error) {
+			var a struct {
+				RuleID string `json:"rule_id"`
+			}
+			if err := decodeArgs(args, &a); err != nil {
+				return nil, err
+			}
+			if err := c.Cron().Enable(a.RuleID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"rule_id": a.RuleID, "enabled": true}, nil
+		},
+	},
+	{
+		Name:        "reins_cron_disable",
+		Description: "禁用定时任务规则:规则留在库里、不再按时执行(之后可用 reins_cron_enable 再启用)。",
+		InputSchema: schema(map[string]any{
+			"rule_id": prop("规则 ID(reins_cron_list 返回的 id)", "string", nil),
+		}, "rule_id"),
+		Handler: func(c *client.Client, args json.RawMessage) (any, error) {
+			var a struct {
+				RuleID string `json:"rule_id"`
+			}
+			if err := decodeArgs(args, &a); err != nil {
+				return nil, err
+			}
+			if err := c.Cron().Disable(a.RuleID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"rule_id": a.RuleID, "enabled": false}, nil
 		},
 	},
 	{
