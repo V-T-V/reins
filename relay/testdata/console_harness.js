@@ -35,6 +35,7 @@ const clicks = [];       // 元素上的 click()(SIEM 导出用隐藏 <a downloa
 const opens = [];        // window.open 调用
 const objectURLs = [];   // URL.createObjectURL 发出去的 blob
 const revokedURLs = [];  // URL.revokeObjectURL
+const formSubmits = [];  // <form>.submit()(文件下载走隐藏表单 POST——第五轮第三十七批)
 const sources = [];      // EventSource 实例
 let phase = "startup";
 const setPhase = (p) => { phase = p; };
@@ -52,6 +53,7 @@ function makeEl(tag, id) {
     tagName: String(tag).toUpperCase(), _id: id || "", style: {}, dataset: {}, value: "", checked: false,
     disabled: false, files: [], children: [], parent: null, _html: "", _text: "", _listeners: {},
     colSpan: 1, scrollHeight: 0, scrollTop: 0, href: "", download: "",
+    method: "", action: "", target: "", name: "", contentDocument: null,
     classList: {
       add(...c) { c.forEach((x) => classes.add(x)); },
       remove(...c) { c.forEach((x) => classes.delete(x)); },
@@ -76,6 +78,8 @@ function makeEl(tag, id) {
     querySelectorAll(sel) { return findAll(el, sel); },
     addEventListener(type, fn) { (el._listeners[type] = el._listeners[type] || []).push(fn); },
     focus() {}, click() { clicks.push({ phase, tag: el.tagName, href: el.href, download: el.download }); },
+    submit() { formSubmits.push({ phase, method: el.method, action: el.action, target: el.target }); },
+    removeChild(c) { c.remove(); return c; }, // 真实浏览器有;桩里原先没有(第三十七批补——修前的下载代码用它拿掉隐藏链接)
   };
   Object.defineProperty(el, "id", {
     get() { return el._id; },
@@ -139,6 +143,8 @@ byId("result-stream").appendChild(placeholder);
 const timeouts = [];
 const intervals = [];
 function runTimeouts() { timeouts.splice(0).forEach((fn) => { try { fn(); } catch (e) { violations.push({ phase, rule: "exception", detail: String(e && e.stack || e) }); } }); }
+// 只跑从 mark 起攒下的定时器(某个阶段自己看的)
+function runTimeoutsFrom(mark) { timeouts.splice(mark).forEach((fn) => { try { fn(); } catch (e) { violations.push({ phase, rule: "exception", detail: String(e && e.stack || e) }); } }); }
 
 // ---- 网络桩 ----
 const routes = new Map();
@@ -444,6 +450,54 @@ async function main() {
     guard("上传成功响应", () => xhr.onload());
     xhr.responseText = "<not json";
     guard("上传成功但响应不是 JSON", () => xhr.onload());
+  }
+
+  // ---- 下载文件:Relay 的下载路由只认 POST,要走隐藏表单(第五轮第三十七批;此前 <a href> 发的是 GET → Relay 回 405、下载被取消) ----
+  setPhase("download");
+  byId("xfer-download-path").value = "C:\\tmp\\报表.pdf";
+  {
+    const submitsBefore = formSubmits.length, clicksBefore = clicks.length, timeoutsBefore = timeouts.length;
+    guard("__downloadFile", () => sandbox.__downloadFile());
+    const f = formSubmits[submitsBefore];
+    const frame = byId("xfer-dl-frame");
+    if (!f) violations.push({ phase, rule: "harness", detail: "下载没有提交表单(还在用 <a href> 发 GET?Relay 的下载路由只认 POST)" });
+    else {
+      const u = new URL(f.action, "http://relay.example");
+      if (f.method !== "post") violations.push({ phase, rule: "xfer-download-method", detail: "下载表单的 method 是 " + JSON.stringify(f.method) + "(应为 post)" });
+      if (u.pathname !== "/api/transfer/download" || u.searchParams.get("path") !== "C:\\tmp\\报表.pdf" || !/^xfer-\d+$/.test(u.searchParams.get("transfer_id") || ""))
+        violations.push({ phase, rule: "xfer-download-url", detail: "下载表单的地址不对: " + f.action });
+      if (!frame || f.target !== "xfer-dl-frame") violations.push({ phase, rule: "xfer-download-target", detail: "下载表单没有指向隐藏 iframe(xfer-dl-frame)" });
+    }
+    if (clicks.length !== clicksBefore) violations.push({ phase, rule: "xfer-download-get", detail: "下载点了隐藏 <a>(那是 GET,Relay 一律回 405、Chromium 把这个下载取消)" });
+    // Relay 拒绝:iframe 里载入 JSON 报错 → load → 这里显示原因(转义);之后定时器不能再翻成「已交给浏览器」
+    if (frame) {
+      frame.contentDocument = { body: { innerText: JSON.stringify({ error: "agent 拒绝: " + TAG("boomDlReason") }) } };
+      guard("下载被拒", () => (frame._listeners.load || []).forEach((fn) => fn()));
+      const refusedHtml = byId("xfer-progress").innerHTML;
+      if (!/下载失败/.test(refusedHtml)) violations.push({ phase, rule: "xfer-download-refused", detail: "Relay 拒绝时没有显示失败: " + refusedHtml });
+      // Relay 给的原因要原样出现(转义后的;没转义的那种由下面的属性级解析另外报):写死一句「被拒绝了」不算
+      if (!decodeEntities(refusedHtml).includes("agent 拒绝: " + TAG("boomDlReason"))) violations.push({ phase, rule: "xfer-download-reason", detail: "Relay 拒绝的原因没有出现在提示里: " + refusedHtml });
+      runTimeoutsFrom(timeoutsBefore);
+      if (/已交给浏览器/.test(byId("xfer-progress").innerHTML)) violations.push({ phase, rule: "xfer-download-flip", detail: "已经被拒,定时器又把提示翻成「已交给浏览器」" });
+      // 应答不是 JSON(网关的 HTML 错误页):也要显示(转义后的前 200 字),不翻成成功
+      frame.contentDocument = { body: { innerText: "<html>" + TAG("boomDlHtml") } };
+      guard("下载拿到非 JSON 应答", () => (frame._listeners.load || []).forEach((fn) => fn()));
+      const nonJsonHtml = byId("xfer-progress").innerHTML;
+      if (!/下载失败/.test(nonJsonHtml)) violations.push({ phase, rule: "xfer-download-nonjson", detail: "iframe 里不是 JSON 时没有显示失败: " + nonJsonHtml });
+      if (!decodeEntities(nonJsonHtml).includes(TAG("boomDlHtml"))) violations.push({ phase, rule: "xfer-download-nonjson-text", detail: "非 JSON 应答的文字没有(转义后)出现在提示里: " + nonJsonHtml });
+    }
+    // 顺利下载:iframe 不导航(只有刚插进页面时的 about:blank)→ 定时器之后给「已交给浏览器」
+    {
+      const t2 = timeouts.length;
+      byId("xfer-progress").innerHTML = "";
+      guard("__downloadFile 再次", () => sandbox.__downloadFile());
+      if (frame) guard("初始 about:blank 的 load", () => { frame.contentDocument = null; (frame._listeners.load || []).forEach((fn) => fn()); });
+      runTimeoutsFrom(t2);
+      const html = byId("xfer-progress").innerHTML;
+      if (!/已交给浏览器/.test(html)) violations.push({ phase, rule: "xfer-download-started", detail: "下载交给浏览器之后没有提示: " + html });
+      if (/下载失败/.test(html)) violations.push({ phase, rule: "xfer-download-blank", detail: "iframe 还是空白就报失败: " + html });
+      if (formSubmits.length !== submitsBefore + 2) violations.push({ phase, rule: "harness", detail: "两次下载应提交两次表单,实际 " + (formSubmits.length - submitsBefore) });
+    }
   }
 
   // ---- 批量分发进度 ----

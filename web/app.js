@@ -800,25 +800,56 @@
     xhr.send(file);
   };
 
-  // J3/B1：下载文件（用浏览器原生流式下载，不用 blob() 防 OOM）
+  // 下载文件。/api/transfer/download 只认 POST(路由从 J2 起就是这样;凭证走同源 cookie——表单设不了 Authorization 头),
+  // 所以用隐藏表单 POST 到隐藏 iframe:浏览器原生流式落盘(不走 blob,大文件不占内存),文件名取 Relay 的 Content-Disposition。
+  // 第五轮第三十七批——此前用 <a href>,发的是 GET:Relay 一律回 405,Chromium 把这个下载取消掉(下载栏里一条 canceled),
+  // 这里 2 秒后还写「下载已启动」;更早的 fetch() 没写 method,同样是 GET。控制台的下载从上线起就没成功过。
+  // Relay 拒绝时回的是 JSON:能在 iframe 里显示的应答才会触发 load → 把原因写在这里;真正的附件下载不会让 iframe 导航。
+  var xferDl = null; // 当前这一次下载的状态(被拒之后,定时器不再把提示翻成「已交给浏览器」)
   window.__downloadFile = function () {
     if (!state.selected) { alert("请先选择 Agent"); return; }
     var path = document.getElementById("xfer-download-path").value;
     if (!path) { alert("请填写路径"); return; }
     var transferID = "xfer-" + Date.now();
-    document.getElementById("xfer-progress").innerHTML = '<span style="color:#d29922">⏳ 下载中（浏览器原生流式下载）...</span>';
-    // B1 修复：用隐藏 <a> 让浏览器原生流式落盘，不用 blob() 全载内存
     var url = api("/api/transfer/download?agent_id=" + encodeURIComponent(state.selected) +
       "&path=" + encodeURIComponent(path) + "&transfer_id=" + transferID);
-    // 凭证由同源 cookie(reins_token)自动携带——<a> 下载与 SIEM 导出同此
-    var a = document.createElement("a");
-    a.href = url;
-    a.download = path.split("\\").pop().split("/").pop();
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    var el = document.getElementById("xfer-progress");
+    el.innerHTML = '<span style="color:#d29922">⏳ 下载中(已向 Relay 发出请求)...</span>';
+    var frame = document.getElementById("xfer-dl-frame");
+    if (!frame) {
+      frame = document.createElement("iframe");
+      frame.id = "xfer-dl-frame";
+      frame.name = "xfer-dl-frame";
+      frame.style.display = "none";
+      frame.addEventListener("load", function () {
+        var text = "";
+        try {
+          text = frame.contentDocument && frame.contentDocument.body ? String(frame.contentDocument.body.innerText || "") : "";
+        } catch (e) { text = ""; }
+        text = text.trim();
+        if (!text || !xferDl) return; // 刚插进页面时的 about:blank
+        xferDl.refused = true;
+        var j = safeParse(text);
+        var why = j && j.error ? String(j.error) : text.slice(0, 200); // 不是 JSON(网关的错误页):给前 200 字
+        el.innerHTML = '<span style="color:#f85149">下载失败: ' + esc(why) + "</span>";
+      });
+      document.body.appendChild(frame);
+    }
+    xferDl = { refused: false };
+    // 凭证由同源 cookie(reins_token)自动携带——表单 POST 设不了 Authorization 头
+    var form = document.createElement("form");
+    form.method = "post";
+    form.action = url;
+    form.target = frame.name;
+    document.body.appendChild(form);
+    form.submit();
+    form.remove();
+    var cur = xferDl;
     setTimeout(function () {
-      document.getElementById("xfer-progress").innerHTML = '<span style="color:#3fb950">✓ 下载已启动（浏览器原生下载管理器）</span>';
+      // iframe 没载入任何应答 = 浏览器在收文件。只能说「交给浏览器了」:进度、存到哪、成没成,这里都看不到。
+      if (!cur.refused) {
+        el.innerHTML = '<span style="color:#3fb950">✓ 下载已交给浏览器(进度与保存位置看浏览器的下载管理器)</span>';
+      }
     }, 2000);
   };
 
