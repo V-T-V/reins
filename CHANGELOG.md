@@ -2,6 +2,61 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-27 Secret 与脚本库的输入校验；定时规则的 Go SDK / MCP 补齐（测试 1380 → 1398）
+
+第五轮第四十二批，接第四十一批（PR #65）。这一批的来处是第四十一批做真机扫描时顺带量到的两个面——Secret 与脚本库——当时只记了没修；再加上第四十批留下的欠账：定时规则的启用 / 禁用在 REST 与 CLI 有了，Go SDK 与 Go 版 MCP 服务器一直只有 list / add / delete。先在真机上把两个面过一遍（修前 = 第四十一批合并之后的主线，真 Relay + 真 Agent + 真 `reins-mcp`），再照着量到的东西修。
+
+### 真机量到的（修前 = 第四十一批合并之后）
+
+1. **Secret 的一次性默认值跟着 ttl 翻转。** 只给 `ttl` 不给 `one_time`，凭据变成可重复读的（`one_time:false`）；显式写 `one_time:false` 又被改成一次性——想存一条可复用的凭据，读一次就没了。字段注释写的是「默认 true」，实际只有「不给 ttl」时才是。
+2. **ttl 给负数或溢出的数照样 201。** `ttl:-5` 存进去一条已经过期的；`ttl:1e18`（time.Duration 装不下）也 201，应答里的 `ttl` 是个负数（-6930898827）。调用方要等到取值 404 才发现。
+3. **请求体不设上限**：256 KiB 的凭据照收（整段读进内存再解析）。
+4. **应答里的话不实**：「凭据已存储，任务 payload 中用 secret_ref 引用」——可 Relay、Agent 没有任何一处会替换 `secret_ref`（照着做，任务原样执行、凭据纹丝不动）。包注释里还写着「Agent 执行前用短期 token 拉取 secret 值」，也没有这一步。
+5. **脚本库的名字只拦路径穿越。** `.`、单个空格、控制字符、`< > | ? * "` 都走到落盘那一步才出错——回 500（是 I/O 出错，不是参数不对）；Windows 设备名（`CON.ps1`、`aux.sh`、`COM1.bat`、`LPT9.ps1`）、冒号（`x.ps1:hidden`——NTFS 备用数据流：落盘后列表里多出一个 0 字节的 `x.ps1`，内容藏在流里）、结尾的点或空格（`a.ps1.` 落盘成 `a.ps1`，列表里是另一个名字）照单全收。带扩展名的设备名是从 Windows 11 起才放开的（Go 的 `internal/filepathlite` 里也是这么记的）：Server 2019 / 2022 上 `CON.ps1` 落不了盘。
+6. **脚本大小没有上限**：8 MiB + 1 字节的脚本 201（真拿去运行又在第四十一批的 16 MiB 闸上被拒）。
+7. **MCP 的定时规则只有 list / add / delete**；删除只回一个 `ok`，「攒下的排队任务一并作废了几条」模型拿不到；Go SDK 的 `CronRule` 只有六个字段（看不出规则是启用还是禁用、下次什么时候跑），没有启用 / 禁用的方法。
+
+### 修复
+
+- **Secret**（`relay/secrets.go`）：`one_time` 改成指针——不给就是一次性（与给不给 `ttl` 无关），显式 `false` 照办；`ttl` 为负、或超过 time.Duration 能表示的最大秒数（9223372036）回 400；请求体上限 64 KiB → 413；应答与包注释改实——说清怎么取值（`GET /api/secrets/{ref}`），不再说任务 payload 里可以用 `secret_ref`。
+- **脚本库**（`relay/scriptlib.go`）：名字校验加第三道——控制字符、Windows 文件名不允许的字符（`< > : " | ? *`）、结尾的点或空格、开头或结尾的空白、Windows 设备名（看第一个点或冒号之前的主干，不分大小写：`CON` / `PRN` / `AUX` / `NUL` / `COM1`~`COM9` / `LPT1`~`LPT9` / `CONIN$` / `CONOUT$`，上标数字也算）一律 400，上传、读、删、运行同一道。不是白名单：中文、空格、括号、多个点、不带扩展名的名字照常可用。脚本上限 8 MiB → 413（请求体先按上限截着读，不整段读进内存）。列表时某个条目的 `Info()` 拿不到信息（ReadDir 之后文件没了）就跳过——修前是 nil 解引用 panic，net/http 把这条连接掐掉、整个列表请求失败（这一条只在 Unix 上走得到：Windows 的 `DirEntry.Info()` 回的是读目录时拿到的那份信息，不会失败；Unix 上要再 stat 一次，文件没了才失败）。
+- **Go SDK**（`client/extended.go`）：`CronRule` 补 `enabled` / `created_at` / `last_run` / `next_run` / `tags` / `tenant`；新增 `AddDisabled`、`Enable`、`Disable`、`DeleteWithResult`（应答带 `cancelled_pending`）。`Add()` 的请求体改成单独的 `cronAddRequest`——此前直接把 `CronRule` 结构体当请求体发，补上 `enabled` 字段之后 bool 的零值 `false` 就是「显式 enabled:false」，Relay 会把每条新建的规则都建成禁用（这一条对着真 Relay 钉住）。
+- **Go 版 MCP**（`cmd/reins-mcp/tools.go`）：新增 `reins_cron_enable` / `reins_cron_disable`（14 → 16 个工具）；`reins_cron_delete` 的应答带上作废的排队任务条数。
+
+### 验证
+
+- 新增 18 个测试函数：relay 10（482 → 492）、client 3（53 → 56）、cmd/reins-mcp 5（23 → 28）；全仓 1380 → 1398。
+- **修前红**：relay 里只用既有接口的 6 条，原样放到修前的代码上跑——全红（一次性的默认值 / ttl 负数与溢出 / 请求体上限 / 应答里的话 / 脚本名 / 脚本大小）；另有 2 条对照（审计只记 ref 不记值、能用的名字照常可用）修前修后都是绿的。列表跳过 `Info()` 失败条目那一条用到新的 `scriptInfos`，只能在修后编译；修前的 panic 用一份临时用例对着修前代码的 `ListIn` 复现过。SDK / MCP 的新方法与工具在修前编译不过，修前的样子在真机对照里。
+- 变异体 45 个全部被杀：relay 24、client 13、reins-mcp 8。
+- **真机**：修前 50 项过、38 项红、11 条记录；修后 88 项全过、0 红、11 条记录（真 Relay + 真 Agent + 真 `reins-mcp` 走 stdio）。
+- 稳定性：relay 10 条、client 3 条、reins-mcp 5 条，各 × 30（共 18 条、540 遍）。
+- 门禁：Windows 全量 1382 PASS + 4 SKIP；gofmt、`go vet`、golangci-lint（在 Windows 上对着 LF 副本跑）；新用例另在本机跑了一遍 `-race`（有 MinGW gcc；上一批记过——本机的 `-race` 对「先后各一次、中间隔着一段时间」的访问经常不报，只能当加分项）。Linux 原生测试与竞态检测以 PR 的 CI 为准。
+
+### 行为变更
+
+- `POST /api/secrets`：只给 `ttl` 不给 `one_time` 的凭据现在是一次性的（此前可重复读）；显式 `one_time:false` 现在照办（此前被改成一次性）；`ttl` 为负或超过 9223372036 秒回 400（此前 201）；请求体超过 64 KiB 回 413；应答里的 `message` 改了（不再提 `secret_ref`）。
+- `POST /api/scripts`：名字含控制字符、Windows 设备名、`< > : " | ? *`、结尾的点或空格的回 400（此前 500 或照收）；脚本超过 8 MiB 回 413（此前 201）。读 / 删 / 运行这类名字也是 400。
+- Go SDK：`CronRule` 多六个字段；`Add()` 的请求体不再带 `"id":""`（Relay 把空的 id 当作没给、自己生成；SDK 仍然没有指定规则 ID 的入口，这一批没加）。
+- MCP：多两个工具（`reins_cron_enable` / `reins_cron_disable`）；`reins_cron_delete` 的应答从 `"ok"` 变成带 `deleted` 与 `cancelled_pending` 的对象。
+- `deploy/openapi.yaml`：`/api/secrets` 与 `/api/scripts` 的状态码改实（此前写的是 200，实际是 201）。
+
+### 边界（如实）
+
+- **`secret_ref` 没有做自动替换。** 这一批只把文档与应答改成实话；要不要在 Relay 或 Agent 做「按 ref 取值再注入任务」留给所有者——做了就意味着凭据会进任务记录或 Agent 内存，得一起定。
+- **上限的数**（Secret 请求体 64 KiB、脚本 8 MiB）是常量，没做成配置项。
+- **Secret 的个数没有上限**：每个有 `secret.put` 权限的身份都能存，靠 TTL（默认 1 小时）与每 5 分钟一次的清扫回收；没有做配额。
+- **设备名清单按 Windows 文档与 Go 的一致**：`COM0` / `LPT0` 不在清单里，照常可用。带扩展名的设备名在 Windows 11 上本来就能落盘（做真机扫描的机器就是 Windows 11），Server 2019 / 2022 上才落不了——这一条本机量不到，靠读 Go 自带的 `internal/filepathlite` 定的。
+- **列表跳过 `Info()` 失败条目那一条没在真机上复现**：它只在 Unix 上走得到（文件在读目录与 stat 之间被删掉），用例用的是假条目；Linux 上的实际表现没有量过。
+- SDK 与 MCP 的新方法 / 工具要连第四十批之后的 Relay 才有启用 / 禁用端点（旧版 Relay 回 405）。
+- **Go SDK 的 `Add()` / `AddDisabled` 不能指定规则 ID**（Relay 的 `POST /api/crons` 支持调用方给 `id`）；要自定义 ID 目前只能直接调 REST——这一批没加。
+
+### 顺带：做这一批时自己撞到的几件事
+
+- **第四十一批的扫描脚本把审计查询的 `limit` 写成了 2000**（上限 500，超过回 400），拿到「审计 0 条」，差点记成审计没写——脚本自己的参数先核对。
+- **Go 自己的 `filepathlite` 就写着**：「Since Windows 11, reserved names with extensions are no longer reserved」——设备名带扩展名这件事不用猜，看一眼运行时的源码。
+- **SDK 的应答结构体不能顺手当请求体用**：应答里的 `enabled` 是普通 bool，进了请求体就是显式的 `false`。补字段的时候对着真 Relay 跑一遍才看得出（假服务器不会按请求体建规则）。
+- **门禁链起了四次才完整跑完一遍**：第一次 lint 拦下一处多余的类型转换（`int64(math.MaxInt64 / int64(time.Second))` 的外层——是这一批自己写的，值不变）；新用例那一步的正则文件路径少写了 `tools/`，Node 直接抛错、0 个用例跑了；把工作树路径片段加进脚本的命令行之后，脚本开头的自检又把执行命令的工具自己的外层 shell 认成了「别的门禁」。中途停门禁时外层任务停了、脚本的 bash 本体与变异体运行器还在跑，两份被杀在中途的变异体按盘上备份还原、核对过工作树之后才重跑——停门禁要停到脚本本体，停完要还原并核对。
+
 ## [未发布] — 2026-12-27 任务与结果的大小上限：大输出的任务丢结果、卡 5 分钟后被重投，直到投递次数用完；超大的任务挤断 Agent 连接（测试 1347 → 1380）
 
 第五轮第四十一批，接第四十批。这一批不是从哪条用例出发的：第四十批在真机上过定时任务时，「大输出与大任务」那一项修前修后都红——一条 stdout 约 40 MiB 的命令交上去，任务不完成、Agent 掉线。先写探针把这条任务的后来量清楚（修前 = 578b338，真 Relay + 真 Agent），再照着量到的东西修。同一份真机脚本在修前（c55c8c8，与主线同一棵树）与修后各跑一遍，逐项对照。

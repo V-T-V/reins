@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1380-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1398-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -128,7 +128,7 @@ Agent 纯出站反向 WebSocket 拨号,被控 Windows 机器**零入站端口**�
 
 > 「列出我的机器,在那台 Windows 上跑 `hostname` 和 `Get-Service App*`。」
 
-14 个 curated 工具(`reins_run_command`、覆盖全部 9 类执行器的 `reins_task_run`——含截图/浏览器/GUI 点击、`reins_batch_run`、`reins_power`、cron 管理…)——完整清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md)。
+16 个 curated 工具(`reins_run_command`、覆盖全部 9 类执行器的 `reins_task_run`——含截图/浏览器/GUI 点击、`reins_batch_run`、`reins_power`、cron 管理(含启用 / 禁用)…)——完整清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md)。
 
 **为什么这件事安全到值得你真的去做。** MCP、SDK、CLI 发出的一切变更请求走的是**执行层同一道闸**:代理必须先读被管项目的 `.reins/rules.md` 并携带内容指纹 ack;规则一改,旧 ack 立即失效(拒绝响应不回显指纹——「跳过阅读、重放 ack」走不通)。在此之上还有:mTLS 设备身份 + CRL 吊销、命令黑白名单在 Relay 与 Agent **双侧强制**、可导出 SIEM 的防篡改审计 hash 链。详见 [AI Agent 接入](#ai-agent-接入)。
 
@@ -670,7 +670,7 @@ info, _ := c.Sysinfo("agent-1")
 }
 ```
 
-14 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。工具参数先在服务器里校验:缺必填项、数值超出范围会直接回 `isError` 并点名是哪个参数,不会向 Relay 发请求。
+16 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族(含启用 / 禁用)…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。工具参数先在服务器里校验:缺必填项、数值超出范围会直接回 `isError` 并点名是哪个参数,不会向 Relay 发请求。
 
 ---
 
@@ -678,12 +678,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 442 |
-| 代码行 | 43,700+(非测试 .go,`wc -l`,2026-12-27 实测) |
+| Go 文件 | 446 |
+| 代码行 | 44,000+(非测试 .go,`wc -l`,2026-12-27 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1380(`^func Test` 全仓口径,2026-12-27) |
+| 测试用例 | 1398(`^func Test` 全仓口径,2026-12-27) |
 | 基准测试 | 37 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
@@ -694,6 +694,7 @@ info, _ := c.Sysinfo("agent-1")
 - **单 Relay 是目前唯一的部署形态**:多 Relay 之间共享状态(Redis 后端、事件联邦)没有实现;Agent 的 `relay_urls` 只是连不上时改连下一个 Relay,两边状态各管各的。单 Relay 的实际上限没有压测数据。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
 - **大小上限是写死的常量,不是配置项**:任务体序列化后超过 16 MiB 的,所有入口都回 413,不排队;Agent 的结果里 stdout、stderr 各最多留开头 8 MiB,带 `truncated` / `stdout_bytes` / `stderr_bytes` 与末尾一行说明,结果帧不超过 24 MiB(放不进一帧的结构化数据会放弃、任务结果改成失败并说明原因);定时规则的请求体上限 1 MiB。大脚本、大文件请走文件传输,落到 Agent 上再执行。升级之前的 Agent / Relay 遇到超大帧还是会断连接——两端都要升级。
+- **Secret 是「存」,不是「注入」**:`POST /api/secrets` 把值存在 Relay 内存里、给一个 `sec_…` 的 ref(默认 1 小时过期,不给 `one_time:false` 就是一次性)。任务 payload 里的 `secret_ref` 没有任何环节会替换——Relay、Agent 都不做这一步,存进去的凭据只能用 `GET /api/secrets/{ref}` 显式取。脚本库(`POST /api/scripts`)同理是「存」不是「沙箱」:名字要在哪个平台上都建得出来(不含 Windows 设备名、冒号、结尾的点或空格、控制字符——否则 400),单个脚本上限 8 MiB、Secret 的请求体上限 64 KiB(超过 413)。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
 - **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。
 

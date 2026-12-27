@@ -2,7 +2,7 @@
 
 > **另见**：TypeScript 参考实现（npm 可安装、Claude/Cursor 生态入口）——见 [github.com/V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。
 
-`reins-mcp` 把 Reins 的远程运维能力暴露为 [Model Context Protocol](https://modelcontextprotocol.io) 工具(14 个,带 JSON Schema 输入描述),让 Claude Desktop、Cursor、ZCode 等支持 MCP 的 AI 客户端**原生驱动远程舰队**——不是解析 CLI 文本,是标准工具调用协议。
+`reins-mcp` 把 Reins 的远程运维能力暴露为 [Model Context Protocol](https://modelcontextprotocol.io) 工具(16 个,带 JSON Schema 输入描述),让 Claude Desktop、Cursor、ZCode 等支持 MCP 的 AI 客户端**原生驱动远程舰队**——不是解析 CLI 文本,是标准工具调用协议。
 
 ## 安装
 
@@ -98,7 +98,7 @@ docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION=v5.0.0 -t reins-mcp
 }
 ```
 
-## 可用工具(14)
+## 可用工具(16)
 
 | 工具 | 说明 |
 |---|---|
@@ -110,7 +110,9 @@ docker build -f Dockerfile.mcp --build-arg REINS_MCP_VERSION=v5.0.0 -t reins-mcp
 | `reins_batch_run` | 按标签批量下发 |
 | `reins_sysinfo` | 远端系统体检(主机名 / OS / CPU 占用 / 内存总量与空闲;各平台字段相同) |
 | `reins_power` | 电源操作(shutdown/restart/sleep;`delay` 取 0 ~ 86400 秒) |
-| `reins_cron_list` / `reins_cron_add` / `reins_cron_delete` | 定时任务管理 |
+| `reins_cron_list` / `reins_cron_add` | 定时任务管理(列表里的规则带 `enabled` / `created_at` / `last_run` / `next_run`,看得出一条规则是停着还是在跑) |
+| `reins_cron_enable` / `reins_cron_disable` | 启用 / 禁用一条规则(启用前 Relay 再过一遍目标 Agent 归属、任务类型的角色、命令策略、任务体大小) |
+| `reins_cron_delete` | 删除规则。它攒下的、还没投递的任务一并作废——应答里的 `cancelled_pending` 是作废的条数 |
 | `reins_enroll_token` | 生成一次性注册令牌 |
 | `reins_list_relay_tools` | 列出 Relay 侧全部 REST 工具(33+,含隧道/文件传输等) |
 
