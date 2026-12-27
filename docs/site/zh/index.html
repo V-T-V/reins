@@ -95,7 +95,7 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
   <div class="badges">
     <a href="https://github.com/V-T-V/reins/stargazers"><img src="https://img.shields.io/github/stars/V-T-V/reins?style=social" alt="stars"></a>
     <a href="https://github.com/V-T-V/reins/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/V-T-V/reins/ci.yml" alt="CI"></a>
-    <img src="https://img.shields.io/badge/tests-1319-brightgreen" alt="tests">
+    <img src="https://img.shields.io/badge/tests-1320-brightgreen" alt="tests">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   </div>
   <div class="terminal">
@@ -129,8 +129,8 @@ footer{padding:36px 0 48px;color:var(--dim);font-size:13px;border-top:1px solid 
       <figcaption>同一个控制台的两张截图并排放：管理员凭据列出全部三台机器；<code>acme</code> 租户的 operator 凭据只列出注册在 <code>acme</code> 下的两台。</figcaption>
     </figure>
     <div class="grid" style="margin-top:26px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))">
-      <div class="card"><div class="icon">📊</div><h3>概览</h3><p>运行指标 + 实时结果流：Agent 一执行完，结果经 SSE 立刻推到页面。</p></div>
-      <div class="card"><div class="icon">⚡</div><h3>任务执行</h3><p>选一台机器，执行 PowerShell、脚本、文件上传 / 下载、截图或浏览器自动化。按标签把一条命令一次分发到所有带该标签的机器，逐台显示进度。可打开交互式终端、传输大文件。</p></div>
+      <div class="card"><div class="icon">📊</div><h3>概览</h3><p>运行指标：在线 Agent 数与提交 / 投递 / 完成 / 失败 / 拦截计数。</p></div>
+      <div class="card"><div class="icon">⚡</div><h3>任务执行</h3><p>选一台机器，执行 PowerShell、脚本、文件上传 / 下载、截图或浏览器自动化，结果经 SSE 立刻推到下发表单正下方。按标签把一条命令一次分发到所有带该标签的机器，逐台显示进度。可打开交互式终端、传输大文件。</p></div>
       <div class="card"><div class="icon">🗂️</div><h3>任务历史</h3><p>提交过的每个任务：时间、ID、类型、目标、状态、参数。可按状态、类型、Agent 筛选；点一行加载该任务的结果。</p></div>
       <div class="card"><div class="icon">📜</div><h3>审计日志</h3><p>哪个身份、何时、对哪台机器、做了什么——只追加的哈希链。点一行查看含 <code>prev_hash</code> / <code>this_hash</code> 的完整记录；可导出 CEF / Syslog 接入 SIEM。</p></div>
     </div>

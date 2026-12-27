@@ -204,12 +204,14 @@ const sandbox = {
     createObjectURL(b) { objectURLs.push(b); return "blob:mock-" + objectURLs.length; },
     revokeObjectURL(u) { revokedURLs.push(u); },
   },
+  TextDecoder: TextDecoder, // Node 自带,与浏览器的同名同用法(第五轮第三十九批:file(读)任务的内容按字节解)
 };
 sandbox.window = sandbox;
 sandbox.document = {
   cookie: "",
   body: makeEl("body", ""),
   createElement: (tag) => makeEl(tag, ""),
+  createTextNode: (t) => { const e = makeEl("#text", ""); e._text = String(t); return e; },
   getElementById: byId,
   querySelector: (sel) => findAll(sandbox.document.body, sel)[0] || null,
   querySelectorAll: (sel) => findAll(sandbox.document.body, sel),
@@ -250,6 +252,17 @@ async function main() {
   sources[0].emit("agent_online", { data: { agent_id: null, hostname: TAG("boomNoId") } });
   sources[0].emit("agent_offline", "garbage[");
   await flush();
+  // agent_offline 的真实形状:{"agent_id":"...","data":null,"ts":...}(Relay 的 handleSSE 把载荷放在 data 下,
+  // 这一帧没有载荷)。此前页面只认 data.agent_id,整帧被丢掉——列表里的 Agent 从不因掉线而消失(第五轮第三十九批)。
+  sources[0].emit("agent_online", { agent_id: "agent-gone", hostname: "gone", capabilities: [] });
+  await flush();
+  const listText = () => byId("agent-list").innerHTML + byId("agent-list").children.map((c) => c.innerHTML).join("\n");
+  if (!listText().includes("agent-gone")) violations.push({ phase, rule: "agent-offline", detail: "harness: agent-gone 没进列表" });
+  sources[0].emit("agent_offline", JSON.stringify({ agent_id: "agent-gone", data: null, ts: NOW }));
+  await flush();
+  if (listText().includes("agent-gone")) {
+    violations.push({ phase, rule: "agent-offline", detail: "收到 agent_offline(agent_id 在顶层)之后,掉线的 Agent 还在列表里" });
+  }
 
   // ---- hello:重连后补拉近期结果——不是本页提交的任务也要渲染成结果卡片,不能是一串 JSON ----
   setPhase("hello-refresh");
@@ -305,6 +318,25 @@ async function main() {
         if (!cancel || JSON.parse(cancel.body).task_id !== ownID) violations.push({ phase, rule: "cancel-roundtrip", detail: "取消请求的 task_id 与下发时不一致" });
       }
     }
+
+    // ---- 取消被 Relay 拒绝(第五轮第三十九批):卡片还挂着「执行中」,点了取消不能没有下文 ----
+    setPhase("cancel-refused");
+    routes.set("/api/tasks/cancel", { __status: 404, error: "agent " + TAG("boomCancelErr") + " 不在线" });
+    {
+      const stream2 = byId("result-stream");
+      const card2 = stream2.children.find((c) => c.id === "result-" + ownID);
+      const m2 = card2 && /data-cancel="([^"]*)"/.exec(card2.innerHTML);
+      if (!m2) violations.push({ phase, rule: "harness", detail: "执行中的卡片不见了,没法点取消" });
+      else (stream2._listeners.click || []).forEach((fn) => guard("点击取消(被拒)", () => fn({ target: { closest: (sel) => (sel === "button[data-cancel]" ? { getAttribute: () => decodeEntities(m2[1]) } : null) } })));
+    }
+    await flush();
+    {
+      const said = calls.filter((c) => c.phase === "cancel-refused" && c.alert).map((c) => c.alert);
+      if (!said.includes("取消失败: agent " + TAG("boomCancelErr") + " 不在线")) {
+        violations.push({ phase, rule: "cancel-refused", detail: "Relay 拒绝取消(404)之后页面上没有提示: " + JSON.stringify(said) });
+      }
+    }
+    routes.delete("/api/tasks/cancel");
 
     setPhase("sse-progress-result");
     sources[0].emit("task_progress", { task_id: ownID, step: TAG("boomStep"), message: BRK("boomMsg"), percent: BRK("boomPct") });
@@ -404,6 +436,27 @@ async function main() {
     }
   }
 
+  // ---- file(读)任务的结果:文件内容按字节解(第五轮第三十九批)。此前 atob 的二进制串直接当文本,中文是 ç¬¬äº 这样的乱码 ----
+  setPhase("file-text");
+  {
+    const utf8 = "第一行 <b>&" + String.fromCharCode(10) + "第二行" + String.fromCharCode(10);
+    sources[0].emit("task_result", { task_id: "t-filetext", success: true, data: { content_b64: b64(utf8), bytes: Buffer.byteLength(utf8) } });
+    // UTF-16LE 带 BOM(PowerShell 5.1 的 > / Out-File 默认写这个)
+    const u16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("简体中文", "utf16le")]).toString("base64");
+    sources[0].emit("task_result", { task_id: "t-filetext16", success: true, data: { content_b64: u16 } });
+    // 纯 ASCII:原样
+    sources[0].emit("task_result", { task_id: "t-filetextascii", success: true, data: { content_b64: b64("hello <b>") } });
+    // GBK、不带 BOM(中文 Windows 上 Set-Content / Out-File -Encoding Default / cmd 的重定向写出来的样子)
+    sources[0].emit("task_result", { task_id: "t-filetextgbk", success: true, data: { content_b64: Buffer.from("bcf2cce5d6d0cec4", "hex").toString("base64") } });
+    await flush();
+    for (const [cid, needle] of [["result-t-filetext", "第一行 <b>&"], ["result-t-filetext16", "简体中文"], ["result-t-filetextascii", "hello <b>"], ["result-t-filetextgbk", "简体中文"]]) {
+      const card = byId(cid);
+      if (!card) { violations.push({ phase, rule: "file-text", detail: cid + " 没有建出卡片" }); continue; }
+      const text = decodeEntities(card.innerHTML);
+      if (!text.includes(needle)) violations.push({ phase, rule: "file-text", detail: cid + " 里的文件内容不是原文(应有 " + JSON.stringify(needle) + "): " + JSON.stringify(text.slice(text.indexOf("bytes)"), text.indexOf("bytes)") + 70)) });
+    }
+  }
+
   // ---- 选中一个 capabilities 为 null 的 Agent:任务表单照样要出来 ----
   setPhase("null-caps");
   routes.set("/api/agents", { agents: [EVIL_AGENT, { agent_id: "agent-nullcaps", hostname: "n", capabilities: null }] });
@@ -424,13 +477,63 @@ async function main() {
   sources[0].emit("file_xfer_complete", { success: false, error: TAG("boomXferErr") });
   sources[0].emit("file_xfer_progress", "{oops");
 
-  // ---- 交互式终端:打开 + 退出码 ----
+  // ---- 交互式终端:打开 + Enter / 发送 + 输入被拒 + 退出码 ----
   setPhase("shell");
   routes.set("/api/shell/open", { session_id: "sess" + TAG("boomSess") });
   routes.set("/api/shell/input", {});
   routes.set("/api/shell/close", {});
   guard("__openShell", () => sandbox.__openShell());
   await flush();
+  {
+    const input = byId("shell-input"), send = byId("shell-send");
+    const sent = () => calls.filter((c) => c.phase === "shell" && c.key === "/api/shell/input" && c.method === "POST")
+      .map((c) => Buffer.from(JSON.parse(c.body).data_b64, "base64").toString("utf8"));
+    if (!input || !send) violations.push({ phase, rule: "harness", detail: "终端的输入框 / 发送按钮没有建出来" });
+    else {
+      // Enter:发「输入框里的内容 + 换行」。此前是输入框上的内联 onkeydown,只发文本不带换行——按了 Enter 命令不执行,
+      // 下一条命令粘在同一行上(第五轮第三十九批,真机量的)。内联属性在这个桩里触发不了,所以顺带要求事件是挂上去的。
+      const keydowns = (input._listeners.keydown || []);
+      if (!keydowns.length) violations.push({ phase, rule: "shell-enter", detail: "输入框上没有 keydown 监听(Enter 发送靠的是内联属性:真机量到只发文本不带换行,命令不执行)" });
+      input.value = "Write-Output " + TAG("boomShellIn");
+      keydowns.forEach((fn) => guard("Enter", () => fn({ key: "Enter", preventDefault() {} })));
+      {
+        const got = sent().pop();
+        if (!got || !/[^\n]\n$/.test(got)) violations.push({ phase, rule: "shell-enter", detail: "Enter 发出去的不是「内容 + 换行」: " + JSON.stringify(got) });
+        if (input.value !== "") violations.push({ phase, rule: "shell-enter", detail: "Enter 之后输入框没有清空" });
+      }
+      // 不是 Enter 的按键不发送
+      { const n = sent().length; keydowns.forEach((fn) => guard("a", () => fn({ key: "a", preventDefault() {} }))); if (sent().length !== n) violations.push({ phase, rule: "shell-enter", detail: "普通按键也发送了" }); }
+      // 「发送」按钮:同一个函数;空输入发一个换行
+      const sendClicks = (send._listeners.click || []);
+      if (!sendClicks.length) violations.push({ phase, rule: "harness", detail: "「发送」按钮上没有 click 监听" });
+      input.value = "";
+      sendClicks.forEach((fn) => guard("发送(空)", () => fn()));
+      { const got = sent().pop(); if (got !== "\n") violations.push({ phase, rule: "shell-send", detail: "空输入点「发送」应发一个换行: " + JSON.stringify(got) }); }
+      // 关闭按钮
+      const closeBtn = byId("shell-close");
+      if (!closeBtn || !(closeBtn._listeners.click || []).length) violations.push({ phase, rule: "harness", detail: "「关闭」按钮上没有 click 监听" });
+      // Relay 拒绝这条输入(命令策略拦截 403):终端里要说明原因
+      routes.set("/api/shell/input", { __status: 403, error: "命令命中安全策略拦截: " + TAG("boomShellBlock") });
+      { const n = sent().length; input.value = "Format-Volume D"; keydowns.forEach((fn) => guard("Enter(被拒)", () => fn({ key: "Enter", preventDefault() {} }))); if (sent().length === n) violations.push({ phase, rule: "harness", detail: "被拒的那次输入没有发出去" }); }
+      await flush();
+      {
+        const content = byId("shell-content");
+        const notices = (content ? content.children : []).filter((c) => typeof c._text === "string" && c._text.includes("发送失败")).map((c) => c._text);
+        if (!notices.length) violations.push({ phase, rule: "shell-refused", detail: "Relay 拒绝输入(403)之后终端里没有「发送失败」的说明" });
+        else if (!notices.includes("[发送失败: 命令命中安全策略拦截: " + TAG("boomShellBlock") + "]")) violations.push({ phase, rule: "shell-refused", detail: "说明里不是 Relay 给的原因: " + JSON.stringify(notices) });
+      }
+      // 网络错误也一样要说明
+      routes.set("/api/shell/input", () => { throw new Error("boom net " + TAG("boomShellNet")); });
+      { keydowns.forEach((fn) => guard("Enter(网络错误)", () => fn({ key: "Enter", preventDefault() {} }))); }
+      await flush();
+      {
+        const content = byId("shell-content");
+        const notices = (content ? content.children : []).filter((c) => typeof c._text === "string" && c._text.includes("发送失败: boom net")).map((c) => c._text);
+        if (!notices.length) violations.push({ phase, rule: "shell-refused", detail: "输入遇到网络错误之后终端里没有说明" });
+      }
+      routes.set("/api/shell/input", {});
+    }
+  }
   sources[0].emit("shell_output", { exit: true, exit_code: TAG("boomExit") });
   sources[0].emit("shell_output", { data_b64: b64(TAG("boomShellOut")) });
   sources[0].emit("shell_close", {});
@@ -518,13 +621,16 @@ async function main() {
   // ---- 任务历史 + 行详情 ----
   setPhase("history");
   routes.set("/api/tasks", {
-    total: 3, count: 3,
+    total: 4, count: 4,
     tasks: [
       { created_at: NOW, status: TAG("boomStatus"), request: { task_id: "t-1", type: "powershell", agent_id: "a", payload: { command: TAG("boomPayload") } } },
       { created_at: NOW, status: "completed", request: {} },
       {},
+      { created_at: NOW, status: "completed", request: { task_id: "t-file", type: "file", agent_id: "a", payload: { op: "download", path: "x.txt" } } },
     ],
   });
+  // file(读)任务的结果:内容与结果卡片同一条解码规则(第五轮第三十九批)
+  routes.set("/api/tasks/t-file", { task: {}, result: { success: true, data: { content_b64: b64("第一行" + String.fromCharCode(10) + "第二行 <b>&" + String.fromCharCode(10)), bytes: 30 } } });
   routes.set("/api/tasks/t-1", {
     task: {},
     result: {
@@ -546,6 +652,10 @@ async function main() {
       const open = byId("hist-detail-row");
       if (i === 0 && open && open.children.length && open.children[0].innerHTML.includes("加载结果中")) {
         violations.push({ phase, rule: "harness", detail: "任务详情没有渲染出来(停在「加载结果中」)" });
+      }
+      if (i === 3) {
+        const txt = open && open.children.length ? decodeEntities(open.children[0].innerHTML) : "";
+        if (!txt.includes("第二行 <b>&")) violations.push({ phase, rule: "file-text", detail: "file(读)任务的详情里文件内容不是原文(中文乱码?): " + JSON.stringify(txt.slice(0, 200)) });
       }
     }
   }
@@ -649,6 +759,49 @@ async function main() {
     sources[1].emit("file_xfer_progress", { percent: BRK("boomXferAfterReconnect") });
   }
 
+  // ---- Agent 掉线:每 10 秒的轮询是兜底——应答里没有的 Agent 要从列表里拿掉(第五轮第三十九批)。
+  //      此前 onlineIds 只填不用,掉线只靠 agent_offline,而那一帧被丢掉 → 页面一直显示它在线(真机:Relay 已记离线、
+  //      指标面板「在线 Agent 0」,17 秒后左侧仍是「在线 Agent (1) · ● 在线」)。 ----
+  setPhase("poll-prune");
+  {
+    const listHtml = () => byId("agent-list").innerHTML + byId("agent-list").children.map((c) => c.innerHTML).join("\n");
+    const poll = (name) => { if (!intervals.length) violations.push({ phase, rule: "harness", detail: "没有捕获到轮询函数" }); else guard(name, () => intervals[0]()); };
+    const select = (needle) => { const it = byId("agent-list").children.find((c) => c.innerHTML.includes(needle)); if (!it || typeof it.onclick !== "function") violations.push({ phase, rule: "harness", detail: "列表里找不到 " + needle }); else guard("选中 " + needle, () => it.onclick()); };
+    routes.set("/api/agents", { agents: [EVIL_AGENT, { agent_id: "agent-nullcaps", hostname: "n", capabilities: null }] });
+    poll("轮询(两个)");
+    await flush();
+    select("agent-nullcaps");
+    routes.set("/api/agents", { agents: [EVIL_AGENT] });
+    poll("轮询(只剩一个)");
+    await flush();
+    if (listHtml().includes("agent-nullcaps")) violations.push({ phase, rule: "poll-prune", detail: "轮询的应答里已经没有这个 Agent,列表里还留着" });
+    if (!byId("task-form-host").innerHTML.includes("请先在左侧选择一个 Agent")) violations.push({ phase, rule: "poll-prune", detail: "选中的 Agent 掉线后,任务表单没有回到「请先选择 Agent」" });
+    if (!listHtml().includes("agent-")) violations.push({ phase, rule: "poll-prune", detail: "还在应答里的 Agent 被一起拿掉了" });
+    // 应答比事件旧:请求发出去之后、应答到之前才上线的事件,不能被这份应答抹掉;下一轮(没有新事件)才拿掉。
+    // 应答晚 30ms 到(路由回一个 Promise),事件在 5ms 时到——时刻上严格晚于请求、早于应答。
+    routes.set("/api/agents", () => new Promise((r) => setTimeout(() => r({ agents: [] }), 30)));
+    poll("轮询(空,应答晚到)");
+    await new Promise((r) => setTimeout(r, 5));
+    sources[sources.length - 1].emit("agent_online", { agent_id: "agent-late", hostname: "late", capabilities: [] });
+    await new Promise((r) => setTimeout(r, 80)); // 等那份晚到的应答落地
+    if (!listHtml().includes("agent-late")) violations.push({ phase, rule: "poll-prune", detail: "请求之后、应答之前才上线的事件被这份应答抹掉了" });
+    routes.set("/api/agents", { agents: [] });
+    poll("轮询(空,再来一轮)");
+    await flush();
+    if (listHtml().includes("agent-late")) violations.push({ phase, rule: "poll-prune", detail: "已经不在线的 Agent 在下一轮轮询之后还留着" });
+    // 出错的应答(没有 agents 数组)不能把列表清空
+    routes.set("/api/agents", { agents: [EVIL_AGENT] });
+    poll("轮询(恢复)");
+    await flush();
+    if (!listHtml().includes("agent-")) violations.push({ phase, rule: "harness", detail: "恢复之后列表是空的" });
+    routes.set("/api/agents", { __status: 500, error: "boom" });
+    poll("轮询(500)");
+    await flush();
+    if (!listHtml().includes("agent-")) violations.push({ phase, rule: "poll-prune", detail: "轮询出错(500,应答里没有 agents)时把列表清空了" });
+    routes.set("/api/agents", { agents: [EVIL_AGENT] });
+    poll("轮询(复位)");
+  }
+
   await flush();
   analyze();
   finish();
@@ -673,11 +826,9 @@ const ALLOWED_TAGS = new Set(["div", "span", "img", "strong", "button", "pre", "
 const ALLOWED_ATTRS = new Set(["class", "id", "style", "src", "title", "colspan", "type", "value", "placeholder", "checked", "disabled",
   "onclick", "onkeydown", "onchange", "data-cancel", "maxlength", "autocomplete", "min", "max"]);
 const STATIC_HANDLERS = new Set([
-  "window.__closeShell()",
   "window.__renderFields()",
   "window.__submitTask()",
-  "if(event.key==='Enter'){window.__sendInput(this.value);this.value='';}",
-  "window.__sendInput(document.getElementById('shell-input').value+'\\n');document.getElementById('shell-input').value=''",
+  // 终端里的内联事件属性(关闭 / 发送 / 输入框 onkeydown)第五轮第三十九批起改成了 addEventListener,不再进白名单
 ]);
 const IMAGE_SRC = /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=]+$/;
 
