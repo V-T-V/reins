@@ -70,7 +70,7 @@ _reins() {
             COMPREPLY=( $(compgen -W "open" -- "$cur") )
             ;;
         cron)
-            COMPREPLY=( $(compgen -W "list add delete" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list add delete enable disable" -- "$cur") )
             ;;
         deploy)
             COMPREPLY=( $(compgen -W "run validate" -- "$cur") )

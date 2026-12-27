@@ -37,6 +37,11 @@ type TaskStore interface {
 	// 返回 true = 这次调用真的退回了;已是 pending 的不改、返回 false;终态 / 不存在返回 error。
 	// 两个实现(bbolt / 内存)都必须实现——补投记账不允许只修一份。
 	NackToPending(taskID string) (bool, error)
+	// CancelIfPending 排队中(还没投递出去)的任务由 Relay 直接作废:原子 CAS pending→cancelled,返回 true;
+	// 已投递(dispatched / acknowledged)或已是终态的返回 false、什么都不改;不存在返回 error。
+	// 投递前的 CASDispatchToPending 只认 pending——先在这里改成 cancelled 的,那一头就投不出去;反之亦然。
+	// 两个实现(bbolt / 内存)都必须实现——取消排队任务不允许只修一份。
+	CancelIfPending(taskID string) (bool, error)
 	// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改。
 	// SaveTask 是无条件覆盖——「先 GetTask 再 SaveTask」两步之间没有互斥,并发的同 ID 提交会全部过查重、
 	// 互相覆盖(2026-12-22 实测:同一个 task_id 并发提交 8 次,8 个都回 202)。凡是「新建」语义的入口都走它。
@@ -267,6 +272,62 @@ func (s *Store) ReapToPending(taskID string) error {
 		}
 		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
 	})
+}
+
+// errTaskNotPending CancelIfPending 的内部信号:任务不在排队中(已投递 / 已是终态),对外是「false + nil」。
+var errTaskNotPending = errors.New("任务不在排队中")
+
+// CancelIfPending 排队中的任务直接作废(原子 CAS pending→cancelled),返回是否真的改了。
+//
+// 2026-12-27 第五轮第四十批:此前取消一律先找 Agent 的连接,离线就回 404「不在线」——排队中的任务谁也取消不了,
+// Agent 一上线照样执行。这里与投递(deliverTask 的 CASDispatchToPending)抢同一个前置状态:
+// 先改成 cancelled 的,投递那一头就占不到坑;投递先占到的,这里返回 false、什么都不改(由调用方转发给 Agent)。
+//
+// 结果只看 Batch 返回的 error,不在闭包里记:bbolt 的 Batch 在同一批里别的调用报错时会把整批回滚、去掉出错的那个
+// 再跑一遍,闭包可能被调用多次——第一次调用里改成了、事务却被回滚,闭包里记下的「成功」就是假的
+// (与投递并发的用例第一版就是这么「两边都赢了」的)。闭包每次按当下的事务重算,结果才是提交了的那个。
+func (s *Store) CancelIfPending(taskID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+	err := s.db.Batch(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(bucketTasks))
+		raw := bucket.Get([]byte(taskID))
+		if raw == nil {
+			return fmt.Errorf("任务 %s 不存在", taskID)
+		}
+		var current StoredTask
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("任务 %s 解析失败: %w", taskID, err)
+		}
+		if current.Status != StatusPending {
+			return errTaskNotPending // 已投递 / 已是终态:不是「排队中」,不动
+		}
+		current.Status = StatusCancelled
+		// UpdatedAt 与 UpdateTaskStatus 同口径(只在原来为 0 时填):两条取消路径落下的记录一个样
+		if current.UpdatedAt == 0 {
+			current.UpdatedAt = time.Now().UnixMilli()
+		}
+		data, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
+		idxBucket.Delete(statusKey(StatusPending, taskID))
+		if err := idxBucket.Put(statusKey(StatusCancelled, taskID), []byte{}); err != nil {
+			return err
+		}
+		return bucket.Put([]byte(taskID), data)
+	})
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, errTaskNotPending) {
+		return false, nil
+	}
+	return false, err
 }
 
 // NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去。

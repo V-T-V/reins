@@ -74,6 +74,8 @@ func (r *Relay) registerAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/crons", r.handleListCrons)                                           // H2 cron 列表
 	mux.HandleFunc("POST /api/crons", r.handleAddCron)                                            // H2 新建 cron
 	mux.HandleFunc("DELETE /api/crons/", r.handleDeleteCron)                                      // H2 删除 cron
+	mux.HandleFunc("POST /api/crons/{id}/enable", r.handleSetCronEnabled)                         // 启用 cron 规则
+	mux.HandleFunc("POST /api/crons/{id}/disable", r.handleSetCronEnabled)                        // 禁用 cron 规则
 	mux.HandleFunc("POST /api/shell/open", r.handleShellOpen)                                     // H3 开终端会话
 	mux.HandleFunc("POST /api/shell/input", r.handleShellInput)                                   // H3 发 stdin
 	mux.HandleFunc("POST /api/shell/close", r.handleShellClose)                                   // H3 关会话
@@ -379,6 +381,7 @@ func summarizePayload(taskType string, payload []byte) string {
 }
 
 // POST /api/tasks/cancel —— 取消任务（C6）。转发 task_cancel 到 Agent，并更新状态。
+// 排队中(还没投递出去)的任务不经 Agent,由 Relay 直接作废(2026-12-27 第五轮第四十批)。两条路都记审计。
 func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	req, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -402,6 +405,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	// 任务归属以存储里的记录为准:此前校验的是请求体自带的 agent_id,改状态却用自带的
 	// task_id——填自己的 agent + 他人的 task_id 就能把别家任务置为 cancelled。
 	agentID := body.AgentID
+	taskType := "" // 审计用
 	if r.store != nil {
 		t, err := r.store.GetTask(body.TaskID)
 		if err != nil || t == nil {
@@ -417,6 +421,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		agentID = t.Request.AgentID
+		taskType = t.Request.Type
 	}
 	if agentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("无法确定任务的 agent_id")))
@@ -424,6 +429,20 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	}
 	// 2026 租户加固:取消是动作——目标 Agent 必须归属本租户(admin 全量)。
 	if !r.requireAgentAccess(w, id, agentID) {
+		return
+	}
+
+	// 排队中(还没投递出去)的任务不用经过 Agent:Relay 自己就能作废。
+	// 此前一律先找 Agent 的连接,离线就回 404「agent 不在线」——排队中的任务谁也取消不了,Agent 一上线照样执行
+	// (2026-12-27 真机实测:离线下发 → 取消 404 → 上线后输出 queued-ran)。CancelIfPending 与投递互斥
+	// (投递前的 CAS 只认 pending):这里先改成 cancelled,那一头就投不出去;投递抢先了这里返回 false,照旧转发给 Agent。
+	if r.cancelQueuedTask(id, body.TaskID, agentID, taskType, body.Reason) {
+		r.noteBatchOutcome(body.TaskID, false, "任务已取消")
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"task_id":  body.TaskID,
+			"status":   StatusCancelled,
+			"agent_id": agentID,
+		})
 		return
 	}
 
@@ -462,12 +481,43 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	}
 	// 异步批次里的任务被取消:批次别再等它的结果(2026-12-26 第五轮第三十一批;不是批次里的任务什么也不做)
 	r.noteBatchOutcome(body.TaskID, false, "任务已取消")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: body.TaskID, AgentID: agentID, Type: taskType,
+			Operator: id.auditLabel(), Detail: cancelAuditDetail("已转发给 Agent", body.Reason), Tenant: id.Tenant})
+	}
 	log.Printf("[task] 取消 task=%s → agent=%s", body.TaskID, agentID)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"task_id":  body.TaskID,
 		"status":   StatusCancelled,
 		"agent_id": agentID,
 	})
+}
+
+// cancelQueuedTask 排队中(pending)的任务直接作废并记审计;任务已经投递出去或已是终态时什么都不做、返回 false。
+// 没开持久化(没有存储记录)时也返回 false——那种任务只在投递路径上存在,照旧走 Agent。
+func (r *Relay) cancelQueuedTask(id Identity, taskID, agentID, taskType, reason string) bool {
+	if r.store == nil {
+		return false
+	}
+	done, err := r.store.CancelIfPending(taskID)
+	if err != nil || !done {
+		return false
+	}
+	metrics.Inc("cancelled")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: taskID, AgentID: agentID, Type: taskType,
+			Operator: id.auditLabel(), Detail: cancelAuditDetail("排队中(还没投递),Relay 直接作废", reason), Tenant: id.Tenant})
+	}
+	log.Printf("[task] 取消排队中的任务 task=%s → agent=%s(没投递过,不用经过 Agent)", taskID, agentID)
+	return true
+}
+
+// cancelAuditDetail 审计里取消的说明:走的是哪条路,带上了原因就附在后面。
+func cancelAuditDetail(path, reason string) string {
+	if reason = strings.TrimSpace(reason); reason != "" {
+		return path + " · " + reason
+	}
+	return path
 }
 
 // GET /api/tasks/{id} —— 单任务详情 + 结果。
@@ -1431,7 +1481,13 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusCreated, rule)
 }
 
-// DELETE /api/crons/{id} —— 删除定时规则。
+// DELETE /api/crons/{id} —— 删除定时规则。规则攒下的、还没投递的任务一并作废(应答里给条数)。
+//
+// 2026-12-27 第五轮第四十批:
+//   - 删一条不存在的规则回 404(修前 admin 回 200 deleted:true——CLI 的 `cron delete <写错的 ID>` 照样打印「已删除」;
+//     租户凭据那条路本来就回 404,两边不一致);
+//   - 修前只动规则本身:Agent 离线期间攒下的任务原样留在 pending,Agent 一上线全部执行
+//     (真机:离线 7 秒攒 3 条,删规则,上线后 3 条全跑完)。删规则 = 这个规则不再执行。
 func (r *Relay) handleDeleteCron(w http.ResponseWriter, req *http.Request) {
 	_, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -1448,20 +1504,120 @@ func (r *Relay) handleDeleteCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	// 2026 租户加固:非本租户的规则按不存在处理
-	if id.Tenant != "" {
-		if rl, ok := r.scheduler.GetRule(ruleID); !ok || rl.Tenant != id.Tenant {
-			writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("规则不存在")))
-			return
-		}
+	rule, ok := r.scheduler.GetRule(ruleID)
+	if !ok || (id.Tenant != "" && rule.Tenant != id.Tenant) {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("规则不存在")))
+		return
 	}
 	if err := r.scheduler.RemoveRule(ruleID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errMap(err))
 		return
 	}
+	cancelled := r.cancelQueuedCronTasks(ruleID, id.auditLabel())
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "cron_deleted", Operator: id.auditLabel(), Detail: ruleID, Tenant: id.Tenant})
+		detail := ruleID
+		if cancelled > 0 {
+			detail += fmt.Sprintf(" · 一并作废排队中的任务 %d 条", cancelled)
+		}
+		r.audit.Log(AuditEntry{Event: "cron_deleted", Operator: id.auditLabel(), Detail: detail, Tenant: id.Tenant})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": ruleID, "deleted": true})
+	writeJSON(w, http.StatusOK, map[string]any{"id": ruleID, "deleted": true, "cancelled_pending": cancelled})
+}
+
+// cancelQueuedCronTasks 作废某条规则攒下的、还没投递的任务(它们的提交者是 "cron:<规则 ID>")。返回作废了几条。
+// 已经投递出去(dispatched / acknowledged)与已经结束的不动——那些是规则还在的时候开始的。
+func (r *Relay) cancelQueuedCronTasks(ruleID, operator string) int {
+	if r.store == nil {
+		return 0
+	}
+	pending, err := r.store.ListTasksByStatus(StatusPending)
+	if err != nil {
+		log.Printf("[cron] 删规则 %s 之后查排队任务失败: %v", ruleID, err)
+		return 0
+	}
+	by := "cron:" + ruleID
+	n := 0
+	for _, t := range pending {
+		if t.Submitted != by {
+			continue
+		}
+		done, err := r.store.CancelIfPending(t.Request.TaskID)
+		if err != nil {
+			log.Printf("[cron] 作废规则 %s 的排队任务 %s 失败: %v", ruleID, t.Request.TaskID, err)
+			continue
+		}
+		if !done {
+			continue // 刚被投出去:算规则还在时开始的
+		}
+		n++
+		metrics.Inc("cancelled")
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: t.Request.TaskID, AgentID: t.Request.AgentID, Type: t.Request.Type,
+				Operator: operator, Detail: "规则 " + ruleID + " 已删除,排队中(还没投递)的任务一并作废", Tenant: t.Tenant})
+		}
+	}
+	return n
+}
+
+// POST /api/crons/{id}/enable、/disable —— 启用 / 禁用定时规则(2026-12-27 第五轮第四十批)。
+//
+// 此前没有这条路:`cron add -disabled` 建出来的规则只能删了重建。启用 = 今后会定时执行,所以与新建规则走同一道闸:
+// 目标 Agent 归属、任务类型的角色、命令策略(规则建好之后策略可能收紧过——建规则时查、启用时不查,
+// 收紧之前建的规则一启用就是绕过)。
+func (r *Relay) handleSetCronEnabled(w http.ResponseWriter, req *http.Request) {
+	_, id, err := r.authenticateCtx(req)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, errMap(err))
+		return
+	}
+	if r.scheduler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, errMap(fmt.Errorf("调度器未启用")))
+		return
+	}
+	ruleID := req.PathValue("id")
+	if ruleID == "" {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("缺少规则 ID")))
+		return
+	}
+	enabled := strings.HasSuffix(req.URL.Path, "/enable")
+	rule, ok := r.scheduler.GetRule(ruleID)
+	if !ok || (id.Tenant != "" && rule.Tenant != id.Tenant) {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("规则不存在")))
+		return
+	}
+	if enabled {
+		if !r.requireAgentAccess(w, id, rule.AgentID) {
+			return
+		}
+		if !r.requireTaskTypeRole(w, id, rule.TaskType) {
+			return
+		}
+		if err := r.policy.CheckCommandPayload(rule.TaskType, rule.Payload); err != nil {
+			log.Printf("[policy] 拦截启用 cron 规则 agent=%s type=%s: %v", rule.AgentID, rule.TaskType, err)
+			metrics.Inc("blocked")
+			if r.audit != nil {
+				r.audit.Log(AuditEntry{Event: "cron_blocked", AgentID: rule.AgentID, Type: rule.TaskType, Operator: id.auditLabel(), Detail: err.Error(), Tenant: id.Tenant})
+			}
+			writeJSON(w, http.StatusForbidden, errMap(err))
+			return
+		}
+	}
+	if err := r.scheduler.SetEnabled(ruleID, enabled); err != nil {
+		if errors.Is(err, errCronRuleNotFound) {
+			writeJSON(w, http.StatusNotFound, errMap(err))
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, errMap(err))
+		return
+	}
+	event := "cron_disabled"
+	if enabled {
+		event = "cron_enabled"
+	}
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: event, AgentID: rule.AgentID, Operator: id.auditLabel(), Detail: ruleID, Tenant: id.Tenant})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": ruleID, "enabled": enabled})
 }
 
 // --- H3 交互式终端 REST ---

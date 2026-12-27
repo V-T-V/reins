@@ -10,8 +10,10 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -111,7 +113,28 @@ func apiGetNoAuth(cfg config, path string, v any) error {
 // === cron 子命令 ===
 
 // 对接 Relay 的 CronRule(relay/scheduler.go):
-//   ID / CronExpr / TaskType / AgentID / Payload / Timeout / Enabled
+//   ID / CronExpr / TaskType / AgentID / Payload / Timeout / Enabled / LastRun / NextRun
+
+// cron list 里运行时刻的写法:本地时间;不是今年写的加上年份。
+const (
+	cronRunLayout         = "01-02 15:04:05"
+	cronRunLayoutWithYear = "2006-01-02 15:04:05"
+	// cronNeverRun 没有运行时刻可显示(没跑过;禁用的规则没有下一次)
+	cronNeverRun = "—"
+)
+
+// formatCronRun 毫秒时间戳 → cron list 里的写法;0 或负数是「没有」。
+func formatCronRun(ms int64) string {
+	if ms <= 0 {
+		return cronNeverRun
+	}
+	t := time.UnixMilli(ms)
+	layout := cronRunLayout
+	if t.Year() != time.Now().Year() {
+		layout = cronRunLayoutWithYear
+	}
+	return t.Format(layout)
+}
 
 type cronRuleCLI struct {
 	ID        string          `json:"id"`
@@ -122,11 +145,14 @@ type cronRuleCLI struct {
 	Timeout   int             `json:"timeout"`
 	Enabled   *bool           `json:"enabled,omitempty"`
 	CreatedAt int64           `json:"created_at,omitempty"`
+	// Relay 给的:上次触发 / 下次触发(毫秒;0 = 没有)。带 omitempty——cron add 拿这个结构体当请求体,不带这两个字段。
+	LastRun int64 `json:"last_run,omitempty"`
+	NextRun int64 `json:"next_run,omitempty"`
 }
 
 func cmdCron(cfg config, args []string) error {
 	if len(args) == 0 {
-		return errors.New("用法: reins cron <list|add|delete> [args]")
+		return errors.New("用法: reins cron <list|add|delete|enable|disable> [args]")
 	}
 	switch args[0] {
 	case "list", "ls":
@@ -135,8 +161,10 @@ func cmdCron(cfg config, args []string) error {
 		return cronAdd(cfg, args[1:])
 	case "delete", "rm", "del":
 		return cronDelete(cfg, args[1:])
+	case "enable", "disable":
+		return cronSetEnabled(cfg, args[1:], args[0] == "enable")
 	default:
-		return fmt.Errorf("未知 cron 子命令: %s (可用: list add delete)", args[0])
+		return fmt.Errorf("未知 cron 子命令: %s (可用: list add delete enable disable)", args[0])
 	}
 }
 
@@ -161,14 +189,16 @@ func cronList(cfg config, args []string) error {
 		textln("暂无定时任务")
 		return nil
 	}
-	textf("%-26s %-18s %-14s %-24s %s\n", "ID", "CRON", "TYPE", "AGENT", "ENABLED")
-	textln(strings.Repeat("-", 95))
+	// 时间列定宽:下一列才能对齐(不定宽的 %s 会让 LAST RUN 长短不一时 NEXT RUN 歪掉)
+	textf("%-26s %-18s %-14s %-24s %-8s %-19s %s\n", "ID", "CRON", "TYPE", "AGENT", "ENABLED", "LAST RUN", "NEXT RUN")
+	textln(strings.Repeat("-", 26+1+18+1+14+1+24+1+8+1+19+1+8))
 	for _, c := range resp.Crons {
 		enabled := "true"
 		if c.Enabled != nil && !*c.Enabled {
 			enabled = "false"
 		}
-		textf("%-26s %-18s %-14s %-24s %s\n", c.ID, c.CronExpr, c.TaskType, c.AgentID, enabled)
+		textf("%-26s %-18s %-14s %-24s %-8s %-19s %s\n", c.ID, c.CronExpr, c.TaskType, c.AgentID, enabled,
+			formatCronRun(c.LastRun), formatCronRun(c.NextRun))
 	}
 	textf("\n共 %d 条规则\n", resp.Count)
 	return nil
@@ -248,11 +278,59 @@ func cronDelete(cfg config, args []string) error {
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("删除失败: %s", readError(resp.Body))
 	}
+	// Relay 的应答原样带出来(删规则会把这条规则攒下的、还没投递的任务一并作废,cancelled_pending 是条数)
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
 	if jsonMode {
-		outputJSON(map[string]string{"id": ruleID, "status": "deleted"})
+		out := map[string]any{"id": ruleID, "status": "deleted"}
+		if n, ok := body["cancelled_pending"]; ok {
+			out["cancelled_pending"] = n
+		}
+		outputJSON(out)
 		return nil
 	}
 	textf("✅ 已删除: %s\n", ruleID)
+	if n, _ := body["cancelled_pending"].(float64); n > 0 {
+		textf("   一并作废了 %d 条还在排队的任务\n", int64(n))
+	}
+	return nil
+}
+
+// cronSetEnabled 启用 / 禁用一条规则(2026-12-27 第五轮第四十批)。
+// 此前 `cron add -disabled` 建出来的规则只能删了重建——没有启用入口。
+func cronSetEnabled(cfg config, args []string, enabled bool) error {
+	if len(args) == 0 {
+		if enabled {
+			return errors.New("用法: reins cron enable <rule-id>")
+		}
+		return errors.New("用法: reins cron disable <rule-id>")
+	}
+	ruleID := args[0]
+	path := "/api/crons/" + url.PathEscape(ruleID) + "/disable"
+	if enabled {
+		path = "/api/crons/" + url.PathEscape(ruleID) + "/enable"
+	}
+	var resp struct {
+		ID      string `json:"id"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := apiPost(cfg, path, nil, &resp); err != nil {
+		return err
+	}
+	if jsonMode {
+		// 以 Relay 的应答为准(不是本地的意图)
+		out := map[string]any{"id": ruleID, "enabled": resp.Enabled}
+		if resp.ID != "" {
+			out["id"] = resp.ID
+		}
+		outputJSON(out)
+		return nil
+	}
+	if enabled {
+		textf("✅ 已启用: %s\n", ruleID)
+	} else {
+		textf("⏸  已禁用: %s\n", ruleID)
+	}
 	return nil
 }
 

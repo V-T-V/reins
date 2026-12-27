@@ -273,4 +273,22 @@ func (s *MemoryStore) NackToPending(taskID string) (bool, error) {
 	return true, nil
 }
 
+// CancelIfPending 与 Store 同语义:排队中(pending)的任务作废并返回 true;其余状态不动、返回 false。
+func (s *MemoryStore) CancelIfPending(taskID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return false, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	if t.Status != StatusPending {
+		return false, nil
+	}
+	t.Status = StatusCancelled
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = time.Now().UnixMilli()
+	}
+	return true, nil
+}
+
 func (s *MemoryStore) Close() error { return nil }

@@ -240,6 +240,10 @@ func TestCronTaskWithACollidingIDDoesNotOverwriteTheEarlierRun(t *testing.T) {
 		Payload: json.RawMessage(`{"command":"Get-Date"}`), Timeout: 30, CronExpr: "* * * * *"}
 	stuckNano(t)
 
+	// 到点执行会先确认规则还在库里(第五轮第四十批:规则删了就不该再建任务),所以规则要先建
+	if err := sched.AddRule(rule); err != nil {
+		t.Fatalf("建规则: %v", err)
+	}
 	sched.executeRule(rule)
 	sched.executeRule(rule)
 
@@ -336,9 +340,15 @@ func TestRelayTaskIDGeneratorsGoThroughUniqueNano(t *testing.T) {
 		r, srv, s := newBacklogRelay(t)
 		dialBacklogAgent(t, srv, "cron-agent", func(string) {})
 		waitBacklog(t, "Agent 没注册上", 3*time.Second, func() bool { return r.agents.Conn("cron-agent") != nil })
+		sched := NewScheduler(s, r)
+		rule := CronRule{ID: "r1", AgentID: "cron-agent", TaskType: proto.TaskPowerShell,
+			Payload: json.RawMessage(`{"command":"Get-Date"}`), Timeout: 30, CronExpr: "* * * * *"}
+		// 到点执行会先确认规则还在库里(第五轮第四十批),所以规则要先建(建规则不生成任务 ID,不计在下面这一次里)
+		if err := sched.AddRule(rule); err != nil {
+			t.Fatalf("建规则: %v", err)
+		}
 		before := calls.Load()
-		NewScheduler(s, r).executeRule(CronRule{ID: "r1", AgentID: "cron-agent", TaskType: proto.TaskPowerShell,
-			Payload: json.RawMessage(`{"command":"Get-Date"}`), Timeout: 30, CronExpr: "* * * * *"})
+		sched.executeRule(rule)
 		if got := calls.Load() - before; got != 1 {
 			t.Fatalf("cron 的 ID 应由 uniqueNano 生成(调用 1 次),实际 %d 次", got)
 		}

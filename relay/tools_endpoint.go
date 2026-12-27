@@ -51,7 +51,9 @@ var allTools = []ToolEntry{
 	// 定时任务
 	{"cron_list", "列出定时任务规则", "GET", "/api/crons", "scheduler"},
 	{"cron_add", "添加定时任务规则", "POST", "/api/crons", "scheduler"},
-	{"cron_delete", "删除定时任务规则", "DELETE", "/api/crons/{id}", "scheduler"},
+	{"cron_delete", "删除定时任务规则(它攒下的、还没投递的任务一并作废)", "DELETE", "/api/crons/{id}", "scheduler"},
+	{"cron_enable", "启用定时任务规则", "POST", "/api/crons/{id}/enable", "scheduler"},
+	{"cron_disable", "禁用定时任务规则", "POST", "/api/crons/{id}/disable", "scheduler"},
 
 	// Agent 管理
 	{"revoke_agent", "撤销 Agent 证书", "POST", "/api/agents/revoke", "management"},
