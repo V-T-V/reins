@@ -125,6 +125,26 @@ func TestWebhookQueueOverflowDropsTheOldestAndCounts(t *testing.T) {
 	}
 }
 
+// TestWebhookClosingWhileDrainingDoesNotPanic 队列还在一条一条发的时候被关掉(换地址列表 / 用例收尾),工作协程要平静地退出。
+// 第一版把「队列空不空」与「取下一条」放在两段临界区里:发完一条上锁看一眼、解锁,下一轮再上锁取——中间被 close() 清空就取到
+// 空切片。所有访问都在锁里,竞态检测器报不了;Windows 上没撞到,Linux 的 CI 上 panic 了。这里排几条、发到一半就关,重复很多轮
+// (panic 在工作协程里,会直接终止整个测试进程——所以这条用例过了就是没 panic)。
+func TestWebhookClosingWhileDrainingDoesNotPanic(t *testing.T) {
+	rec := newB43Recorder(t)
+	for i := 0; i < 1500; i++ {
+		setWebhookURLs([]string{rec.baseURL + "/hook"})
+		for k := 0; k < 3; k++ {
+			notifyWebhook("close_probe", map[string]any{"i": k})
+		}
+		// 关的时刻错开:有的轮次立刻关(多半还在发第一条),有的等一小会儿
+		if i%3 != 0 {
+			time.Sleep(time.Duration(i%5) * 100 * time.Microsecond)
+		}
+		setWebhookURLs(nil)
+	}
+	time.Sleep(200 * time.Millisecond) // 让还在飞的那几条发完
+}
+
 // TestWebhookASlowTargetDoesNotHoldUpTheOthers 一个地址卡住(接收端不应答)时,别的地址的告警照发:
 // 每个地址自己的队列,地址之间不排队。(第一版是全局一个队列,真机上量到:慢地址每条压 1.5 秒,
 // 40 条告警把后面的 Agent 离线通知挡了一分多钟。)

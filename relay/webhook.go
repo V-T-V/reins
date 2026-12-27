@@ -252,14 +252,11 @@ func (q *webhookQueue) push(j webhookJob) (dropped bool) {
 	return dropped
 }
 
-// run 工作协程:一条一条发;发完发现队列空了就退出(下一条进来时 push 再起一个),队列关了也退出。
+// run 工作协程:一条一条发;队列空了就退出(下一条进来时 push 再起一个),队列关了也退出。
+// 「空不空 / 关没关」与「取第 0 条」必须在同一段临界区里:第一版是发完一条上锁看一眼、解锁,下一轮再上锁取——
+// 中间被 close() 清空就取到空切片(所有访问都在锁里,竞态检测器报不了;Windows 上没撞到,Linux 的 CI 上 panic 了)。
 func (q *webhookQueue) run() {
 	for {
-		q.mu.Lock()
-		j := q.jobs[0]
-		q.jobs = q.jobs[1:]
-		q.mu.Unlock()
-		q.send(j)
 		q.mu.Lock()
 		if q.closed || len(q.jobs) == 0 {
 			q.jobs = nil
@@ -267,7 +264,10 @@ func (q *webhookQueue) run() {
 			q.mu.Unlock()
 			return
 		}
+		j := q.jobs[0]
+		q.jobs = q.jobs[1:]
 		q.mu.Unlock()
+		q.send(j)
 	}
 }
 
