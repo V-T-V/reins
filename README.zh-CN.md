@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1347-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1380-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -678,12 +678,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 432 |
-| 代码行 | 43,300+(非测试 .go,`wc -l`,2026-12-27 实测) |
+| Go 文件 | 442 |
+| 代码行 | 43,700+(非测试 .go,`wc -l`,2026-12-27 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1347(`^func Test` 全仓口径,2026-12-27) |
+| 测试用例 | 1380(`^func Test` 全仓口径,2026-12-27) |
 | 基准测试 | 37 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
@@ -693,6 +693,7 @@ info, _ := c.Sysinfo("agent-1")
 - **Windows Agent 一等公民**;Linux Agent 覆盖 script/monitor + 15 组方言化运维命令(约 85%)——已在 Ubuntu 24.04/WSL2 实测全链路(linux relay+agent+sh 脚本执行+方言化 sysinfo,Windows CLI 跨系统操作)。
 - **单 Relay 是目前唯一的部署形态**:多 Relay 之间共享状态(Redis 后端、事件联邦)没有实现;Agent 的 `relay_urls` 只是连不上时改连下一个 Relay,两边状态各管各的。单 Relay 的实际上限没有压测数据。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
+- **大小上限是写死的常量,不是配置项**:任务体序列化后超过 16 MiB 的,所有入口都回 413,不排队;Agent 的结果里 stdout、stderr 各最多留开头 8 MiB,带 `truncated` / `stdout_bytes` / `stderr_bytes` 与末尾一行说明,结果帧不超过 24 MiB(放不进一帧的结构化数据会放弃、任务结果改成失败并说明原因);定时规则的请求体上限 1 MiB。大脚本、大文件请走文件传输,落到 Agent 上再执行。升级之前的 Agent / Relay 遇到超大帧还是会断连接——两端都要升级。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
 - **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。
 

@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-1347-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1380-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -222,8 +222,8 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 432 / 43,300+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
-| Tests / benchmarks | 1347 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
+| Go files / LOC | 442 / 43,700+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
+| Tests / benchmarks | 1380 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
@@ -233,6 +233,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 - **Windows agent is first-class**; the Linux agent covers script/monitor + dialect-aware CLI ops (~85%) — validated end-to-end on real Ubuntu 24.04/WSL2 (linux relay + agent, sh-script execution, dialect-aware sysinfo driven from the Windows CLI).
 - **Single Relay is the only deployment shape today.** `TaskStore` is an interface, but bbolt is its only persistent implementation: a Redis backend and event federation between Relays are **not implemented** (the early stubs were removed in v4.2 and never had a Redis client). Agents can list backup Relays (`relay_urls`) and move to the next one when one is unreachable, but Relays do not share state, and the single-Relay ceiling has not been load-tested.
 - **Tenant isolation is not a hard multi-tenant boundary.** Everyone on a Relay shares one process, one command policy and one update repository, and the Relay operator can do anything. Isolate customers or clearance levels with separate Relays.
+- **Size limits are fixed constants, not settings.** A task body over 16 MiB (serialized) is refused at every entry point with 413 — nothing is queued. The Agent keeps at most the first 8 MiB each of stdout and stderr in a result; the result carries `truncated`, `stdout_bytes`, `stderr_bytes` and a one-line note at the end of the cut stream, and a result frame is never larger than 24 MiB (structured `data` that cannot fit is dropped and the result fails with a reason). A cron rule's request body is capped at 1 MiB. Large scripts and files go through file transfer and run from disk on the Agent. Agents and Relays from before these limits still drop the connection on an oversized frame — upgrade both ends.
 - Command blacklist is best-effort by design; enable allow-only mode (`-policy-allow` on Relay, `policy_allow` on Agent) for strict environments.
 - **The web console UI is Chinese-language only.** Its labels, buttons and messages have not been localized, and part of the CLI's output is Chinese as well.
 
