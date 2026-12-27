@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-1398-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1415-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -142,7 +142,7 @@ Linux agent: `./reins-agent run -relay ws://<relay>:7780/agent -token <token>` (
 | Execution | `task run/stream`, multi-agent `exec`, interactive `shell open` (recorded), 9 executor types incl. browser automation (chromedp) and vision-based GUI click |
 | Transfer | chunked + resumable file up/download with **per-chunk SHA256**, LAN-direct fast path with relay fallback, `sync push/pull`, rate limiting, `tunnel -L` port forwarding |
 | Orchestration | deploy playbooks (`deploy init` templates), batch dispatch (one-to-many, exponential-backoff retries, SSE progress), **DAG flows** (`dag apply`) with failure-cascade skip |
-| Monitoring | `monitor top` (glances-style TUI: CPU/mem/disk/net/GPU), snapshots + diff, smart scheduling picks the least-loaded agent, Prometheus `/metrics`, webhook alerts |
+| Monitoring | `monitor top` (glances-style TUI: CPU/mem/disk/net/GPU), snapshots + diff, smart scheduling picks the least-loaded agent, Prometheus `/metrics`, webhook alerts (Slack / DingTalk / WeCom formats, one queue per target) |
 | Diagnostics | remote `net ping/dns/trace/ports/check`, `logs tail/search`, `find name/grep/du`, `sysinfo`, fleet `topology`/`diagnose`/`compare` |
 | Fleet admin | agent enroll/revoke, service/proc/power management, process watchdog, cron, self-update with health check & automatic rollback |
 | Web console | embedded four-tab console. The sidebar lists exactly the machines the signed-in credential may manage, each with hostname, OS, version, time online, capabilities and tags. Overview (runtime metrics) · Task execution (run PowerShell, scripts, file transfers or screenshots from the browser; results stream in over SSE right under the submit form; fan one command out to every machine with a tag, per-target progress; interactive terminal; large-file transfer) · Task history (filter by status, type or agent; click a row to load its result) · Audit log (browse the hash chain, click a row for the full record, CEF/Syslog SIEM export). `?token=` or same-origin cookie login goes through the same server-bound credential gate as CLI/MCP |
@@ -222,8 +222,8 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 446 / 44,000+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
-| Tests / benchmarks | 1398 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
+| Go files / LOC | 448 / 44,400+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-28) |
+| Tests / benchmarks | 1415 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-28) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
@@ -235,6 +235,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 - **Tenant isolation is not a hard multi-tenant boundary.** Everyone on a Relay shares one process, one command policy and one update repository, and the Relay operator can do anything. Isolate customers or clearance levels with separate Relays.
 - **Size limits are fixed constants, not settings.** A task body over 16 MiB (serialized) is refused at every entry point with 413 — nothing is queued. The Agent keeps at most the first 8 MiB each of stdout and stderr in a result; the result carries `truncated`, `stdout_bytes`, `stderr_bytes` and a one-line note at the end of the cut stream, and a result frame is never larger than 24 MiB (structured `data` that cannot fit is dropped and the result fails with a reason). A cron rule's request body is capped at 1 MiB. Large scripts and files go through file transfer and run from disk on the Agent. Agents and Relays from before these limits still drop the connection on an oversized frame — upgrade both ends.
 - **Secrets are stored, not injected.** `POST /api/secrets` keeps a value in Relay memory under a `sec_…` ref (default TTL 1 hour, one-time unless `one_time:false`). Nothing resolves a `secret_ref` inside a task payload — neither Relay nor Agent substitutes it; a stored secret is only ever fetched explicitly with `GET /api/secrets/{ref}`. Likewise the script library (`POST /api/scripts`) is a store, not a sandbox: names must be portable across platforms (no Windows device names, no `:`, no trailing dot or space, no control characters — 400 otherwise), a script is capped at 8 MiB and a secret request body at 64 KiB (413).
+- **Webhook alerts are best-effort.** Each `-webhooks` / `REINS_WEBHOOKS` entry may carry a `slack=` / `dingtalk=` / `wecom=` / `json=` prefix; without one the format is inferred from the host (`hooks.slack.com`, `oapi.dingtalk.com`, `qyapi.weixin.qq.com`) and anything else gets generic JSON. Failures (HTTP ≥ 400, connection errors, DingTalk/WeCom `errcode ≠ 0`) are counted as `webhook_failed_total` in `/api/metrics` and `/metrics` and logged as one WARN per target per minute — never retried. Each target has its own queue (1024 entries, oldest dropped when full); DingTalk and WeCom targets are paced to one message per 3 seconds, so a backlog arrives late rather than being dropped. Requests are not signed, and there is no "agent back online" event. `task_failed` alerts carry the exit code and the last 500 bytes of stderr — keep secrets out of task output.
 - Command blacklist is best-effort by design; enable allow-only mode (`-policy-allow` on Relay, `policy_allow` on Agent) for strict environments.
 - **The web console UI is Chinese-language only.** Its labels, buttons and messages have not been localized, and part of the CLI's output is Chinese as well.
 
