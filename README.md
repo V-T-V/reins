@@ -8,7 +8,7 @@
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/V-T-V/reins/client.svg)](https://pkg.go.dev/github.com/V-T-V/reins/client)
-[![Tests](https://img.shields.io/badge/tests-1319-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1320-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -145,7 +145,7 @@ Linux agent: `./reins-agent run -relay ws://<relay>:7780/agent -token <token>` (
 | Monitoring | `monitor top` (glances-style TUI: CPU/mem/disk/net/GPU), snapshots + diff, smart scheduling picks the least-loaded agent, Prometheus `/metrics`, webhook alerts |
 | Diagnostics | remote `net ping/dns/trace/ports/check`, `logs tail/search`, `find name/grep/du`, `sysinfo`, fleet `topology`/`diagnose`/`compare` |
 | Fleet admin | agent enroll/revoke, service/proc/power management, process watchdog, cron, self-update with health check & automatic rollback |
-| Web console | embedded four-tab console. The sidebar lists exactly the machines the signed-in credential may manage, each with hostname, OS, version, time online, capabilities and tags. Overview (runtime metrics + live result stream over SSE) · Task execution (run PowerShell, scripts, file transfers or screenshots from the browser; fan one command out to every machine with a tag, per-target progress; interactive terminal; large-file transfer) · Task history (filter by status, type or agent; click a row to load its result) · Audit log (browse the hash chain, click a row for the full record, CEF/Syslog SIEM export). `?token=` or same-origin cookie login goes through the same server-bound credential gate as CLI/MCP |
+| Web console | embedded four-tab console. The sidebar lists exactly the machines the signed-in credential may manage, each with hostname, OS, version, time online, capabilities and tags. Overview (runtime metrics) · Task execution (run PowerShell, scripts, file transfers or screenshots from the browser; results stream in over SSE right under the submit form; fan one command out to every machine with a tag, per-target progress; interactive terminal; large-file transfer) · Task history (filter by status, type or agent; click a row to load its result) · Audit log (browse the hash chain, click a row for the full record, CEF/Syslog SIEM export). `?token=` or same-origin cookie login goes through the same server-bound credential gate as CLI/MCP |
 | Security | mTLS + CA + CRL, multi-credential RBAC with server-bound identities (admin/operator/viewer), object-level tenant isolation, org enable/disable flag (fail-closed; not yet exposed over HTTP), command policy (32-entry blacklist default, optional allow-only, enforced Relay- *and* Agent-side), audit hash chain + CEF/Syslog/JSON SIEM export, secrets (TTL, one-time), script library with path-traversal protection |
 
 Full CLI reference: run `reins` (50+ commands, exit codes 0–5). API contract: [deploy/openapi.yaml](./deploy/openapi.yaml) (40+ endpoints).
@@ -222,8 +222,8 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 426 / 42,900+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
-| Tests / benchmarks | 1319 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
+| Go files / LOC | 427 / 42,900+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-27) |
+| Tests / benchmarks | 1320 / 37 (`^func Test` / `^func Benchmark`, measured 2026-12-27) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |
 | Deliverables | Docker ×2, Helm, OpenAPI, goreleaser, systemd units |
