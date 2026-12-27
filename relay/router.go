@@ -1669,7 +1669,118 @@ func tellAgentToStopXfer(conn *wsConn, agentID, transferID, reason string, keepP
 	conn.writeJSON(notifyCtx, cancelEnv)
 }
 
-// handleTransferUpload 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
+// uploadDrainMaxBytes / uploadDrainTimeout 上传还没读完请求体就要回错误时,替客户端把剩下的请求体读掉的预算
+// (见 drainUploadBody);没通过鉴权的请求只给 uploadDrainAnonBytes / uploadDrainAnonTimeout。
+var (
+	uploadDrainMaxBytes    int64         = 64 << 20
+	uploadDrainTimeout     time.Duration = 30 * time.Second
+	uploadDrainAnonBytes   int64         = 1 << 20
+	uploadDrainAnonTimeout time.Duration = 5 * time.Second
+)
+
+// uploadBodyProbe 套在请求体外面的读数:读到 EOF / 读出错之后,就不用再替它读。
+type uploadBodyProbe struct {
+	io.ReadCloser
+	eof  bool
+	stop bool
+}
+
+func (b *uploadBodyProbe) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	switch err {
+	case nil:
+	case io.EOF:
+		b.eof = true
+	default:
+		b.stop = true
+	}
+	return n, err
+}
+
+// uploadStatusWriter 记下处理函数写的第一个状态码,以及这次拒绝是不是发生在鉴权 / 归属校验(authDenied)。
+type uploadStatusWriter struct {
+	http.ResponseWriter
+	status     int
+	authDenied bool
+}
+
+func (u *uploadStatusWriter) WriteHeader(code int) {
+	if u.status == 0 {
+		u.status = code
+	}
+	u.ResponseWriter.WriteHeader(code)
+}
+
+func (u *uploadStatusWriter) Write(p []byte) (int, error) {
+	if u.status == 0 {
+		u.status = http.StatusOK
+	}
+	return u.ResponseWriter.Write(p)
+}
+
+// Flush / Unwrap:让 http.ResponseController 与 Flusher 能穿到真正的 ResponseWriter(读超时要设在连接上)。
+func (u *uploadStatusWriter) Flush() {
+	if f, ok := u.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (u *uploadStatusWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+// markUploadAuthDenied 记一笔:这次拒绝发生在鉴权 / 归属校验(没到 Agent)——后面的替读只给小预算。
+func markUploadAuthDenied(w http.ResponseWriter) {
+	if uw, ok := w.(*uploadStatusWriter); ok {
+		uw.authDenied = true
+	}
+}
+
+// handleTransferUpload POST /api/transfer/upload:外层只管一件事——应答是错误(≥ 400)而请求体还没读完时,
+// 把剩下的请求体读掉再返回(第五轮第三十八批)。原因见 drainUploadBody;上传本身在 handleTransferUploadInner。
+func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
+	body := &uploadBodyProbe{ReadCloser: req.Body}
+	req.Body = body
+	w2 := &uploadStatusWriter{ResponseWriter: w}
+	r.handleTransferUploadInner(w2, req)
+	if w2.status < http.StatusBadRequest || body.eof || body.stop || req.ContentLength == 0 {
+		return
+	}
+	maxBytes, timeout := uploadDrainMaxBytes, uploadDrainTimeout
+	if w2.authDenied {
+		// 没通过鉴权的请求少花点:只为让对方读到「鉴权失败」
+		maxBytes, timeout = uploadDrainAnonBytes, uploadDrainAnonTimeout
+	}
+	drainUploadBody(w2, body, maxBytes, timeout)
+}
+
+// drainUploadBody 替客户端把还没读的请求体读掉(有字节 / 时间预算),读到的内容丢掉。
+//
+// 上传还没读完请求体就要回错误(入口的 4xx / 5xx、Agent 回 ready 不接受、转发到一半 Agent 掉了)时不读的话:
+// net/http 在处理函数返回之后最多只替它读 256 KB,多出来的还在路上时连接被带 RST 关掉——浏览器里的 XHR / fetch
+// 只看到「网络错误」,读不到这里给的状态码和原因(真机:300 KB 的文件、目标目录不存在,Chromium 里是
+// net::ERR_CONNECTION_RESET;curl 拿得到 500 的 JSON)。错误应答还在缓冲里,读完了才发出去:客户端先发完、再读到它。
+// 预算用完(字节数 / 时间)或客户端断开就停:这一段只为对方读得到应答,不值得无限等。
+func drainUploadBody(w http.ResponseWriter, body *uploadBodyProbe, maxBytes int64, timeout time.Duration) {
+	if timeout > 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
+		defer func() { _ = http.NewResponseController(w).SetReadDeadline(time.Time{}) }()
+	}
+	buf := Get256K()
+	defer Put256K(buf)
+	left := maxBytes
+	for left > 0 {
+		chunk := buf
+		if int64(len(chunk)) > left {
+			chunk = buf[:left]
+		}
+		n, err := body.Read(chunk)
+		left -= int64(n)
+		if err != nil {
+			return // EOF:读完了;别的错:超时 / 客户端走了
+		}
+	}
+}
+
+// handleTransferUploadInner 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
 //
 // Console 用 multipart 或 raw body 上传文件。Relay 做 stream-through：
 // 1. 发 file_xfer_init 给 Agent
@@ -1677,10 +1788,11 @@ func tellAgentToStopXfer(conn *wsConn, agentID, transferID, reason string, keepP
 // 3. 读 HTTP body 分块转二进制 WS 帧发给 Agent
 // 4. Agent 收完算 SHA256 + 回 complete
 // Relay 不落盘，仅 256KB 缓冲转发。
-func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
+func (r *Relay) handleTransferUploadInner(w http.ResponseWriter, req *http.Request) {
 	xferStart := time.Now() // Q4:传输耗时日志
 	req, id, err := r.authenticateCtx(req)
 	if err != nil {
+		markUploadAuthDenied(w)
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
@@ -1693,6 +1805,7 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	}
 	// 2026 租户加固:上传是写动作——目标 Agent 归属校验
 	if !r.requireAgentAccess(w, id, agentID) {
+		markUploadAuthDenied(w)
 		return
 	}
 	// 摘要会原样进 Agent 的上传 init 并参与完成比对:非 64 位十六进制在这里就拒绝
