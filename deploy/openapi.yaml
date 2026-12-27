@@ -550,25 +550,51 @@ paths:
               type: object
               properties:
                 id: { type: string, description: 字母、数字、. _ -,最长 64 }
-                cron_expr: { type: string, description: 标准 5 字段(分 时 日 月 周) }
+                cron_expr: { type: string, description: 标准 5 字段(分 时 日 月 周),或 @every <间隔>(不小于 1 秒) }
                 agent_id: { type: string }
                 task_type: { type: string }
                 enabled: { type: boolean }
       responses:
         "201": { description: 已创建,响应体是落库后的规则 }
-        "400": { description: cron_expr / agent_id / task_type 缺失,或规则 ID、cron 表达式非法 }
-        "409": { description: 规则 ID 已存在(更新请先删除再建) }
+        "400": { description: cron_expr / agent_id / task_type 缺失,或规则 ID、cron 表达式非法(含 @every 不足 1 秒) }
+        "409": { description: 规则 ID 已存在(启用 / 禁用走 /api/crons/{id}/enable 与 /disable;别的字段要改请先删除再建) }
 
   /api/crons/{id}:
     delete:
-      summary: 删除定时任务规则(规则 ID 在路径里)
+      summary: 删除定时任务规则(规则 ID 在路径里;这条规则攒下的、还没投递的任务一并作废)
       parameters:
         - name: id
           in: path
           required: true
           schema: { type: string }
       responses:
-        "200": { description: 已删除 }
+        "200": { description: 已删除,响应体 {"id","deleted":true,"cancelled_pending":一并作废的排队任务数} }
+        "404": { description: 规则不存在 }
+
+  /api/crons/{id}/enable:
+    post:
+      summary: 启用定时任务规则(启用前再过一遍目标 Agent 归属、任务类型的角色、命令策略)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 已启用(本来就已启用也是 200),响应体 {"id","enabled":true} }
+        "403": { description: 无权启用(角色 / 归属),或规则里的命令被安全策略拦下 }
+        "404": { description: 规则不存在 }
+
+  /api/crons/{id}/disable:
+    post:
+      summary: 禁用定时任务规则(禁用期间不触发)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 已禁用(本来就已禁用也是 200),响应体 {"id","enabled":false} }
+        "404": { description: 规则不存在 }
 
   /api/agents/bindings:
     get:

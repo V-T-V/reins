@@ -244,6 +244,10 @@ func TestCronTaskIDsDoNotRepeatWithinTheSameSecond(t *testing.T) {
 	sched := NewScheduler(s, r)
 	rule := CronRule{ID: "every-second", AgentID: "cron-agent", TaskType: proto.TaskPowerShell,
 		Payload: json.RawMessage(`{"command":"Get-Date"}`), Timeout: 30, CronExpr: "* * * * *"}
+	// 到点执行会先确认规则还在库里(第五轮第四十批:规则删了就不该再建任务),所以规则要先建
+	if err := sched.AddRule(rule); err != nil {
+		t.Fatalf("建规则: %v", err)
+	}
 
 	sched.executeRule(rule)
 	sched.executeRule(rule)

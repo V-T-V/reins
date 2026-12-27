@@ -31,6 +31,7 @@ func storeOps(s *Store) map[string]func() error {
 		"CASDispatchToPending": func() error { return s.CASDispatchToPending("c1") },
 		"ReapToPending":        func() error { return s.ReapToPending("c1") },
 		"NackToPending":        func() error { _, err := s.NackToPending("c1"); return err },
+		"CancelIfPending":      func() error { _, err := s.CancelIfPending("c1"); return err },
 		"GetTask":              func() error { _, err := s.GetTask("c1"); return err },
 		"SaveResult":           func() error { return s.SaveResult("c1", proto.TaskResult{TaskID: "c1", Success: true}) },
 		"GetResult":            func() error { _, err := s.GetResult("c1"); return err },
