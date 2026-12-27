@@ -87,7 +87,9 @@ paths:
                   status: { type: string }
                   agent_id: { type: string }
         "409":
-          description: task_id 已存在(重复提交;并发提交同一个 task_id 时恰好一个成功,其余 409)
+          description: task_id 已存在(重复提交同一个 task_id 时恰好一个成功,其余 409)
+        "413":
+          description: 任务体过大(序列化后超过 16 MiB;连载荷一起量)。不落盘、不排队,记审计 task_oversized;大脚本 / 大文件请走文件传输、落到 Agent 上再执行
     get:
       summary: 列出任务历史(过滤+分页)
       parameters:
@@ -156,6 +158,9 @@ paths:
                 type: { type: string }
                 payload: { type: object }
                 timeout: { type: integer }
+      responses:
+        "202": { description: 已下发(逐台的结果在响应体里;没有带这个标签的在线 Agent 时 404) }
+        "413": { description: "任务体过大(类型 + 载荷序列化后超过 16 MiB;整批不投)" }
 
   /api/dag:
     post:
@@ -194,6 +199,7 @@ paths:
                   node_count: { type: integer }
         "400": { description: 请求体解析失败 / nodes 为空 / 节点缺少合法 type / 图校验不过 }
         "403": { description: 无权访问节点直指的 Agent,或角色不能提交该任务类型 }
+        "413": { description: "某个节点的任务体过大(类型 + 载荷序列化后超过 16 MiB;整个编排不提交)" }
     get:
       summary: 编排列表(最近 50 条,新的在前;按租户过滤)
       responses:
@@ -498,6 +504,7 @@ paths:
                   progress: { type: string, description: SSE 进度端点路径 }
                   max_retries: { type: integer }
         "403": { description: 命令策略拦截 }
+        "413": { description: "任务体过大(类型 + 载荷序列化后超过 16 MiB;整批不提交)" }
         "404": { description: 无匹配标签的在线 Agent }
 
   /api/batch/{id}:
@@ -558,6 +565,7 @@ paths:
         "201": { description: 已创建,响应体是落库后的规则 }
         "400": { description: cron_expr / agent_id / task_type 缺失,或规则 ID、cron 表达式非法(含 @every 不足 1 秒) }
         "409": { description: 规则 ID 已存在(启用 / 禁用走 /api/crons/{id}/enable 与 /disable;别的字段要改请先删除再建) }
+        "413": { description: "请求体超过 1 MiB(连载荷一起;此前读满 1 MiB 截断之后按解析失败回 400)" }
 
   /api/crons/{id}:
     delete:
@@ -573,7 +581,7 @@ paths:
 
   /api/crons/{id}/enable:
     post:
-      summary: 启用定时任务规则(启用前再过一遍目标 Agent 归属、任务类型的角色、命令策略)
+      summary: 启用定时任务规则(启用前再过一遍目标 Agent 归属、任务类型的角色、命令策略、任务体大小)
       parameters:
         - name: id
           in: path
@@ -582,6 +590,7 @@ paths:
       responses:
         "200": { description: 已启用(本来就已启用也是 200),响应体 {"id","enabled":true} }
         "403": { description: 无权启用(角色 / 归属),或规则里的命令被安全策略拦下 }
+        "413": { description: "规则的任务体过大(类型 + 载荷序列化后超过 16 MiB;规则保持禁用)" }
         "404": { description: 规则不存在 }
 
   /api/crons/{id}/disable:
@@ -652,6 +661,7 @@ paths:
           description: text/event-stream(task_submitted/task_dispatched/task_progress/task_result 事件;task_progress 的 step=stdout 是任务 stdout 的一块原样字节——powershell 与 script 任务在执行期间陆续推送,message 含换行、可能切在行中间,percent 恒为 0,不是进度文案;其它 step 是进度文案。Agent 离线时回 task_queued 事件,任务落盘待投递;提交与策略拦截写审计,与 POST /api/tasks 一致。单条流最长 600 秒;客户端断开不会取消任务)
         "503": { description: Agent 离线且 Relay 未配置持久化,任务无法排队 }
         "409": { description: task_id 已存在(并发提交同一个 task_id 时恰好一个成功,其余 409) }
+        "413": { description: 任务体过大(序列化后超过 16 MiB;连载荷一起量)。不落盘、不排队,记审计 task_oversized;大脚本 / 大文件请走文件传输、落到 Agent 上再执行 }
 
   /api/enroll-token:
     post:
@@ -817,6 +827,7 @@ paths:
         "400": { description: 路径格式错误 / 脚本名非法或脚本库未启用 / agent_id 不能为空 }
         "403": { description: 命令策略拦截 }
         "404": { description: 脚本不存在,或 Agent 不在线 }
+        "413": { description: "库里的脚本过大(序列化后超过 16 MiB)——大脚本请走文件传输落到 Agent 上,再按路径执行" }
 
   /api/audit/export:
     get:
@@ -967,3 +978,6 @@ components:
         exit_code: { type: integer }
         duration_ms: { type: integer }
         error: { type: string }
+        truncated: { type: boolean, description: "stdout / stderr 因超过上限被截断(Agent 各留 8 MiB;结果帧上限 24 MiB),或放不进一帧的结构化数据被放弃;没截时不带这个字段" }
+        stdout_bytes: { type: integer, format: int64, description: "截断前 stdout 的完整字节数(只在被截时带)" }
+        stderr_bytes: { type: integer, format: int64, description: "截断前 stderr 的完整字节数(只在被截时带)" }

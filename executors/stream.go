@@ -16,7 +16,7 @@ import (
 // maxChunk 是单帧上限:攒得再多也按块切,一条刷屏命令不会让 Relay 广播与 SSE 事件变成巨帧。
 //
 // maxPending 是还没送出去的最多攒多少,超出丢最旧的。链路比输出慢(或断了)时实时输出
-// 跟不上是难免的,但不能跟着输出量无限涨;完整输出永远在结果里。
+// 跟不上是难免的,但不能跟着输出量无限涨;完整输出在结果里(结果自己也有上限,见 maxCaptureBytes)。
 //
 // sendBudget 是一轮外送的时间预算:progress 是同步网络写,链路卡住时一帧最多等 5 秒;
 // Close 要把残片送完才返回结果,不设预算的话结果会被慢链路拖住。
@@ -39,10 +39,14 @@ const (
 //     外送只在 pump goroutine 与 Close 里进行;
 //   - 块与块之间按顺序到达;没送出去的最多 streamMaxPending,超出丢最旧的;
 //   - progress 为 nil 时就是普通缓冲(不起 goroutine);
-//   - Close 把残片送完并停掉 pump;幂等。
+//   - Close 把残片送完并停掉 pump;幂等;
+//   - keep > 0 时写进 buf 的最多 keep 字节,之后只计数(结果帧有上限;外送不受影响)——
+//     2026-12-27 第五轮第四十一批,见 capped.go。
 type stdoutTee struct {
 	buf      *bytes.Buffer
 	progress ProgressFunc
+	keep     int   // 写进 buf 的上限(字节);≤ 0 = 不设上限
+	dropped  int64 // 超过 keep 之后丢掉的字节数(受 mu 保护)
 
 	mu      sync.Mutex // 保护 pending / closed
 	pending []byte
@@ -59,6 +63,38 @@ type stdoutTee struct {
 
 func newStdoutTee(buf *bytes.Buffer, progress ProgressFunc) *stdoutTee {
 	return newStdoutTeeEvery(buf, progress, streamFlushInterval)
+}
+
+// newStdoutTeeKeeping 同 newStdoutTee,但写进 buf 的最多 keep 字节(之后只计数;旁路外送不受影响)。
+func newStdoutTeeKeeping(buf *bytes.Buffer, progress ProgressFunc, keep int) *stdoutTee {
+	t := newStdoutTee(buf, progress)
+	t.keep = keep
+	return t
+}
+
+// Dropped 超过 keep 之后丢掉的字节数。
+func (t *stdoutTee) Dropped() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.dropped
+}
+
+// keepWrite 写进 buf(不超过 keep)。调用方持有 mu。
+func (t *stdoutTee) keepWrite(p []byte) {
+	if t.keep <= 0 {
+		t.buf.Write(p)
+		return
+	}
+	room := t.keep - t.buf.Len()
+	switch {
+	case room <= 0:
+		t.dropped += int64(len(p))
+	case len(p) > room:
+		t.buf.Write(p[:room])
+		t.dropped += int64(len(p) - room)
+	default:
+		t.buf.Write(p)
+	}
 }
 
 // newStdoutTeeEvery 同 newStdoutTee,外送间隔可指定(测试用;≤0 按 streamFlushInterval)。
@@ -81,7 +117,7 @@ func newStdoutTeeEvery(buf *bytes.Buffer, progress ProgressFunc, interval time.D
 func (t *stdoutTee) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buf.Write(p)
+	t.keepWrite(p)
 	if t.progress == nil || t.closed {
 		return len(p), nil
 	}

@@ -67,6 +67,11 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAgentAccess(w, id, task.AgentID) {
 		return
 	}
+	// 单帧上限(与 POST /api/tasks 同;见 tasksize.go)
+	if n, tooBig := taskTooLarge(task); tooBig {
+		r.rejectOversizedPayload(w, id, task, n, "流式")
+		return
+	}
 	if r.store != nil {
 		if existing, _ := r.store.GetTask(task.TaskID); existing != nil {
 			writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))

@@ -21,6 +21,10 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
+// agentReadLimit Relay 读 Agent 一帧的上限(控制连接与数据连接共用)。与 Agent 那头的读上限相同(agent/connection.go):
+// 超过的帧读不完,读到的那一方断开连接。任务体与结果帧的大小上限都按它留出了余量(relay/tasksize.go、agent/resultlimit.go)。
+const agentReadLimit = 32 << 20
+
 // wsConn 对一条 WebSocket 连接的轻封装。
 //
 // 封装目的：
@@ -688,8 +692,10 @@ func (r *Relay) handleAgentWS(w http.ResponseWriter, req *http.Request) {
 		log.Printf("[agent-ws] accept 失败: %v", err)
 		return
 	}
-	// 限制消息大小（默认 32MiB，支持大截图/文件）
-	c.SetReadLimit(32 << 20)
+	// 限制消息大小（默认 32MiB，支持大截图/文件）。Agent 那头的读上限也是这个数(agent/connection.go):
+	// 两个方向上超过它的帧都读不完,读到的那一方断开连接——所以任务体在 Relay 入口就拒(relay/tasksize.go)、
+	// 结果在 Agent 发送前就缩小(agent/resultlimit.go)。
+	c.SetReadLimit(agentReadLimit)
 
 	wc := &wsConn{Writer: wsx.New(c), id: uuid.NewString(), role: "agent", tenant: connTenant, adminCred: adminCred, credClass: credClass, origin: requestOrigin(req)}
 	// M2：提取 mTLS 客户端证书身份（CN + DNSNames），供 serveAgent 校验
@@ -827,6 +833,13 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 		msgType, data, err := wc.Conn().Read(ctx)
 		if err != nil {
 			log.Printf("[agent-read] %s 连接断开: %v", wc.id, err)
+			// 超过读上限的那一帧读不完,连接只能断(2026-12-27 第五轮第四十一批)。新版 Agent 不会发这么大的帧
+			// (执行器里封顶、发送前再过一道闸);走到了这里多半是旧版 Agent 把整段大输出放进了结果帧——
+			// 日志得说清是哪回事、该怎么办,光一行「read limited at 33554433 bytes」看不出来。
+			if strings.Contains(err.Error(), "message too big") || websocket.CloseStatus(err) == websocket.StatusMessageTooBig {
+				log.Printf("[agent-read] %s Agent 发来的帧超过读上限 %d MiB:多半是旧版 Agent 把整段大输出放进了结果帧"+
+					"(结果丢了,任务会被重投、再断一次)——把这台 Agent 升级到带大小上限的版本", wc.id, agentReadLimit>>20)
+			}
 			return
 		}
 		if msgType != websocket.MessageText {

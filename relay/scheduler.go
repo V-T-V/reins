@@ -272,6 +272,18 @@ func (s *Scheduler) executeRule(rule CronRule) {
 		Payload: rule.Payload,
 		Timeout: rule.Timeout,
 	}
+	// 单帧上限兜底(2026-12-27 第五轮第四十一批,见 tasksize.go):闸之前建下的超大规则——不建任务。
+	// 建了也投不出去,每次到点都会去断 Agent 的连接。
+	if n, tooBig := taskTooLarge(task); tooBig {
+		log.Printf("[scheduler] 规则 %s 的载荷 %d 字节超过上限 %d 字节,这次不执行", rule.ID, n, maxTaskPayloadBytes)
+		if s.relay != nil && s.relay.audit != nil {
+			s.relay.audit.Log(AuditEntry{
+				Event: "task_oversized", AgentID: rule.AgentID, Type: rule.TaskType, Operator: "cron:" + rule.ID,
+				Detail: fmt.Sprintf("规则 %s 的载荷 %d 字节,上限 %d MiB", rule.ID, n, maxTaskPayloadBytes>>20), Tenant: rule.Tenant,
+			})
+		}
+		return
+	}
 
 	// 持久化任务(复用 store;2026 租户加固:继承规则的租户)。锁只罩住「再看一眼规则 + 建任务」:
 	// 投递要写 WS(可能等到超时),不能拿着调度器的锁做。没开持久化时规则只在内存里,无从再看一眼,照旧执行。

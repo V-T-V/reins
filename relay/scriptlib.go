@@ -411,6 +411,11 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 	}
 	taskID := "scriptrun-" + fmt.Sprint(uniqueNano())
 	payload, _ := json.Marshal(proto.ScriptTask{Lang: lang, Content: content})
+	// 单帧上限(2026-12-27 第五轮第四十一批,见 tasksize.go):库里的脚本太大就拒掉——投出去 Agent 那头会断连接
+	if n, tooBig := payloadTooLarge(proto.TaskScript, payload); tooBig {
+		r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: proto.TaskScript, Payload: payload, AgentID: body.AgentID}, n, "脚本库运行 "+scope+"/"+name)
+		return
+	}
 	// 脚本库运行与 POST /api/tasks 的 script 类型过同一道命令策略——此前脚本库是策略旁路,
 	// Relay 侧的 allow-only 模式对它不生效。
 	if err := r.policy.CheckCommandPayload(proto.TaskScript, payload); err != nil {
