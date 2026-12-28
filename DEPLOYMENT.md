@@ -241,6 +241,8 @@ server {
 
 Relay 要知道自己的对外地址:`/api/bootstrap` 给出的一行安装命令、`/install.ps1` 里烘焙的地址都按 `-external-url` 生成。nginx 以 `/rmm/` 前缀反代,转发给 Relay 的请求只带主机名、不带前缀——不配这个参数,这两处给出的地址都不是对外可达的那个。
 
+`client_max_body_size 0` 是让 nginx 不先拦——大小由 Relay 自己按入口限(见 §7 的「请求体」一行):超过上限的回 413,应答里写明是哪个入口、上限多少;大脚本、大文件走文件传输。上限是常量,不是配置项。
+
 ```bash
 reins-relay -addr 127.0.0.1:7780 -external-url https://your-domain.com/rmm -token "<TOKEN>"
 ```
@@ -270,6 +272,7 @@ curl -k https://your-domain.com/rmm/healthz
 | 凭据 | Secret 管理 | `POST /api/secrets`(TTL+一次性) |
 | 命令 | 策略拦截 | 自动(Format-Volume/rm -rf 拦截) |
 | 录屏 | Session 记录 | 自动(asciinema v2) |
+| 请求体 | 读 JSON 的入口读之前就限(413 + 审计 `request_oversized`) | 自动:小请求 1 MiB、任务类 17 MiB、编排 64 MiB、注册 / 续签 64 KiB |
 
 ### 多凭据与租户隔离
 
