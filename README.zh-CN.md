@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1441-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1448-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -314,7 +314,7 @@ CI 三平台(windows/linux/darwin)编译门禁;workflow/playbook 的命令内容
 
 ### 内网直连传输(可选,推荐内网部署开启)
 
-Agent 配置 `xfer_listen` 后,同网段 CLI 的文件传输自动走直连(千兆线速),Relay 只做一次性票据授权;不可达自动回落中继,零配置成本:
+Agent 配置 `xfer_listen` 后,同网段 CLI 的文件传输自动走直连(千兆线速),Relay 只做一次性票据授权;不可达自动回落中继,零配置成本。读请求体有两道边界:两次读到数据之间最多等 30 秒——停住的按数据流中断断开(已收的部分留在 .part 里供续传),一直在发的不受影响;票据不对的请求(不读请求体就应答的 401)也一样,最多等 30 秒。
 
 ```json
 { "xfer_listen": ":7783" }
@@ -678,12 +678,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 454 |
-| 代码行 | 44,600+(非测试 .go,`wc -l`,2026-12-27 实测) |
+| Go 文件 | 457 |
+| 代码行 | 44,700+(非测试 .go,`wc -l`,2026-12-27 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1441(`^func Test` 全仓口径,2026-12-28) |
+| 测试用例 | 1448(`^func Test` 全仓口径,2026-12-29) |
 | 基准测试 | 37 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
