@@ -43,8 +43,7 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var task proto.TaskRequest
-	if err := json.NewDecoder(req.Body).Decode(&task); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &task, taskBodyLimit, "/api/tasks/stream") {
 		return
 	}
 	if task.TaskID == "" || task.AgentID == "" || task.Type == "" {

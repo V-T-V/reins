@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -54,8 +53,7 @@ func (r *Relay) handleTunnelOpen(w http.ResponseWriter, req *http.Request) {
 		Network  string `json:"network"`
 		Target   string `json:"target"`
 	}
-	if err := decodeJSON(req, &body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(err))
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/tunnel/open") {
 		return
 	}
 	if body.TunnelID == "" || body.AgentID == "" || body.Target == "" {
@@ -315,8 +313,7 @@ func (r *Relay) handleTunnelClose(w http.ResponseWriter, req *http.Request) {
 		AgentID  string `json:"agent_id"`
 		Reason   string `json:"reason"`
 	}
-	if err := decodeJSON(req, &body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(err))
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/tunnel/close") {
 		return
 	}
 	if body.AgentID != "" && !r.requireAgentAccess(w, id, body.AgentID) { // 2026 租户加固
@@ -336,11 +333,6 @@ func (r *Relay) handleTunnelClose(w http.ResponseWriter, req *http.Request) {
 		_ = conn.writeJSON(ctx, env)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tunnel_id": body.TunnelID, "closed": true})
-}
-
-// decodeJSON 从 req.Body 解析 JSON。
-func decodeJSON(req *http.Request, v any) error {
-	return json.NewDecoder(req.Body).Decode(v)
 }
 
 // 占位:避免 import io 未用(预留接口)

@@ -20,7 +20,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -52,8 +51,7 @@ func (r *Relay) handleTransferDirect(w http.ResponseWriter, req *http.Request) {
 		Path      string `json:"path"`
 		Direction string `json:"direction"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/transfer/direct") {
 		return
 	}
 	if body.AgentID == "" || body.Path == "" {
