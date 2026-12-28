@@ -33,13 +33,19 @@ func SetActiveSessionsSource(f func() int) {
 }
 
 // startMetricsServer 启动本地指标 HTTP 服务,随 ctx 退出。
-func startMetricsServer(ctx context.Context, addr string) {
+// newMetricsHandler metrics 监听的路由装配:handler 不读请求体,最外面套 drainBound——带着停住请求体的
+// POST 也要在空闲超时内拿到应答(见 agent/bodylimit.go)。测试里起的服务器用它,与真机同一种装配。
+func newMetricsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = fmt.Fprint(w, renderMetrics())
 	})
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	return drainBound{mux}
+}
+
+func startMetricsServer(ctx context.Context, addr string) {
+	srv := &http.Server{Addr: addr, Handler: newMetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

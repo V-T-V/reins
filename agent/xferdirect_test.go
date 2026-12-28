@@ -113,12 +113,8 @@ func startTestDirectServer(t *testing.T, ws string) *httptest.Server {
 	origPolicy := transfers.policy
 	transfers.SetPolicy(allowAllPaths)
 	t.Cleanup(func() { transfers.policy = origPolicy })
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /xfer/probe", xd.handleProbe)
-	mux.HandleFunc("POST /xfer/begin", xd.handleBegin)
-	mux.HandleFunc("POST /xfer/data", xd.handleData)
-	mux.HandleFunc("POST /xfer/fetch", xd.handleFetch)
-	srv := httptest.NewTLSServer(mux)
+	// 与 startXferDirect 同一种装配(newXferHandler:四个入口,外面套 drainBound)
+	srv := httptest.NewTLSServer(newXferHandler(xd))
 	t.Cleanup(srv.Close)
 	return srv
 }

@@ -204,6 +204,18 @@ func advertiseAddrs(listenAddr string, override []string) []string {
 	return out
 }
 
+// newXferHandler 直连监听的路由装配:四个入口,最外面套 drainBound——没读完请求体就应答的请求(票据不对的
+// 401 / 会话不在的 410),net/http 替它读掉剩下那一段的那一步也要有读超时(见 agent/bodylimit.go)。
+// 测试里起的服务器用它,与真机同一种装配。
+func newXferHandler(s *xferDirectServer) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /xfer/probe", s.handleProbe)
+	mux.HandleFunc("POST /xfer/begin", s.handleBegin)
+	mux.HandleFunc("POST /xfer/data", s.handleData)
+	mux.HandleFunc("POST /xfer/fetch", s.handleFetch)
+	return drainBound{next: mux}
+}
+
 // startXferDirect 启动直连监听(进程级,不随 WS 连接起伏)。
 // 监听失败返回错误(调用方降级为中继模式,不致命)。
 func startXferDirect(ctx context.Context, cfg Config) (*xferDirectServer, error) {
@@ -221,13 +233,8 @@ func startXferDirect(ctx context.Context, cfg Config) (*xferDirectServer, error)
 		addrs:  advertiseAddrs(cfg.XferListen, cfg.XferAdvertise),
 		dataTk: make(map[string]xferDataToken),
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /xfer/probe", s.handleProbe)
-	mux.HandleFunc("POST /xfer/begin", s.handleBegin)
-	mux.HandleFunc("POST /xfer/data", s.handleData)
-	mux.HandleFunc("POST /xfer/fetch", s.handleFetch)
 	s.srv = &http.Server{
-		Handler:           mux,
+		Handler:           newXferHandler(s),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
@@ -429,7 +436,10 @@ func (s *xferDirectServer) handleData(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 读 body 喂传输引擎(写文件 + 增量 hash + 终态)
+	// 读 body 喂传输引擎(写文件 + 增量 hash + 终态);两次读到数据之间最多等 bodyIdleTimeout——
+	// 客户端把数据发一半停住的,按「数据流中断」处理(收到的部分留着续传),不再陪着等
+	// (修前这里没有任何读超时:过了 begin 的客户端可以一直占着处理协程、连接和传输会话;真机 35 秒没应答)。
+	r.Body = &idleBody{rc: http.NewResponseController(w), body: r.Body, idle: bodyIdleTimeout}
 	buf := Get256K()
 	defer Put256K(buf)
 	for {
