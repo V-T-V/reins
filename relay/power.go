@@ -44,8 +44,7 @@ func (r *Relay) handlePower(w http.ResponseWriter, req *http.Request) {
 		Delay   int    `json:"delay"`
 		Message string `json:"message"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&raw); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &raw, jsonBodyLimit, "/api/power") {
 		return
 	}
 	if raw.AgentID == "" || raw.Op == "" {

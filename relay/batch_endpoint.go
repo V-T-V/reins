@@ -154,8 +154,7 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 		Timeout    int             `json:"timeout"`
 		MaxRetries int             `json:"max_retries"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, taskBodyLimit, "/api/batch") {
 		return
 	}
 	if body.Tag == "" || body.Type == "" {

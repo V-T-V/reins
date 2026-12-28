@@ -432,8 +432,7 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 		// Mode 二进制来源模式:download(默认)/path/inline。
 		Mode string `json:"mode,omitempty"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(err))
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/updates/apply") {
 		return
 	}
 	// 2026 租户加固:自更新替换目标机二进制——目标 Agent 归属校验

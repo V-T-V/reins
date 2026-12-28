@@ -127,8 +127,7 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		MaxConcurrency int             `json:"max_concurrency"`
 		Nodes          []dagSubmitNode `json:"nodes"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, dagBodyLimit, "/api/dag") {
 		return
 	}
 	if body.Name == "" {

@@ -31,6 +31,11 @@ import (
 
 // b41BigPayload 生成约 n 字节的 script 载荷。内容是随机的十六进制注释行:全是同一个字符的话,「看序列化后的大小」
 // 这类判定可能被内容骗过去(顺手也保证命令策略不会拦它——全是注释)。
+// b41JustOver 序列化后刚过任务体上限(16 MiB)、整个请求体又不到 17 MiB 的载荷大小(内容里的换行在 JSON 里占两个字符,序列化后
+// 约 1.03 倍)。第四十四批起,请求体超过 17 MiB 的在读的时候就被拒(413,审计 request_oversized),走不到任务体闸——
+// 这个文件测的是任务体闸,所以要挑「过了 16 MiB、没过 17 MiB」的;读之前就拒的那道闸在 body_limit_test.go。
+const b41JustOver = 16<<20 + 256<<10
+
 func b41BigPayload(n int) map[string]any {
 	rng := rand.New(rand.NewSource(41)) //nolint:gosec // 测试数据
 	var b strings.Builder
@@ -92,7 +97,7 @@ func TestOversizedTaskIsRejectedWhileTheAgentIsOffline(t *testing.T) {
 
 	body := isoTaskBody("b41-big-offline", agent)
 	body["type"] = proto.TaskScript
-	body["payload"] = b41BigPayload(17 << 20)
+	body["payload"] = b41BigPayload(b41JustOver)
 	res := isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks", isoAdmin, body), http.StatusRequestEntityTooLarge, "超过单帧预算的任务(Agent 离线)")
 	if msg, _ := res.body["error"].(string); !strings.Contains(msg, "16 MiB") {
 		t.Errorf("应答应当说清上限是多少,得到: %q", msg)
@@ -118,7 +123,7 @@ func TestOversizedTaskNeverReachesTheAgent(t *testing.T) {
 
 	body := isoTaskBody("b41-big-online", agent)
 	body["type"] = proto.TaskScript
-	body["payload"] = b41BigPayload(17 << 20)
+	body["payload"] = b41BigPayload(b41JustOver)
 	res := isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks", isoAdmin, body), http.StatusRequestEntityTooLarge, "超过单帧预算的任务(Agent 在线)")
 	if msg, _ := res.body["error"].(string); !strings.Contains(msg, "字节") || !strings.Contains(msg, "16 MiB") {
 		t.Errorf("应答应当说清这条任务有多大、上限是多少,得到: %q", msg)
@@ -192,7 +197,7 @@ func TestOversizedPayloadIsRejectedAtEveryEntryPoint(t *testing.T) {
 			if got := post("b41-e-"+c.slug+"-small", small); got != c.small {
 				t.Errorf("正常大小:状态码 = %d,期望 %d", got, c.small)
 			}
-			if got := post("b41-e-"+c.slug+"-big", b41BigPayload(17<<20)); got != http.StatusRequestEntityTooLarge {
+			if got := post("b41-e-"+c.slug+"-big", b41BigPayload(b41JustOver)); got != http.StatusRequestEntityTooLarge {
 				t.Errorf("超大:状态码 = %d,期望 413", got)
 			}
 			if c.what == "定时规则" {

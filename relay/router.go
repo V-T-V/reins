@@ -281,8 +281,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 		Payload json.RawMessage `json:"payload"`
 		Timeout int             `json:"timeout"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, taskBodyLimit, "/api/tasks/batch") {
 		return
 	}
 	if body.Tag == "" || body.Type == "" {
@@ -397,8 +396,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		AgentID string `json:"agent_id"`
 		Reason  string `json:"reason,omitempty"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/tasks/cancel") {
 		return
 	}
 	if body.TaskID == "" {
@@ -648,8 +646,7 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var task proto.TaskRequest
-	if err := json.NewDecoder(req.Body).Decode(&task); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &task, taskBodyLimit, "/api/tasks") {
 		return
 	}
 	if task.TaskID == "" {
@@ -1180,7 +1177,10 @@ func (r *Relay) handleUnbindAgent(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		AgentID string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/agents/unbind") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1238,7 +1238,10 @@ func (r *Relay) handleGenEnrollToken(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		AgentID string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/enroll-token") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1278,8 +1281,7 @@ func (r *Relay) handleEnroll(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var enroll proto.Enroll
-	if err := json.NewDecoder(req.Body).Decode(&enroll); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &enroll, enrollBodyLimit, "/api/enroll") {
 		return
 	}
 	if enroll.AgentID == "" || enroll.Token == "" || enroll.CSRPEM == "" {
@@ -1331,7 +1333,10 @@ func (r *Relay) handleRevokeAgent(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		AgentID string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/agents/revoke") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1672,7 +1677,10 @@ func (r *Relay) handleShellOpen(w http.ResponseWriter, req *http.Request) {
 		Rows    int    `json:"rows"`
 		Shell   string `json:"shell"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/shell/open") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1725,7 +1733,10 @@ func (r *Relay) handleShellInput(w http.ResponseWriter, req *http.Request) {
 		AgentID   string `json:"agent_id"`
 		DataB64   string `json:"data_b64"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.SessionID == "" {
+	if !r.readJSONLimited(w, req, &body, shellInputBodyLimit, "/api/shell/input") {
+		return
+	}
+	if body.SessionID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("session_id 不能为空")))
 		return
 	}
@@ -1793,7 +1804,10 @@ func (r *Relay) handleShellClose(w http.ResponseWriter, req *http.Request) {
 		SessionID string `json:"session_id"`
 		AgentID   string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.SessionID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/shell/close") {
+		return
+	}
+	if body.SessionID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("session_id 不能为空")))
 		return
 	}
@@ -2418,7 +2432,10 @@ func (r *Relay) handleRenew(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		CSRPEM string `json:"csr_pem"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.CSRPEM == "" {
+	if !r.readJSONLimited(w, req, &body, enrollBodyLimit, "/api/renew") {
+		return
+	}
+	if body.CSRPEM == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("csr_pem 不能为空")))
 		return
 	}

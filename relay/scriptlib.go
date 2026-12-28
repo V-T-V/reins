@@ -475,7 +475,9 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 		AgentID string `json:"agent_id"`
 		Timeout int    `json:"timeout"`
 	}
-	json.NewDecoder(req.Body).Decode(&body)
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/scripts/<name>/run") {
+		return
+	}
 	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
