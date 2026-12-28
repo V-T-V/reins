@@ -338,8 +338,12 @@ func (r *Relay) handleScriptUpload(w http.ResponseWriter, req *http.Request) {
 		Content string `json:"content"`
 	}
 	// 请求体按上限截着读:修前整段读进内存再解析,脚本多大都收
-	raw, err := io.ReadAll(io.LimitReader(req.Body, scriptBodyLimit+1))
+	raw, err := io.ReadAll(io.LimitReader(withIdleTimeout(w, req), scriptBodyLimit+1))
 	if err != nil {
+		if bodyTimedOut(err) {
+			writeBodyTimeout(w, "/api/scripts")
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
 		return
 	}

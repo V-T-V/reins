@@ -273,6 +273,7 @@ curl -k https://your-domain.com/rmm/healthz
 | 命令 | 策略拦截 | 自动(Format-Volume/rm -rf 拦截) |
 | 录屏 | Session 记录 | 自动(asciinema v2) |
 | 请求体 | 读 JSON 的入口读之前就限(413 + 审计 `request_oversized`) | 自动:小请求 1 MiB、任务类 17 MiB、编排 64 MiB、注册 / 续签 64 KiB |
+| 请求体停住 | 两次读到数据之间最多等 30 秒,到点 408 并关连接(一直在发的不受影响) | 自动;`drainBound` 网关整个生效——401 / 404 / 503 / 413 这些不读请求体就应答的入口也一样。更新包上限 512 MiB(Content-Length 超了不读就拒) |
 
 ### 多凭据与租户隔离
 

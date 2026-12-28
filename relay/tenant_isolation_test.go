@@ -277,10 +277,8 @@ func newIsoRelay(t *testing.T) (*Relay, *httptest.Server, string) {
 	scriptLib = lib
 	t.Cleanup(func() { scriptLib = oldLib })
 
-	mux := http.NewServeMux()
-	r.registerHTTP(mux)
-	mux.HandleFunc("/agent", r.handleAgentWS)
-	srv := httptest.NewServer(mux)
+	// 与真机同一种装配(newHTTPHandler:路由 + /agent + 控制台,外面套 drainBound)
+	srv := httptest.NewServer(newHTTPHandler(r))
 	t.Cleanup(srv.Close)
 	return r, srv, dir
 }

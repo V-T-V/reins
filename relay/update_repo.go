@@ -193,6 +193,10 @@ func (r *UpdateRepo) Save(version string, reader io.Reader) (string, string, err
 	h := sha256.New()
 	w := io.MultiWriter(f, h)
 	if _, err := io.Copy(w, reader); err != nil {
+		// 先关再删:Windows 上打开着的文件删不掉(共享冲突)。此前删的时候文件还开着、删不掉也不看结果——上传到一半断了
+		// (客户端断线)就在版本仓库里留下半截的 .exe,List() 把它当一个版本列出来;显式版本号重传失败时,半截的还会
+		// 顶掉原来的那个版本。(2026-12-28 第五轮第四十五批,新用例抓到的)
+		_ = f.Close()
 		os.Remove(binPath)
 		return "", "", err
 	}
@@ -279,6 +283,10 @@ func (r *Relay) handleUpdateList(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"versions": versions, "count": len(versions), "enabled": true})
 }
 
+// updatePackageLimit 更新包(/api/updates/upload)的大小上限:Agent 的二进制十几 MiB,给到 512 MiB。
+// 没有上限时,拿着全局 admin 凭据的客户端可以一直往版本仓库里写(磁盘写满为止)。常量,留给所有者。
+var updatePackageLimit int64 = 512 << 20
+
 // handleUpdateUpload POST /api/updates/upload?version=v1.2.0 —— 上传新版本二进制。
 // body = 原始二进制(stream-through 落盘 + SHA256)。
 // 路由上是 RequireGlobalAdmin("update.push"):更新仓库是全 Relay 共享的,上传的二进制会被
@@ -294,9 +302,23 @@ func (r *Relay) handleUpdateUpload(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	version := req.URL.Query().Get("version")
-	savedVersion, sha, err := r.updateRepo.Save(version, req.Body)
+	// 大小上限:先按 Content-Length 看一眼(不用读就知道超了的);读的时候再按上限截着——超了报错,已经写下的半截由 Save 删掉
+	if req.ContentLength > updatePackageLimit {
+		log.Printf("[update] 拒绝超大更新包:Content-Length %d 字节 > 上限 %s", req.ContentLength, humanBytes(updatePackageLimit))
+		writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("更新包过大:上限是 %s", humanBytes(updatePackageLimit))))
+		return
+	}
+	savedVersion, sha, err := r.updateRepo.Save(version, &cappedReader{r: withIdleTimeout(w, req), left: updatePackageLimit + 1})
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("保存失败: %w", err)))
+		switch {
+		case errors.Is(err, errBodyTooLarge):
+			log.Printf("[update] 拒绝超大更新包:超过上限 %s", humanBytes(updatePackageLimit))
+			writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("更新包过大:上限是 %s", humanBytes(updatePackageLimit))))
+		case bodyTimedOut(err):
+			writeBodyTimeout(w, "/api/updates/upload")
+		default:
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("保存失败: %w", err)))
+		}
 		return
 	}
 	if r.audit != nil {

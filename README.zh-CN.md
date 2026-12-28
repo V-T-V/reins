@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-1426-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1441-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
 [![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
@@ -678,12 +678,12 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 451 |
-| 代码行 | 44,500+(非测试 .go,`wc -l`,2026-12-27 实测) |
+| Go 文件 | 454 |
+| 代码行 | 44,600+(非测试 .go,`wc -l`,2026-12-27 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 1426(`^func Test` 全仓口径,2026-12-28) |
+| 测试用例 | 1441(`^func Test` 全仓口径,2026-12-28) |
 | 基准测试 | 37 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
@@ -693,7 +693,7 @@ info, _ := c.Sysinfo("agent-1")
 - **Windows Agent 一等公民**;Linux Agent 覆盖 script/monitor + 15 组方言化运维命令(约 85%)——已在 Ubuntu 24.04/WSL2 实测全链路(linux relay+agent+sh 脚本执行+方言化 sysinfo,Windows CLI 跨系统操作)。
 - **单 Relay 是目前唯一的部署形态**:多 Relay 之间共享状态(Redis 后端、事件联邦)没有实现;Agent 的 `relay_urls` 只是连不上时改连下一个 Relay,两边状态各管各的。单 Relay 的实际上限没有压测数据。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
-- **大小上限是写死的常量,不是配置项**:任务体序列化后超过 16 MiB 的,所有入口都回 413,不排队;Agent 的结果里 stdout、stderr 各最多留开头 8 MiB,带 `truncated` / `stdout_bytes` / `stderr_bytes` 与末尾一行说明,结果帧不超过 24 MiB(放不进一帧的结构化数据会放弃、任务结果改成失败并说明原因);定时规则的请求体上限 1 MiB;读 JSON 请求体的 20 个入口读之前就限——小请求 1 MiB、任务类 17 MiB(16 ~ 17 MiB 之间照旧走任务体那道闸)、编排 64 MiB、注册 / 续签 64 KiB,超过的回 413 并记审计 `request_oversized`,请求体不解码。只管读多少、不管读多快:请求体没有读超时。大脚本、大文件请走文件传输,落到 Agent 上再执行。升级之前的 Agent / Relay 遇到超大帧还是会断连接——两端都要升级。
+- **大小上限是写死的常量,不是配置项**:任务体序列化后超过 16 MiB 的,所有入口都回 413,不排队;Agent 的结果里 stdout、stderr 各最多留开头 8 MiB,带 `truncated` / `stdout_bytes` / `stderr_bytes` 与末尾一行说明,结果帧不超过 24 MiB(放不进一帧的结构化数据会放弃、任务结果改成失败并说明原因);定时规则的请求体上限 1 MiB;读 JSON 请求体的 20 个入口读之前就限——小请求 1 MiB、任务类 17 MiB(16 ~ 17 MiB 之间照旧走任务体那道闸)、编排 64 MiB、注册 / 续签 64 KiB,超过的回 413 并记审计 `request_oversized`,请求体不解码。只管读多少,「等多久」管的是两次读到数据之间——最多 30 秒,到点回 408 并关掉连接(一直在发的不受影响);不读请求体就应答的入口(401/404/413)也一样,net/http 替读剩下那一段的超时同样有上限;更新包上限 512 MiB(Content-Length 超了不读就拒)。大脚本、大文件请走文件传输,落到 Agent 上再执行。升级之前的 Agent / Relay 遇到超大帧还是会断连接——两端都要升级。
 - **Secret 是「存」,不是「注入」**:`POST /api/secrets` 把值存在 Relay 内存里、给一个 `sec_…` 的 ref(默认 1 小时过期,不给 `one_time:false` 就是一次性)。任务 payload 里的 `secret_ref` 没有任何环节会替换——Relay、Agent 都不做这一步,存进去的凭据只能用 `GET /api/secrets/{ref}` 显式取。脚本库(`POST /api/scripts`)同理是「存」不是「沙箱」:名字要在哪个平台上都建得出来(不含 Windows 设备名、冒号、结尾的点或空格、控制字符——否则 400),单个脚本上限 8 MiB、Secret 的请求体上限 64 KiB(超过 413)。
 - **Webhook 告警是尽力而为**:`-webhooks` / `REINS_WEBHOOKS` 的每一项可以带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带前缀按主机名认(`hooks.slack.com` / `oapi.dingtalk.com` / `qyapi.weixin.qq.com`),其余地址发通用 JSON。没发成功(HTTP ≥ 400、连不上、钉钉 / 企业微信 errcode ≠ 0)记进 `webhook_failed_total`(`/api/metrics` 与 `/metrics` 都有),每个地址每分钟至多一条 WARN;不重试。每个地址一条队列(1024 条,满了丢最旧);钉钉 / 企业微信地址每 3 秒至多一条——积压的告警晚到,不丢。请求没有签名,也没有「Agent 恢复上线」事件。任务失败告警带退出码与 stderr 的末尾 500 字节——任务输出里别放敏感信息。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。

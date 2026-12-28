@@ -192,8 +192,12 @@ func (r *Relay) handleSecretPut(w http.ResponseWriter, req *http.Request) {
 		// 租户身份的凭据固定在本租户,此字段被忽略。
 		Tenant string `json:"tenant"`
 	}
-	raw, err := io.ReadAll(io.LimitReader(req.Body, secretBodyLimit+1))
+	raw, err := io.ReadAll(io.LimitReader(withIdleTimeout(w, req), secretBodyLimit+1))
 	if err != nil {
+		if bodyTimedOut(err) {
+			writeBodyTimeout(w, "/api/secrets")
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
 		return
 	}
