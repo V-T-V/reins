@@ -12,14 +12,17 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// auditQueryCap 单次查询扫描的匹配记录上限(防超大审计文件撑爆内存;
-// 正常运维场景远达不到,超限时 total 如实反映截断值)。
+// auditQueryCap 单次查询保留的匹配记录上限(防超大审计文件撑爆内存;正常运维场景远达不到)。
+// 超限时留下的是**最新**的 auditQueryCap 条(从文件末尾往前扫、扫够就停),应答带 truncated=true、total 只是下限
+// (第五轮第三十五批——此前从文件头扫到第 auditQueryCap 条匹配就停,留下的是最早的那些:窗口里一超过上限,
+// 最新的记录永远翻不到,应答里也没有任何标记)。
 const auditQueryCap = 20000
 
 // auditQueryFilter 查询过滤条件(纯数据,便于单元测试)。
@@ -36,11 +39,16 @@ type auditQueryFilter struct {
 //
 //	event=task_submitted   精确匹配,逗号分隔多值(task_submitted,task_failed)
 //	agent_id=agent-1       精确匹配
-//	since=24h              只看最近(Go duration,默认 24h;0s=不限)
-//	offset=0&limit=50      分页(默认 0/50,limit 上限 500)
+//	since=24h              只看最近(写法见 parseAuditSince:30m / 24h / 7d / 毫秒时间戳;0s 或不传=不限)
+//	offset=0&limit=50      分页(默认 0/50,limit 1 ~ 500)
 //
-// 响应: {"entries":[…含 prev_hash/this_hash], "count":N, "total":M, "offset":O, "limit":L}
+// 参数写错一律 400 并说明怎么写(第五轮第三十四批——此前 since 写错悄悄不限时间、limit > 500 和 offset 非法悄悄用默认值;
+// since=0s 被算成「此刻以后」,控制台「全部」那个选项发的就是它)。
+//
+// 响应: {"entries":[…含 prev_hash/this_hash], "count":N, "total":M, "offset":O, "limit":L, "truncated":B}
 // 排序: 新的在前(浏览器第一页看最新;与 export 的文件序旧→新相反)。
+// truncated=true:匹配的记录超过 auditQueryCap 条,只能翻最新的 auditQueryCap 条(offset ≥ 上限是空页),total 是下限(= 上限);
+// 更早的把时间窗收窄(since 传毫秒时间戳)或按事件 / Agent 筛选,要整段拿用 export。
 func (r *Relay) handleAuditQuery(w http.ResponseWriter, req *http.Request) {
 	_, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -63,32 +71,37 @@ func (r *Relay) handleAuditQuery(w http.ResponseWriter, req *http.Request) {
 	}
 	f.AgentID = req.URL.Query().Get("agent_id")
 
-	sinceMs := int64(0)
+	// 不传 since = 不限时间(一直是这个行为;此前注释写的是「默认 24h」)
 	if s := req.URL.Query().Get("since"); s != "" {
-		if d, err := time.ParseDuration(s); err == nil {
-			sinceMs = time.Now().Add(-d).UnixMilli()
-		} else if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
-			// 允许直接传毫秒时间戳(下界)
-			sinceMs = ms
+		ms, err := parseAuditSince(s, time.Now())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errMap(err))
+			return
 		}
+		f.SinceMs = ms
 	}
-	f.SinceMs = sinceMs
 
 	offset := 0
 	if o := req.URL.Query().Get("offset"); o != "" {
-		if n, err := strconv.Atoi(o); err == nil && n > 0 {
-			offset = n
+		n, err := strconv.Atoi(o)
+		if err != nil || n < 0 {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("offset 只认 0 或正整数,实际 %q", o)))
+			return
 		}
+		offset = n
 	}
 	limit := 50
 	if l := req.URL.Query().Get("limit"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 500 {
-			limit = n
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 || n > 500 {
+			writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("limit 只认 1 ~ 500 的整数,实际 %q", l)))
+			return
 		}
+		limit = n
 	}
 
-	// 读文件 + 过滤(单遍扫描:性能轮 2026-11-14,见 queryAuditFile)
-	matched := queryAuditFile(r.audit.Path(), f)
+	// 读文件 + 过滤(单遍扫描:性能轮 2026-11-14,见 queryAuditFile):留下的是最新的 auditQueryCap 条
+	matched, truncated := queryAuditFile(r.audit.Path(), f)
 
 	// 新的在前
 	sort.SliceStable(matched, func(i, j int) bool {
@@ -111,11 +124,12 @@ func (r *Relay) handleAuditQuery(w http.ResponseWriter, req *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"entries": page,
-		"count":   len(page),
-		"total":   total,
-		"offset":  offset,
-		"limit":   limit,
+		"entries":   page,
+		"count":     len(page),
+		"total":     total,
+		"offset":    offset,
+		"limit":     limit,
+		"truncated": truncated,
 	})
 }
 
@@ -142,14 +156,15 @@ func readAuditFile(path string) []auditRecord {
 }
 
 // filterAuditEntries 按条件过滤(纯函数,单测口径保留;handler 热路径走 queryAuditFile)。
-// 匹配数超过 auditQueryCap 截断。
-func filterAuditEntries(entries []auditRecord, f auditQueryFilter) []auditRecord {
+// 从末尾往前扫,只留最新的 auditQueryCap 条匹配(返回仍是文件顺序,旧的在前);truncated = 匹配数超过上限。
+func filterAuditEntries(entries []auditRecord, f auditQueryFilter) (out []auditRecord, truncated bool) {
 	eventSet := make(map[string]bool, len(f.Events))
 	for _, e := range f.Events {
 		eventSet[e] = true
 	}
-	var out []auditRecord
-	for _, e := range entries {
+	out = make([]auditRecord, 0, min(len(entries), auditQueryCap))
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
 		if f.SinceMs != 0 && e.TS < f.SinceMs {
 			continue
 		}
@@ -162,12 +177,21 @@ func filterAuditEntries(entries []auditRecord, f auditQueryFilter) []auditRecord
 		if f.Tenant != "" && e.Tenant != f.Tenant {
 			continue
 		}
-		out = append(out, e)
 		if len(out) >= auditQueryCap {
+			truncated = true // 已经留满,再往前还有匹配:不用再扫
 			break
 		}
+		out = append(out, e)
 	}
-	return out
+	reverseRecords(out)
+	return out, truncated
+}
+
+// reverseRecords 原地反转(把「新的在前」收下来的还原成文件顺序)。
+func reverseRecords(s []auditRecord) {
+	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
 }
 
 // queryAuditFile 单遍完成"读文件+过滤"(性能轮 2026-11-14)。
@@ -182,11 +206,14 @@ func filterAuditEntries(entries []auditRecord, f auditQueryFilter) []auditRecord
 //   - splitLines(audit.go,VerifyChain 同款)零切分行,不发生拷贝
 //   - 必要条件子串预筛:精确匹配 agent_id/event 的行,其 JSON 文本必含该值子串
 //     (仅对 JSON 安全串生效,见 jsonSafePlain);子串不命中直接跳过整行 unmarshal
-//   - 结果按行数预分配
-func queryAuditFile(path string, f auditQueryFilter) []auditRecord {
+//   - 结果按行数预分配(最多到 auditQueryCap:留的只是最新的那些)
+//
+// 从文件末尾往前扫(第五轮第三十五批):审计文件是旧的在前,末尾就是最新的记录——留满 auditQueryCap 条再碰到一条匹配
+// 就停,truncated=true。此前从文件头扫,超过上限时留下的是最早的那些、最新的记录翻不到。
+func queryAuditFile(path string, f auditQueryFilter) (out []auditRecord, truncated bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	lines := splitLines(data)
 
@@ -216,8 +243,9 @@ func queryAuditFile(path string, f auditQueryFilter) []auditRecord {
 		tenantNeedle = []byte(f.Tenant)
 	}
 
-	out := make([]auditRecord, 0, len(lines))
-	for _, line := range lines {
+	out = make([]auditRecord, 0, min(len(lines), auditQueryCap))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
 		if len(line) == 0 {
 			continue
 		}
@@ -248,12 +276,14 @@ func queryAuditFile(path string, f auditQueryFilter) []auditRecord {
 		if f.Tenant != "" && rec.Tenant != f.Tenant {
 			continue
 		}
-		out = append(out, rec)
 		if len(out) >= auditQueryCap {
+			truncated = true // 已经留满,再往前还有匹配:不用再扫
 			break
 		}
+		out = append(out, rec)
 	}
-	return out
+	reverseRecords(out)
+	return out, truncated
 }
 
 // jsonSafePlain 判断 s 的 JSON 编码是否与原串逐字节相同
@@ -279,3 +309,55 @@ func containsAnyBytes(line []byte, needles [][]byte) bool {
 	}
 	return false
 }
+
+// parseAuditSince 解析审计端点的 since(查询与导出共用;返回毫秒下界,0 = 不限时间):
+//
+//	30m / 24h / 168h   Go duration
+//	7d / 1d12h         天数(1d = 24h)——time.ParseDuration 不认 d:导出的注释一直写着 since=7d,实际悄悄按 1 小时
+//	0 / 0s / 0d        不限时间(控制台「全部」发的是 0s:此前被算成「此刻以后」,一条都查不出来)
+//	1700000000123      毫秒时间戳
+//
+// 写错返回错误(调用方回 400),不再悄悄按别的值算:此前同一个写错的值,查询悄悄不限时间、导出悄悄按 1 小时。
+func parseAuditSince(s string, now time.Time) (int64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	bad := fmt.Errorf("since 不认识 %q:写成 30m / 24h / 7d 这样的时长,或毫秒时间戳;0s = 不限", s)
+	if m := auditSinceDays.FindStringSubmatch(s); m != nil {
+		days, err := strconv.Atoi(m[1])
+		if err != nil || days > 365*100 {
+			return 0, bad
+		}
+		d := time.Duration(days) * 24 * time.Hour
+		if m[2] != "" {
+			rest, err := time.ParseDuration(m[2])
+			if err != nil {
+				return 0, bad
+			}
+			d += rest
+		}
+		if d == 0 {
+			return 0, nil
+		}
+		return now.Add(-d).UnixMilli(), nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return 0, bad
+		}
+		if d == 0 {
+			return 0, nil
+		}
+		return now.Add(-d).UnixMilli(), nil
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ms < 0 {
+			return 0, bad
+		}
+		return ms, nil
+	}
+	return 0, bad
+}
+
+// auditSinceDays 「天数」写法:7d、1d12h(天数后面可以再接一段 Go duration)。
+var auditSinceDays = regexp.MustCompile(`^(\d+)d((?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))*)$`)

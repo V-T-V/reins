@@ -44,8 +44,7 @@ func (r *Relay) handlePower(w http.ResponseWriter, req *http.Request) {
 		Delay   int    `json:"delay"`
 		Message string `json:"message"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&raw); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &raw, jsonBodyLimit, "/api/power") {
 		return
 	}
 	if raw.AgentID == "" || raw.Op == "" {
@@ -77,7 +76,7 @@ func (r *Relay) handlePower(w http.ResponseWriter, req *http.Request) {
 		Message: raw.Message,
 	}
 	payload, _ := json.Marshal(body)
-	taskID := "power-" + raw.AgentID + "-" + fmt.Sprint(time.Now().UnixNano())
+	taskID := "power-" + raw.AgentID + "-" + fmt.Sprint(uniqueNano())
 	task := proto.TaskRequest{
 		TaskID:  taskID,
 		Type:    proto.TaskPower,
@@ -86,10 +85,13 @@ func (r *Relay) handlePower(w http.ResponseWriter, req *http.Request) {
 		Timeout: 30,
 	}
 
-	// 持久化
+	// 持久化(新建:ID 已存在时不覆盖——裸的纳秒戳在 Windows 上同一瞬间会撞,同时提交的电源操作曾互相覆盖)
 	if r.store != nil {
 		now := time.Now().UnixMilli()
-		r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant})
+		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
+			return
+		}
 	}
 
 	// 找连接投递

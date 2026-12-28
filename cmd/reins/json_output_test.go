@@ -12,6 +12,8 @@ import (
 )
 
 // captureStdout 劫持 stdout 执行 fn,返回期间写入的内容(用于断言 CLI 输出)。
+// 边执行边排空管道:Windows 的 os.Pipe 缓冲只有 4KB,若等 fn 返回再读,
+// 输出超过 4KB 的命令(printUsage 约 8KB)会在写管道处永久阻塞。
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 	old := os.Stdout
@@ -20,11 +22,16 @@ func captureStdout(t *testing.T, fn func()) string {
 		t.Fatalf("创建管道失败: %v", err)
 	}
 	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		r.Close()
+		done <- string(b)
+	}()
 	fn()
 	w.Close()
 	os.Stdout = old
-	out, _ := io.ReadAll(r)
-	return string(out)
+	return <-done
 }
 
 // withJSONMode 临时开启 JSON 输出模式。

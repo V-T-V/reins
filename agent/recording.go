@@ -1,7 +1,7 @@
 // Package main — Shell 会话录屏(L1 神级提升)。
 //
 // asciinema v2 格式录制 shell 会话,用于安全审计/取证回放。
-// 每个 shell 会话的 stdout/stderr 都被记录,会话结束后归档。
+// 每个 shell 会话的 stdout 都被记录(stderr 是噪音,不记),写在 Agent 程序目录下的 recordings/<会话 ID>.cast。
 //
 // 格式(asciinema v2):
 //

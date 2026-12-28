@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -94,11 +95,21 @@ func (r *Relay) handleBootstrap(w http.ResponseWriter, req *http.Request) {
 	// (2026-11-30 发版冒烟逮住)。
 	host := getLocalIP()
 	port := addrPort(r.cfg.Addr)
+	// host / port 会被拼进一行 PowerShell 命令的单引号串:非法值当场报错,不照拼
 	if q := req.URL.Query().Get("host"); q != "" {
+		if !bakeableHost(q) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host 参数只允许域名 / IP 与端口字符(如 10.0.0.5 或 relay.example)"})
+			return
+		}
 		host = q
 	}
 	if q := req.URL.Query().Get("port"); q != "" {
-		port = q
+		n, err := strconv.Atoi(q)
+		if err != nil || n < 1 || n > 65535 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "port 参数必须是 1~65535 的整数"})
+			return
+		}
+		port = strconv.Itoa(n)
 	}
 
 	// 推导 scheme(http vs https)
@@ -129,11 +140,13 @@ func (r *Relay) emitBootstrap(w http.ResponseWriter, serverURL, relayURL, ownTok
 	// 带 Token 时 iex 不接受命名参数,须用 scriptblock 形式;
 	// 配了 InstallToken 时 Token 已服务端烘焙,零参数形态即可(目标机器连 Token 都不用传)。
 	stripBOM := ") -replace '^\\uFEFF') -replace '^\\u00EF\\u00BB\\u00BF'"
-	oneLine := "iex (((irm '" + serverURL + "/install.ps1'" + stripBOM + ")"
+	// 地址与 Token 都按 PowerShell 单引号字面量转义(ExternalURL / 凭据是运维配置的,带 ' 时不能拼出别的命令)
+	urlPS := psSingleQuotedInner(serverURL)
+	oneLine := "iex (((irm '" + urlPS + "/install.ps1'" + stripBOM + ")"
 	if ownToken != "" && !r.cfg.Dev && r.cfg.InstallToken == "" {
-		oneLine = "& ([scriptblock]::Create((((irm '" + serverURL + "/install.ps1'" + stripBOM + "))) -Token '" + ownToken + "'"
+		oneLine = "& ([scriptblock]::Create((((irm '" + urlPS + "/install.ps1'" + stripBOM + "))) -Token '" + psSingleQuotedInner(ownToken) + "'"
 	}
-	devCmd := "iex (((irm '" + serverURL + "/install.ps1'" + stripBOM + ")"
+	devCmd := "iex (((irm '" + urlPS + "/install.ps1'" + stripBOM + ")"
 
 	info := bootstrapInfo{
 		ServerURL:        serverURL,

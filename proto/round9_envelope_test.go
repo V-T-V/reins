@@ -9,6 +9,7 @@ import (
 
 // TestNewEnvelopeFieldsPopulated 构造后必填字段(Version/Type/From/ID/TS)填充。
 func TestNewEnvelopeFieldsPopulated(t *testing.T) {
+	before := time.Now().UnixMilli()
 	env, err := NewEnvelope(TypeHeartbeat, "agent-1", "relay", Heartbeat{AgentID: "a", Seq: 1})
 	if err != nil {
 		t.Fatalf("NewEnvelope: %v", err)
@@ -28,8 +29,10 @@ func TestNewEnvelopeFieldsPopulated(t *testing.T) {
 	if env.TS == 0 {
 		t.Error("TS 不应为 0")
 	}
-	if env.TS > time.Now().UnixMilli()+1000 {
-		t.Error("TS 不应是未来时间")
+	// TS 是墙钟毫秒,落在「构造前取的 now」到「断言时取的 now」附近(前后各留 3 秒)。
+	// 以前是拿构造时的 TS 去比断言时的 now + 1 秒:墙钟被回拨超过 1 秒就红。
+	if env.TS < before-3000 || env.TS > time.Now().UnixMilli()+3000 {
+		t.Errorf("TS=%d 不在合理范围(构造前 %d 毫秒到现在)", env.TS, before)
 	}
 }
 

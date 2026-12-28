@@ -13,6 +13,7 @@ package proto
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -109,6 +110,21 @@ var ValidTaskTypes = map[string]bool{
 
 // IsValidTaskType 判断是否为已知任务类型。
 func IsValidTaskType(t string) bool { return ValidTaskTypes[t] }
+
+// 能力标记:出现在 Register.Capabilities 里,但不是任务类型(不对应任何 executor)。
+// Agent 上报(agent/connection.go 的 advertisedCaps)与 Relay 注册收敛
+// (relay/register_sanitize.go)共用这一份定义:往 Agent 加新标记必须登记在这里,
+// 否则会被 Relay 当成未知能力丢掉。
+const (
+	CapShell      = "shell"       // 交互式终端会话(I1)
+	CapXferOffset = "xfer_offset" // 文件分片下载 offset/limit(S4)
+	CapUpdateDL   = "update_dl"   // update 任务支持 download_url 模式(Agent 自己 HTTP 拉取)
+)
+
+// IsKnownCapability 判断能力名是否已知:任务类型或能力标记。
+func IsKnownCapability(c string) bool {
+	return ValidTaskTypes[c] || c == CapShell || c == CapXferOffset || c == CapUpdateDL
+}
 
 // P0-P2 修复:协议版本校验。
 // 当前只支持 v1,未来演进时需放宽或协商。
@@ -245,15 +261,25 @@ type TaskResult struct {
 	Data     json.RawMessage `json:"data,omitempty"` // 结构化结果（截图 base64、元素坐标等）
 	Duration int             `json:"duration_ms"`
 	Error    string          `json:"error,omitempty"`
+	// 2026-12-27 第五轮第四十一批:stdout / stderr 因超过上限被截断(保留开头部分,末尾有一行说明);
+	// 放不下整帧的结构化数据(data)被放弃时也置位。StdoutBytes / StderrBytes 是截断前的完整字节数——只在被截时带。
+	Truncated   bool  `json:"truncated,omitempty"`
+	StdoutBytes int64 `json:"stdout_bytes,omitempty"`
+	StderrBytes int64 `json:"stderr_bytes,omitempty"`
 }
 
-// TaskProgress 长任务（browse/guiclick）的流式进度。
+// TaskProgress 长任务的流式进度。
 type TaskProgress struct {
 	TaskID  string `json:"task_id"`
 	Step    string `json:"step"`    // 当前步骤标识
-	Message string `json:"message"` // 人类可读描述
+	Message string `json:"message"` // 人类可读描述;Step == StepStdout 时是 stdout 的一块原样字节
 	Percent int    `json:"percent"` // 0-100
 }
+
+// StepStdout TaskProgress.Step 的约定值:实时输出。powershell / script 任务的 stdout 分块外送,
+// Message 是原样字节(含换行、可能切在行中间,Percent 恒为 0),不是人类可读的进度文案。
+// 执行器产生(executors)、Agent 原样上报、Relay 原样转发、CLI 原样打印。
+const StepStdout = "stdout"
 
 // --- 各任务类型的 Payload ---
 
@@ -410,6 +436,53 @@ type FileTransferReady struct {
 	ResumeOffset int64  `json:"resume_offset"`  // 已落盘字节数，发送方 Seek 到此偏移
 	Size         int64  `json:"size,omitempty"` // download 时 Agent 回填
 	Reason       string `json:"reason,omitempty"`
+	// Refuse 拒绝的种类(Accepted=false 时才有;2026-12-24)。Relay 与 Agent 的直连监听按它定 HTTP
+	// 状态码,CLI 按状态码定退出码。以前除了策略拦截,文件不存在 / 路径被占用 / 打开失败也都被
+	// 报成「策略拦截」的专用退出码。不带的旧 Agent 按原因里的固定说法认(见 RefusalHTTPStatus)。
+	Refuse string `json:"refuse,omitempty"`
+}
+
+// 传输被拒绝的种类。
+const (
+	RefusePolicy   = "policy"    // 路径策略拒绝——终态,换个路径或改策略
+	RefuseBusy     = "busy"      // 同一个路径 / ID 上还有别的传输,等一会儿再试
+	RefuseNotFound = "not_found" // 要下载的文件不存在
+	RefuseIO       = "io"        // Agent 那头打开 / 读写文件失败
+	RefuseInvalid  = "invalid"   // 请求本身不对(偏移越界之类)
+)
+
+// RefusalHTTPStatus 把拒绝的种类翻成 HTTP 状态码(Relay 的上传 / 下载与 Agent 的直连 begin 共用)。
+// 种类是 Agent 自报的字符串,这里只拿它在固定的几张表里挑一个状态码。
+// 旧 Agent 不带种类:按原因里的固定说法认;认不出的按 I/O 失败算——只有带「路径策略拒绝」的才是策略拦截。
+func RefusalHTTPStatus(refuse, reason string) int {
+	switch refuse {
+	case RefusePolicy:
+		return 403
+	case RefuseBusy:
+		return 409
+	case RefuseNotFound:
+		return 404
+	case RefuseIO:
+		return 500
+	case RefuseInvalid:
+		return 400
+	}
+	for _, prefix := range []string{"路径策略拒绝", "该路径正在被另一个传输占用", "传输 ID 已在进行中", "文件不存在"} {
+		if strings.HasPrefix(reason, prefix) {
+			switch prefix {
+			case "路径策略拒绝":
+				return 403
+			case "文件不存在":
+				return 404
+			default:
+				return 409
+			}
+		}
+	}
+	if strings.HasPrefix(reason, "offset ") {
+		return 400
+	}
+	return 500
 }
 
 // FileTransferProgress 传输进度。
@@ -434,6 +507,9 @@ type FileTransferComplete struct {
 type FileTransferCancel struct {
 	TransferID string `json:"transfer_id"`
 	Reason     string `json:"reason,omitempty"`
+	// KeepPartial:客户端的数据流断了,不是有人要丢弃这次上传——Agent 放掉会话、留下已收到的
+	// .part 给续传(2026-12-24)。不认这个字段的旧 Agent 照旧删 .part。
+	KeepPartial bool `json:"keep_partial,omitempty"`
 }
 
 // --- Phase 1 内网直连传输票据 ---

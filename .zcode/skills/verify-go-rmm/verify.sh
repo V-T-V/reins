@@ -118,7 +118,7 @@ cmd_doctor() {
   fi
 
   ( cd "$REPO_ROOT" && go test ./proto/ -count=1 > "$RUN_DIR/test-proto.log" 2>&1 )
-  if [ $? -eq 0 ]; then record PASS "go test ./proto/" "rc=0（快测档；relay 全包约 10s+、14 包全量按需手动）"
+  if [ $? -eq 0 ]; then record PASS "go test ./proto/" "rc=0（快测档；relay 全包约 10s+、15 包全量按需手动）"
   else record FAIL "go test ./proto/" "rc!=0——看 $RUN_DIR/test-proto.log"
   fi
 

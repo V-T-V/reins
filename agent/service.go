@@ -23,6 +23,9 @@ type program struct {
 	cancel context.CancelFunc
 }
 
+// serviceNew 按服务描述造一个 svc.Service(默认是 kardianos 的 New;用例里换成只记录名字的假货)。
+var serviceNew = svc.New
+
 func (p *program) Start(s svc.Service) error {
 	// 在独立 goroutine 中跑，避免阻塞 SCM 的启动调用
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -43,8 +46,14 @@ func (p *program) run() {
 	// M1 主从架构:master 角色启动本地看门狗
 	StartWatchdog(p.cfg)
 	a := NewAgent(p.cfg, p.disp)
-	// G1 修复:服务模式也接线 mTLS(与 runForeground 一致)
-	if err := setupAgentCerts(p.ctx, a, p.cfg); err != nil {
+	// G1 修复:服务模式也接线 mTLS(与 runForeground 一致)。
+	// 连不上的那一类失败在里面按退避重试,拿到证书才往下走;这里拿到的错误只有两种:
+	// 服务被停止(ctx 取消),或 Relay 明确拒绝(令牌无效、没开 mTLS)。
+	if err := setupAgentCertsWithRetry(p.ctx, a, p.cfg); err != nil {
+		if p.ctx.Err() != nil {
+			return // 停止服务
+		}
+		// Relay 明确拒绝:和以前一样记一条日志继续——Relay 没开 mTLS 时,带着 token 照样连得上
 		log.Printf("[service] mTLS 证书初始化失败: %v", err)
 	}
 	if err := a.Run(p.ctx); err != nil && p.ctx.Err() == nil {
@@ -92,7 +101,7 @@ func serviceConfig(cfg Config) *svc.Config {
 // runServiceMode 服务模式：由 SCM 调起，无子命令，从配置文件加载。
 func runServiceMode(cfg Config, disp *executors.Dispatcher) error {
 	prog := &program{cfg: cfg, disp: disp}
-	s, err := svc.New(prog, serviceConfig(cfg))
+	s, err := serviceNew(prog, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -110,7 +119,7 @@ func runServiceMode(cfg Config, disp *executors.Dispatcher) error {
 
 // installService 注册并可选立即启动。
 func installService(cfg Config) error {
-	s, err := svc.New(&program{cfg: cfg}, serviceConfig(cfg))
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -126,8 +135,9 @@ func installService(cfg Config) error {
 	return nil
 }
 
-func uninstallService() error {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+// uninstallService 卸载服务。cfg 只用来推出服务名(按 -role 装的服务叫 reins-slave / reins-master)。
+func uninstallService(cfg Config) error {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -135,24 +145,24 @@ func uninstallService() error {
 	return s.Uninstall()
 }
 
-func startService() error {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+func startService(cfg Config) error {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
 	return s.Start()
 }
 
-func stopService() error {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+func stopService(cfg Config) error {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		return err
 	}
 	return s.Stop()
 }
 
-func serviceStatus() {
-	s, err := svc.New(&program{}, serviceConfig(Config{}))
+func serviceStatus(cfg Config) {
+	s, err := serviceNew(&program{cfg: cfg}, serviceConfig(cfg))
 	if err != nil {
 		log.Printf("[agent] %v", err)
 		return

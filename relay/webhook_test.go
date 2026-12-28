@@ -126,10 +126,9 @@ func TestInitWebhooksFlagOverEnv(t *testing.T) {
 	t.Cleanup(func() { setWebhookURLs(nil) })
 
 	initWebhooks("https://flag.example/hook1,https://flag.example/hook2")
-	webhookURLsMu.RLock()
-	defer webhookURLsMu.RUnlock()
-	if len(webhookURLs) != 2 || webhookURLs[0] != "https://flag.example/hook1" {
-		t.Fatalf("flag 应覆盖 env: %v", webhookURLs)
+	targets := currentWebhookTargets() // 第五轮第四十三批起列表里是带格式的地址(webhookTarget),不再是裸字符串
+	if len(targets) != 2 || targets[0].url != "https://flag.example/hook1" {
+		t.Fatalf("flag 应覆盖 env: %v", targets)
 	}
 }
 
@@ -139,10 +138,9 @@ func TestInitWebhooksEnvFallback(t *testing.T) {
 	t.Cleanup(func() { setWebhookURLs(nil) })
 
 	initWebhooks("")
-	webhookURLsMu.RLock()
-	defer webhookURLsMu.RUnlock()
-	if len(webhookURLs) != 2 || webhookURLs[0] != "https://env.example/hook1" {
-		t.Fatalf("env 兜底未生效: %v", webhookURLs)
+	targets := currentWebhookTargets()
+	if len(targets) != 2 || targets[0].url != "https://env.example/hook1" {
+		t.Fatalf("env 兜底未生效: %v", targets)
 	}
 }
 

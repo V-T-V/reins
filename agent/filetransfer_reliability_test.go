@@ -19,7 +19,7 @@ func TestPathMutexRejectConcurrentSamePath(t *testing.T) {
 
 	te := &TransferEngine{
 		sessions:  make(map[string]*transferSession),
-		pathInUse: make(map[string]struct{}),
+		pathInUse: make(map[string]string),
 		policy:    &fileTransferPolicy{check: allowAllPaths},
 		workspace: tmp,
 	}
@@ -71,14 +71,14 @@ func TestTryCompleteFullPartSuccess(t *testing.T) {
 	expectedSHA := computeTestSHA256(t, content)
 
 	te := &TransferEngine{
-		sessions: make(map[string]*transferSession), pathInUse: make(map[string]struct{}),
+		sessions: make(map[string]*transferSession), pathInUse: make(map[string]string),
 		policy: &fileTransferPolicy{check: allowAllPaths}, workspace: tmp,
 	}
 
 	sha, ok := te.tryCompleteFullPart(proto.FileTransferInit{
 		TransferID: "full-1", Direction: "upload", Path: target,
 		Size: int64(len(content)), SHA256: expectedSHA,
-	}, partPath, int64(len(content)))
+	}, partPath, int64(len(content)), nil)
 
 	if !ok {
 		t.Fatal("已满快路径应成功")
@@ -109,14 +109,14 @@ func TestTryCompleteFullPartHashMismatch(t *testing.T) {
 	os.WriteFile(partPath, content, 0644)
 
 	te := &TransferEngine{
-		sessions: make(map[string]*transferSession), pathInUse: make(map[string]struct{}),
+		sessions: make(map[string]*transferSession), pathInUse: make(map[string]string),
 		policy: &fileTransferPolicy{check: allowAllPaths}, workspace: tmp,
 	}
 
 	_, ok := te.tryCompleteFullPart(proto.FileTransferInit{
 		TransferID: "bad-1", Path: target, Size: int64(len(content)),
 		SHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-	}, partPath, int64(len(content)))
+	}, partPath, int64(len(content)), nil)
 
 	if ok {
 		t.Error("hash 不匹配应返回 false")
@@ -133,7 +133,7 @@ func TestSweepOrphanParts(t *testing.T) {
 	tmp := t.TempDir()
 	te := &TransferEngine{
 		sessions:  make(map[string]*transferSession),
-		pathInUse: make(map[string]struct{}),
+		pathInUse: make(map[string]string),
 		policy:    &fileTransferPolicy{check: allowAllPaths},
 		workspace: tmp,
 	}
@@ -152,13 +152,9 @@ func TestSweepOrphanParts(t *testing.T) {
 	activePart := filepath.Join(tmp, "file3.bin.ftpart00")
 	os.WriteFile(activePart, []byte("active"), 0644)
 	os.Chtimes(activePart, time.Now().Add(-3*time.Hour), time.Now().Add(-3*time.Hour))
-	// 模拟活跃传输占用 file3.bin
-	te.pathInUse["C:"+filepath.Join(tmp, "file3.bin")] = struct{}{}
-	// 上面用绝对路径模拟,但 sweep 用 filepath.Base 比较,这里直接用 base
-	for k := range te.pathInUse {
-		delete(te.pathInUse, k)
-	}
-	te.pathInUse[filepath.Join(tmp, "file3.bin")] = struct{}{}
+	// 模拟活跃传输占用 file3.bin(键是 pathKey,值是占它的那条上传写出来的原始路径——清扫按值比对)
+	active := filepath.Join(tmp, "file3.bin")
+	te.pathInUse[pathKey(active)] = active
 
 	te.sweepOrphanParts(2 * time.Hour)
 

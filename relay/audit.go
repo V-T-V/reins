@@ -35,8 +35,15 @@ type AuditLog struct {
 	lineEnc   *json.Encoder // 绑定 lineBuf 的持久 Encoder(免每条重建)
 	ch        chan AuditEntry
 	closeCh   chan struct{}
-	closeOnce sync.Once // 幂等 close(防重复 close panic,round 6 修复)
-	closed    bool
+	done      chan struct{} // writeLoop 退出时关闭(Close 等它)
+	closeOnce sync.Once     // 幂等 close(防重复 close panic,round 6 修复)
+
+	// sendMu 隔开 Log(读锁)与 Close(写锁):closed 的读写有同步,且 Close 标记关闭之后
+	// 不会再有新条目进队列——排空才是真的排空。此前两边都不加锁,是生产代码里的数据竞争
+	// (Relay 关闭审计时请求 / 定时任务还在记;CI 的 -race 在定时任务测试里报过)。
+	// 不复用 mu:mu 在写盘期间被持有,Log 不能被磁盘拖住。
+	sendMu sync.RWMutex
+	closed bool
 }
 
 // AuditEntry 单条审计记录(不含 hash,hash 在写入时计算)。
@@ -74,8 +81,9 @@ func OpenAuditLog(path string) (*AuditLog, error) {
 	a := &AuditLog{
 		file:     f,
 		hash:     sha256.New(),
-		ch:       make(chan AuditEntry, 256), // 缓冲 256 条,满则阻塞(背压)
+		ch:       make(chan AuditEntry, 256), // 缓冲 256 条,满了丢弃并计数(Log 不阻塞请求)
 		closeCh:  make(chan struct{}),
+		done:     make(chan struct{}),
 		prevHash: seedPrevHash(path),
 	}
 	a.lineEnc = json.NewEncoder(&a.lineBuf)
@@ -133,8 +141,9 @@ func seedPrevHash(path string) string {
 	return ""
 }
 
-// writeLoop 异步写入循环(单 goroutine 串行写,保证顺序)。
+// writeLoop 异步写入循环(单 goroutine 串行写,保证顺序)。退出时关闭 done。
 func (a *AuditLog) writeLoop() {
+	defer close(a.done)
 	for {
 		select {
 		case entry := <-a.ch:
@@ -201,9 +210,14 @@ func (a *AuditLog) writeEntry(entry AuditEntry) {
 	a.prevHash = rec.ThisHash
 }
 
-// Log 异步追加一条记录(非阻塞,投入 channel 即返回)。
+// Log 异步追加一条记录(非阻塞,投入 channel 即返回)。关闭之后一律丢弃。
 func (a *AuditLog) Log(entry AuditEntry) {
-	if a == nil || a.file == nil || a.closed {
+	if a == nil || a.file == nil {
+		return
+	}
+	a.sendMu.RLock()
+	defer a.sendMu.RUnlock()
+	if a.closed {
 		return
 	}
 	select {
@@ -214,16 +228,25 @@ func (a *AuditLog) Log(entry AuditEntry) {
 	}
 }
 
-// Close 优雅关闭(排空 channel 后关闭文件)。
+// Close 优雅关闭:先挡住新条目,等写入循环把队列排空、退出,再关文件。
 // 幂等:多次调用安全(round 6 修复,防 close 已关闭 channel 的 panic)。
+// 此前排空靠「睡 100ms 碰运气」:队列一多,文件在写入循环还没写完时就被关了。
 func (a *AuditLog) Close() error {
 	if a == nil || a.file == nil {
 		return nil
 	}
 	a.closeOnce.Do(func() {
-		a.closed = true
-		close(a.closeCh)                   // 触发 writeLoop 排空退出
-		time.Sleep(100 * time.Millisecond) // 给 writeLoop 排空时间
+		a.sendMu.Lock()
+		a.closed = true // 写锁保证此后 Log 一律丢弃:排空开始之后不会再有新条目进队列
+		close(a.closeCh)
+		a.sendMu.Unlock()
+		if a.done != nil {
+			select {
+			case <-a.done:
+			case <-time.After(2 * time.Second):
+				log.Printf("[audit] 关闭超时:队列里可能还有 %d 条没写完", len(a.ch))
+			}
+		}
 	})
 	return a.file.Close()
 }

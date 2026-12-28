@@ -7,7 +7,7 @@
 //	reins diagnose -a agent-1,agent-2     指定 Agent 诊断
 //	reins compare agent-1 agent-2         差异分析(软件/服务/端口对比)
 //	reins group list                       列出 Agent 分组(按 tag 聚合)
-//	reins group run <group> -c <cmd>       按组批量执行
+//	reins group run --tag <group> -c <cmd>  按组批量执行(不接位置参数)
 package main
 
 import (
@@ -35,10 +35,6 @@ func cmdTopology(cfg config, args []string) error {
 	}
 	if err := apiGet(cfg, "/api/agents", &resp); err != nil {
 		return err
-	}
-	if resp.Count == 0 {
-		fmt.Println("无在线 Agent")
-		return nil
 	}
 
 	// 按 tag 分组聚合
@@ -69,9 +65,17 @@ func cmdTopology(cfg config, args []string) error {
 		}
 		groups[key] = append(groups[key], a.AgentID)
 	}
+	if jsonMode {
+		outputJSON(map[string]any{"count": resp.Count, "groups": groups, "ungrouped": noTag})
+		return nil
+	}
+	if resp.Count == 0 {
+		textln("无在线 Agent")
+		return nil
+	}
 
 	// 排序输出
-	fmt.Printf("🌐 Agent 拓扑 (%d 个在线)\n\n", resp.Count)
+	textf("🌐 Agent 拓扑 (%d 个在线)\n\n", resp.Count)
 	keys := make([]string, 0, len(groups))
 	for k := range groups {
 		keys = append(keys, k)
@@ -79,15 +83,15 @@ func cmdTopology(cfg config, args []string) error {
 	sort.Strings(keys)
 	for _, k := range keys {
 		agents := groups[k]
-		fmt.Printf("📁 %s (%d)\n", k, len(agents))
+		textf("📁 %s (%d)\n", k, len(agents))
 		for _, a := range agents {
-			fmt.Printf("   └─ %s\n", a)
+			textf("   └─ %s\n", a)
 		}
 	}
 	if len(noTag) > 0 {
-		fmt.Printf("📁 未分组 (%d)\n", len(noTag))
+		textf("📁 未分组 (%d)\n", len(noTag))
 		for _, a := range noTag {
-			fmt.Printf("   └─ %s\n", a)
+			textf("   └─ %s\n", a)
 		}
 	}
 	return nil
@@ -96,8 +100,14 @@ func cmdTopology(cfg config, args []string) error {
 // === M2: diagnose 批量诊断 ===
 
 func cmdDiagnose(cfg config, args []string) error {
-	tag := extractArg(args, "--tag")
-	agentList := extractArg(args, "-a")
+	a, err := parseArgs(&cfg, args, "--tag", "-a")
+	if err != nil {
+		return err
+	}
+	if len(a.pos) > 0 {
+		return fmt.Errorf("diagnose 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
+	tag, agentList := a.Get("--tag"), a.Get("-a")
 
 	var agentIDs []string
 	if agentList != "" {
@@ -125,7 +135,7 @@ func cmdDiagnose(cfg config, args []string) error {
 		return fmt.Errorf("无匹配 Agent(用 --tag 或 -a 指定)")
 	}
 
-	fmt.Printf("🏥 批量诊断: %d 个 Agent\n\n", len(agentIDs))
+	textf("🏥 批量诊断: %d 个 Agent\n\n", len(agentIDs))
 
 	// 并行诊断
 	results := make(map[string]*diagResult)
@@ -239,25 +249,27 @@ func printDiagResults(results map[string]*diagResult) {
 			healthy++
 		}
 	}
-	fmt.Printf("汇总: ✅ %d 健康 | ⚠️ %d 告警 | ❌ %d 异常\n\n", healthy, warning, critical)
-	for _, r := range results {
+	textf("汇总: ✅ %d 健康 | ⚠️ %d 告警 | ❌ %d 异常\n\n", healthy, warning, critical)
+	// 结果块按 Agent ID 排序(第五轮第三十三批——此前按 map 的遍历序,每台的结果块每次运行的先后都不同)
+	for _, aid := range sortedKeys(results) {
+		r := results[aid]
 		status := "✅"
 		if !r.Online || !r.Healthy {
 			status = "❌"
 		} else if len(r.Warnings) > 0 {
 			status = "⚠️"
 		}
-		fmt.Printf("%s %s (%s)\n", status, r.AgentID, r.Hostname)
+		textf("%s %s (%s)\n", status, r.AgentID, r.Hostname)
 		if r.CPU != "" {
-			fmt.Printf("   CPU: %s  Mem: %s  Disk C: %s\n", r.CPU, r.Mem, r.Disk)
+			textf("   CPU: %s  Mem: %s  Disk C: %s\n", r.CPU, r.Mem, r.Disk)
 		}
 		for _, w := range r.Warnings {
-			fmt.Printf("   ⚠️ %s\n", w)
+			textf("   ⚠️ %s\n", w)
 		}
 		for _, e := range r.Errors {
-			fmt.Printf("   ❌ %s\n", e)
+			textf("   ❌ %s\n", e)
 		}
-		fmt.Println()
+		textln()
 	}
 }
 
@@ -283,8 +295,14 @@ func groupList(cfg config, args []string) error {
 }
 
 func groupRun(cfg config, args []string) error {
-	tag := extractArg(args, "--tag")
-	command := extractArg(args, "-c")
+	a, err := parseArgs(&cfg, args, "--tag", "-c")
+	if err != nil {
+		return err
+	}
+	tag, command := a.Get("--tag"), a.Get("-c")
+	if len(a.pos) > 0 {
+		return fmt.Errorf("group run 不接位置参数(多余的是: %s)", strings.Join(a.pos, " "))
+	}
 	if tag == "" || command == "" {
 		return fmt.Errorf("用法: reins group run --tag <group> -c <command>")
 	}
@@ -295,49 +313,78 @@ func groupRun(cfg config, args []string) error {
 // === M4: compare 差异分析 ===
 
 func cmdCompare(cfg config, args []string) error {
-	a1 := posArg(args, 0)
-	a2 := posArg(args, 1)
-	if a1 == "" || a2 == "" {
-		return fmt.Errorf("用法: reins compare <agent-1> <agent-2>")
+	a, err := parseArgs(&cfg, args)
+	if err != nil {
+		return err
 	}
-	fmt.Printf("🔍 对比 %s vs %s\n\n", a1, a2)
+	if len(a.pos) != 2 {
+		return fmt.Errorf("用法: reins compare <agent-1> <agent-2>(恰好两个位置参数)")
+	}
+	a1, a2 := a.pos[0], a.pos[1]
+	textf("🔍 对比 %s vs %s\n\n", a1, a2)
 
 	// 并行采集两个 Agent 的信息(各自按平台选方言)
 	var wg sync.WaitGroup
 	var s1, s2 string
+	var e1, e2 error
 	wg.Add(2)
-	go func() { defer wg.Done(); s1, _ = compareCollect(cfg, a1) }()
-	go func() { defer wg.Done(); s2, _ = compareCollect(cfg, a2) }()
+	go func() { defer wg.Done(); s1, e1 = compareCollect(cfg, a1) }()
+	go func() { defer wg.Done(); s2, e2 = compareCollect(cfg, a2) }()
 	wg.Wait()
 
 	// 解析
 	var i1, i2 map[string]interface{}
-	json.Unmarshal([]byte(s1), &i1)
-	json.Unmarshal([]byte(s2), &i2)
-	if i1 == nil || i2 == nil {
-		return fmt.Errorf("采集失败")
+	u1 := json.Unmarshal([]byte(s1), &i1)
+	u2 := json.Unmarshal([]byte(s2), &i2)
+	// 修前采集的错误被丢掉,只说一句「采集失败」
+	bad := func(e, u error, m map[string]interface{}) bool { return e != nil || u != nil || m == nil }
+	if bad(e1, u1, i1) || bad(e2, u2, i2) {
+		var which []string
+		if bad(e1, u1, i1) {
+			which = append(which, a1)
+		}
+		if bad(e2, u2, i2) {
+			which = append(which, a2)
+		}
+		reason := "没有拿到数据"
+		for _, e := range []error{e1, u1, e2, u2} {
+			if e != nil {
+				reason = e.Error()
+				break
+			}
+		}
+		return fmt.Errorf("采集失败: %s 不可用(%s)", strings.Join(which, " 与 "), reason)
 	}
 
-	fmt.Printf("%-20s %-30s %-30s\n", "项目", a1, a2)
-	fmt.Println(strings.Repeat("-", 85))
-	compareField(i1, i2, "hostname", "主机名")
-	compareField(i1, i2, "os", "操作系统")
-	compareFieldNum(i1, i2, "cpu", "CPU%")
-	compareFieldNum(i1, i2, "memTotal", "内存(MB)")
 	// 服务/进程差异
-	svc1 := splitNewlines(getStr(i1, "services"))
-	svc2 := splitNewlines(getStr(i2, "services"))
+	svc1 := splitServiceList(getStr(i1, "services"))
+	svc2 := splitServiceList(getStr(i2, "services"))
 	set1 := toSet(svc1)
 	set2 := toSet(svc2)
 	only1 := setDiff(set1, set2)
 	only2 := setDiff(set2, set1)
-	fmt.Printf("%-20s %d 个服务(%d 独有)        %d 个服务(%d 独有)\n",
+	if jsonMode {
+		outputJSON(map[string]any{
+			"agents":        []string{a1, a2},
+			"info":          map[string]any{a1: i1, a2: i2},
+			"services":      map[string]int{a1: len(svc1), a2: len(svc2)},
+			"services_only": map[string][]string{a1: only1, a2: only2},
+		})
+		return nil
+	}
+	textf("%-20s %-30s %-30s\n", "项目", a1, a2)
+	textln(strings.Repeat("-", 85))
+	compareField(i1, i2, "hostname", "主机名")
+	compareField(i1, i2, "os", "操作系统")
+	compareFieldNum(i1, i2, "cpu", "CPU%")
+	compareFieldNum(i1, i2, "memTotal", "内存(MB)")
+	textf("%-20s %d 个服务(%d 独有)        %d 个服务(%d 独有)\n",
 		"自动启动服务", len(svc1), len(only1), len(svc2), len(only2))
 	if len(only1) > 0 {
-		fmt.Printf("  %s 独有: %s\n", a1, strings.Join(only1[:min(5, len(only1))], ", "))
+		textf("  %s 独有: %s\n", a1, strings.Join(only1[:min(5, len(only1))], ", "))
 	}
 	if len(only2) > 0 {
-		fmt.Printf("  %s 独有: %s\n", a2, strings.Join(only2[:min(5, len(only2))], ", "))
+		textf("  %s 独有: %s\n", a2, strings.Join(only2[:min(5, len(only2))], ", "))
 	}
 	return nil
 }
@@ -372,7 +419,7 @@ func compareField(i1, i2 map[string]interface{}, key, label string) {
 	if v1 != v2 {
 		mark = " ⚠️"
 	}
-	fmt.Printf("%-20s %-30s %-30s%s\n", label, v1, v2, mark)
+	textf("%-20s %-30s %-30s%s\n", label, v1, v2, mark)
 }
 
 func compareFieldNum(i1, i2 map[string]interface{}, key, label string) {
@@ -382,13 +429,13 @@ func compareFieldNum(i1, i2 map[string]interface{}, key, label string) {
 	if v1 != v2 {
 		mark = " ⚠️"
 	}
-	fmt.Printf("%-20s %-30v %-30v%s\n", label, v1, v2, mark)
+	textf("%-20s %-30v %-30v%s\n", label, v1, v2, mark)
 }
 
 func toSet(items []string) map[string]bool {
 	s := make(map[string]bool)
 	for _, i := range items {
-		i = trimSpace(i)
+		i = strings.TrimSpace(i)
 		if i != "" {
 			s[i] = true
 		}
@@ -417,3 +464,10 @@ func getStr(m map[string]interface{}, k string) string {
 	return ""
 }
 func splitNewlines(s string) []string { return strings.Split(s, "\n") }
+
+// splitServiceList 把采集脚本给出的服务清单拆成一项一项。两个平台都是逗号分隔(Windows `-join ','`、
+// Linux `paste -sd, -`),顺带兼容换行分隔;修前按换行拆——整张清单算成一项,「N 个服务(M 独有)」
+// 里的 N 恒为 1,两边清单只要差一个服务,「独有」列出来的就是整张清单(2026-12-26,第五轮第三十二批)。
+func splitServiceList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' })
+}

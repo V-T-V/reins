@@ -7,15 +7,20 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![CI](https://github.com/V-T-V/reins/actions/workflows/ci.yml/badge.svg)](https://github.com/V-T-V/reins/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/V-T-V/reins?display_name=tag&sort=semver)](../../releases)
-[![Tests](https://img.shields.io/badge/tests-641-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-1426-brightgreen)]()
 [![V-T-V/reins MCP server](https://glama.ai/mcp/servers/V-T-V/reins/badges/score.svg)](https://glama.ai/mcp/servers/V-T-V/reins)
+[![Coverage Status](https://coveralls.io/repos/github/V-T-V/reins/badge.svg?branch=main)](https://coveralls.io/github/V-T-V/reins?branch=main)
 [![CLI](https://img.shields.io/badge/CLI-50%2B%20commands-blue)]()
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/)
+**让 AI 代理操作真实的 Windows 机器：**启动 Relay,在一台有权管理的 Windows 机器上安装 Agent(纯出站、零入站端口,NAT 直接穿透),把 `reins-mcp` 配进 Claude Desktop / Cursor,然后让代理在上面跑 `hostname`。[AI Agent 快速接入](#ai-agent-快速接入) · [快速开始](#快速开始) · [观看演示](https://v-t-v.github.io/reins/zh/)
 
 ![demo](./docs/demo/demo-overview.svg)
+
+![Reins Web 控制台实录](./docs/site/console-demo.gif)
+
+*内嵌 Web 控制台的本地演示实录（真实的 v5.0.0 二进制，三个 Agent 跑在同一台主机上）：管理员凭据登录，左侧列出它有权管理的每一台机器——主机名、系统、版本、在线时长、能力、标签；接着执行一条只读 PowerShell 命令、按标签 `env=prod` 批量下发、查看审计日志，最后换成租户 operator 登录，只看得到该租户的两台机器。字幕为后期添加，ID 与主机名是示例值。*
 
 远程运维 **Windows(一等公民)** 与 Linux 主机:命令执行、文件传输、交互式 Shell、端口转发、多步编排、批量分发、系统监控、告警、自更新。通过**反向 WebSocket** 中继穿透 NAT——被控端**零入站端口**,Relay 单二进制自托管,mTLS + 内置 CA + 多租户 RBAC + 防篡改审计链,并为 AI 代理提供**规则门禁**(操作前必读项目运维规则)。
 
@@ -55,7 +60,7 @@
                         │        │ dispatch                                              │
    Web 控制台           │  ┌─────▼──────────────────────────────────────────────────┐  │
    (内嵌前端)           │  │            EventBus + BatchDispatcher(批量分发)         │  │
-                        │  │  TaskStore(bbolt/Redis) + Reaper(超时回收) + Scheduler│  │
+                        │  │  TaskStore(bbolt)      + Reaper(超时回收) + Scheduler│  │
                         │  └─────────────────────┬──────────────────────────────────┘  │
                         │        反向 WS 长连接    │ 智能调度(负载均衡选最优 Agent)    │
                         │  mTLS + 内置 CA + CRL   │ Prometheus /metrics + pprof        │
@@ -80,7 +85,7 @@
 
 **数据流**:CLI/Web → HTTP REST → Relay 路由 → 命令策略校验 → RBAC 多租户鉴权 → 审计 hash chain → EventBus 投递 → 反向 WS → Agent 执行 → 结果回流(SSE/轮询)。
 
-**水平扩展**:多 Relay 通过 Redis 共享 `TaskStore` + Pub/Sub 事件联邦,Agent 多 Relay 故障切换。
+**水平扩展**:目前没有。`TaskStore` 是接口,但只有 bbolt 这一种持久化实现;Redis 后端与多 Relay 之间的事件联邦没有实现(v4.1 的两份草稿在 v4.2 删掉了,从来没有接上 Redis 客户端)。Agent 可以配 `relay_urls` 备用列表,一个 Relay 连不上时改连下一个——各 Relay 之间不共享状态。单 Relay 的实际上限没有压测数据。
 
 ---
 
@@ -106,7 +111,7 @@ iex (((irm 'http://<relay-host>:7780/install.ps1') -replace '^\uFEFF'))
 
 Agent 纯出站反向 WebSocket 拨号,被控 Windows 机器**零入站端口**——家庭/办公网络直接可用。
 
-**3. 接上你的 AI 客户端。** 从[最新 Release](https://github.com/V-T-V/reins/releases/latest) 下载 `reins-mcp`(六平台齐备),或 `go install github.com/V-T-V/reins/cmd/reins-mcp@latest`;npm 可安装的 TypeScript 参考实现在 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。配进 Claude Desktop / Cursor / 任何 MCP 客户端:
+**3. 接上你的 AI 客户端。** 从[最新 Release](https://github.com/V-T-V/reins/releases/latest) 下载 `reins-mcp`(六平台齐备),或 `go install github.com/V-T-V/reins/cmd/reins-mcp@latest`;npm 可安装的 TypeScript 参考实现在 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。用 Claude Desktop 的可以不写配置:在带 `.mcpb` 附件的 Release 里双击 `reins-mcp-<版本>-<x64|arm64>.mcpb` 一键安装,按提示填 Relay 地址和凭据。其余情况配进 Claude Desktop / Cursor / 任何 MCP 客户端:
 
 ```json
 {
@@ -123,7 +128,7 @@ Agent 纯出站反向 WebSocket 拨号,被控 Windows 机器**零入站端口**�
 
 > 「列出我的机器,在那台 Windows 上跑 `hostname` 和 `Get-Service App*`。」
 
-14 个 curated 工具(`reins_run_command`、覆盖全部 9 类执行器的 `reins_task_run`——含截图/浏览器/GUI 点击、`reins_batch_run`、`reins_power`、cron 管理…)——完整清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md)。
+16 个 curated 工具(`reins_run_command`、覆盖全部 9 类执行器的 `reins_task_run`——含截图/浏览器/GUI 点击、`reins_batch_run`、`reins_power`、cron 管理(含启用 / 禁用)…)——完整清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md)。
 
 **为什么这件事安全到值得你真的去做。** MCP、SDK、CLI 发出的一切变更请求走的是**执行层同一道闸**:代理必须先读被管项目的 `.reins/rules.md` 并携带内容指纹 ack;规则一改,旧 ack 立即失效(拒绝响应不回显指纹——「跳过阅读、重放 ack」走不通)。在此之上还有:mTLS 设备身份 + CRL 吊销、命令黑白名单在 Relay 与 Agent **双侧强制**、可导出 SIEM 的防篡改审计 hash 链。详见 [AI Agent 接入](#ai-agent-接入)。
 
@@ -135,7 +140,7 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 
 | Windows 能力 | 说明 |
 |---|---|
-| **远程 PowerShell** | `-EncodedCommand`(UTF-16LE)执行,输出防乱码;本地 `.ps1` 自动 BOM+上传+远端执行一步到位(`task run -t script -s app.ps1`) |
+| **远程 PowerShell** | 执行,输出防乱码;脚本经 stdin 送入,报错是纯文本、行列号相对你的脚本,并附 Windows PowerShell 5.1 的提示(见 [`docs/powershell-notes.md`](docs/powershell-notes.md));本地 `.ps1` 自动 BOM+上传+远端执行一步到位(`task run -t script -s app.ps1`) |
 | **交互式 Shell** | 终端里开远程 PowerShell 会话,全程录屏(asciinema v2 可回放) |
 | **服务与进程管控** | 服务 list/start/stop(SCM);**Job Object 进程树击杀**——超时连孙进程一起终止,不留占端口的僵尸 |
 | **计划任务** | `Register-ScheduledTask` 全流程管理(含 `-LogonType Interactive` 落桌面会话的指引) |
@@ -180,11 +185,10 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | 目录同步 | `sync push/pull`(支持 `-j` 并行) |
 | 端口转发 | `tunnel -L 3306:db:3306` (SSH -L) |
 
-### 自动化编排(6 命令)
+### 自动化编排(5 命令)
 | 能力 | 命令 |
 |------|------|
-| 多步部署 | `deploy run playbook.json` |
-| 批量部署 | `deploy batch pb.json --tag env=prod` |
+| 多步部署 | `deploy run playbook.json`(发给多个 Agent:对每个 Agent 各跑一次;按标签批量部署尚未实现) |
 | 工作流 | `workflow run wf.json` (条件+变量提取+on_failure) |
 | 告警规则 | `alert add --agent X --metric cpu --gt 90` |
 | 健康巡检 | `health-check --tag prod --schedule "*/5 * * * *"` |
@@ -214,16 +218,17 @@ Reins 从 Windows 运维场景中长出来:Agent 注册为**原生 Windows 服�
 | 能力 | 说明 |
 |------|------|
 | **多租户 RBAC** | `tenant:role:secret` 凭据,租户与角色由 **Relay 配置绑定**(请求方自称的前缀不参与判定);对象级租户隔离(Agent/任务/审计/事件流/Secret);组织按凭据自动建立、bbolt 持久化,禁用即失效(跨重启保持) |
+| **Web 控制台** | Relay 内嵌,四个页签:概览(运行指标)/ 任务执行(浏览器里执行 PowerShell、脚本、文件传输、截图,SSE 实时结果流就在下发表单正下方;按标签批量分发并逐台显示进度;交互式终端;大文件传输)/ 任务历史(按状态、类型、Agent 筛选,点一行加载结果)/ 审计日志(浏览 hash chain,点一行看完整记录,CEF/Syslog 导出)。侧栏只列出当前凭据有权管理的机器,每张卡片带 ID、主机名、系统、版本、在线时长、能力、标签 |
 | **审计防篡改** | hash chain + SIEM 导出(CEF/Syslog/JSON) |
-| **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch` |
-| **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`) |
-| **命令策略白名单** | 默认 32 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
+| **批量分发** | 一对多分发 + 结果聚合 + 指数退避重试 + 实时进度;异步 REST 端点 + SSE 进度流 + CLI `batch start/status/watch`;成功 / 失败 / 成功率数的是**任务的执行结果**(投递成功先记「在跑」,每个目标都有了结局才 finished;超时没有结果的按失败收尾);`batch watch` 有目标失败时退出码 2 |
+| **DAG 编排** | 依赖图 + 并发上限 + 失败级联跳过 + 软依赖(`dag apply/list/status`);调度循环等节点时只在终态时醒——长任务在跑的时候 Relay 不空转 CPU(修前 2 个节点的编排等 15 秒要 1.25 CPU 秒、1000 个节点 1.81,修后 0.016 / 0.03;真机实测);`dag status -w` 写在 ID 前后都认,编排没全部成功时退出码 2 |
+| **命令策略白名单** | 默认 34 条黑名单;可选 allow-only 白名单(Relay `-policy-allow` / Agent `policy_allow`,交集语义黑名单兜底) |
 | **Linux Agent** | script `lang=sh` + monitor `/proc` 全维采集;CLI 15 组运维命令平台方言化(logs/sysinfo/service/proc/net/find/config/diagnose/sync/watch/snapshot/tag 等) |
 | **Secret 管理** | 凭据 TTL+一次性,不落 audit |
 | **Session 录屏** | asciinema v2,可回放 |
 | **可观测性** | slog + Prometheus + pprof;Agent 本地 `127.0.0.1:7781/metrics`(xfer 计数/会话/重连/uptime) |
-| **Webhook 告警** | Slack/钉钉/企业微信;5 事件(任务失败/Agent 离线/策略拦截/电源操作/证书撤销),`-webhooks` flag 或 `REINS_WEBHOOKS` |
-| **水平扩展** | TaskStore interface + Redis + Pub/Sub |
+| **Webhook 告警** | Slack / 钉钉 / 企业微信(每项可带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带按主机名认;其余地址发通用 JSON);5 事件(任务失败〔带退出码与 stderr 末尾〕/ Agent 离线〔带主机名〕/ 策略拦截 / 电源操作 / 证书撤销),`-webhooks` flag 或 `REINS_WEBHOOKS`;每个地址一条队列,钉钉 / 企业微信每 3 秒至多一条;发成功 / 失败 / 丢弃有三个计数 |
+| **水平扩展** | 没有实现(`TaskStore` 接口已留,目前只有 bbolt);单 Relay + Agent 的备用 Relay 列表(`relay_urls`,各 Relay 状态不共享) |
 | **智能调度** | `GET /api/scheduler/best` 按 CPU*0.4+内存*0.3+在途任务*10 选最低载 Agent;CPU/内存取 monitor 采样回流(2 分钟 TTL,过期按无数据处理) |
 | **AI Agent SDK** | `client.New()` → 45+ 方法 + 流式执行 |
 
@@ -270,7 +275,7 @@ reins --relay http://<relay-host>:7780 --token <token> monitor top -a <agent-id>
 | 服务器 | `SERVER=<your-server> ./scripts/deploy-to-server.sh` |
 | Nginx 反代 | 见 `nginx-rmm.conf`(子路径部署 + TLS 终端) |
 
-详细操作见 [DEPLOYMENT.md](./DEPLOYMENT.md)。生产建议:Nginx/Traefik 做 TLS 终端,Relay 后端;Agent 通过 `wss://` 连接;多 Relay 共享 Redis。
+详细操作见 [DEPLOYMENT.md](./DEPLOYMENT.md)。生产建议:Nginx/Traefik 做 TLS 终端,Relay 后端;Agent 通过 `wss://` 连接。
 
 ### Agent 自更新(公网链路用 --path 引用模式)
 
@@ -336,11 +341,21 @@ Relay 配置优先级:**命令行 flag > 环境变量 > 默认值**。
 | `-tls-key` | `REINS_RELAY_TLS_KEY` | — | Relay TLS 私钥文件 |
 | `-external-url` | `REINS_EXTERNAL_URL` | — | 外部访问地址(经反代/TLS 终端时用),如 `https://host/rmm` |
 | `-policy-allow` | `REINS_POLICY_ALLOW` | (黑名单模式) | 命令白名单(逗号分隔正则);非空则 allow-only |
-| `-webhooks` | `REINS_WEBHOOKS` | — | Webhook 告警地址(逗号分隔) |
+| `-webhooks` | `REINS_WEBHOOKS` | — | Webhook 告警地址(逗号分隔;每项可带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带按主机名认;写坏的启动时点名并忽略) |
 
 配置校验(`Config.Validate()`):`addr` 不能为空;mTLS 模式必须配证书;token 长度建议 ≥8。
 
 CLI 全局 flag:`--relay`(默认 `http://127.0.0.1:7780`)、`--token`、`--output text|json`、`--insecure`(跳过自签证书校验)、`--cacert`。
+
+### CLI 的 JSON 输出(`-o json` / `--output json` / `REINS_OUTPUT=json`)
+
+- **stdout 上只有 JSON。**每个命令成功时在 stdout 上给恰好一份 JSON 文档;给人看的文字(横幅 / 提示 / 进度 / 表格)走 stderr——`reins -o json … | jq`、`| ConvertFrom-Json` 直接接得上。命令失败时 stdout 为空,错误照旧在 stderr、退出码照旧。`help` / 用法在 JSON 模式下也走 stderr。
+- `events`、`monitor` 是**一行一份**的 JSON 流。
+- 「在 Agent 上跑一段脚本、看它输出什么」的命令(`service list`、`proc list`、`net ping/dns/trace/ports`、`find *`、`config get/diff`、`logs read/list/search`、`watch check`)给 `{stdout, stderr, exit_code, success}`;脚本自己出 JSON 的(`sysinfo`、`snapshot take`)原样给。
+- `file upload / download` 给传输结局(`direction / mode / bytes / sha256_verified`);`deploy run`、`workflow run` 给逐步的结局;`snapshot diff` 给 `{added, removed}`。
+- stdout 是**数据本身**的命令不变:`file download … -`、`task stream`(同 `-q`,结果摘要在 stderr)、`logs tail`、`inventory --format csv`、`completion`。
+- 清单类命令的**输出顺序是确定的**：Agent 按 ID 升序(`agent list`、`inventory`、`tag list`、`topology`、`GET /api/agents`、`batch status` / `batch watch`),每台的 `capabilities` 与标签按名字排序，`history` 的三段统计按名字排序，`diagnose` 的每台结果块按 Agent ID 排序。
+- `workflow run`、`deploy run` 里的 `${var}` 都是**单遍替换**：变量值里再出现 `${…}` 不会继续展开。
 
 ---
 
@@ -412,8 +427,10 @@ curl -N $RELAY/api/batch/<batch_id>/progress -H "Authorization: Bearer $TOKEN"
 
 # CLI 等价
 reins batch start --tag env=prod -c "Get-Date" --retries 2
-reins batch watch <batch_id>          # 实时跟踪到终态
+reins batch watch <batch_id>          # 实时跟踪到终态(各台机器都跑完;有目标失败时退出码 2)
 ```
+
+批次的 `succeeded / failed / success_rate` 数的是任务的**执行结果**:投递成功的目标先进 `executing`(在跑),Agent 把结果送回来才定成败;每个目标都有了结局 `status` 才是 `finished`(SSE 才发 `done`)。投递失败、执行失败、被取消、超时没有结果都算 `failed`,原因在 `states[].Error`。等待上限是 2 × 任务超时 + 30 秒。
 
 **同步端点(轻量场景)**:`POST /api/tasks/batch`
 ```json
@@ -476,7 +493,7 @@ curl $RELAY/api/dag/<dag_id> -H "Authorization: Bearer $TOKEN"
 
 # CLI 等价
 reins dag apply -f flow.json -concurrency 2
-reins dag status <dag_id> -w       # -w 轮询到终态
+reins dag status <dag_id> -w       # -w 轮询到终态(-w 写在 ID 前后都认;编排没全部成功——有节点失败或被跳过——时退出码 2)
 reins dag list
 ```
 
@@ -493,13 +510,24 @@ reins dag list
 | 特性 | 说明 |
 |------|------|
 | 并发分片 | `>50MB` 自动切 10MB/片 × 4 路并发(可调),重叠 RTT 提速 |
-| 断点续传 | 中断重跑自动跳过已传分片(按文件名+大小校验) |
+| 断点续传 | 中断重跑自动跳过已传分片——按内容认:上传时文件名、大小、每片 SHA256 都与本地那一段一致才跳过;下载时目标文件旁的 `<目标>.ftpart.json` 记着远端文件的大小 / 哈希 / 分片大小,对得上才接着用,对不上整个重下 |
 | 流式低内存 | SectionReader 边读边传,每 worker ~64KB(非整片缓冲) |
-| SHA256 三层校验 | ① per-chunk:每片 hash 随 query 下发,Agent 收完单片立即比对,损坏当场失败重传 ② Agent 算 hash 回传 + CLI 本地比对 ③ 合并后整文件校验(磁盘位腐烂兜底) |
+| SHA256 三层校验 | ① per-chunk:每片 hash 随 query 下发,Agent 收完单片立即比对,损坏当场失败重传 ② Agent 算 hash 回传 + CLI 本地比对 ③ 合并后整文件校验(磁盘位腐烂兜底)——两头的合并都是**核对通过才顶替目标文件**,对不上时目标位置原有的文件不动 |
 | 进度 ETA | 瞬时速率(滑动窗口)+ 剩余时间预估 |
 | path 互斥 | 同 path 并发上传自动拒绝(防双写 `.part` 致 SHA256 不匹配) |
-| 已满快路径 | `.part` 已满时直接 rename + complete,不等 sender 跳字节 |
-| 孤儿分片 sweep | Agent 每 30 分钟清理 2 小时前的残留 `.ftpart*` |
+| 失败即停 | 某一片重试耗尽就整次报错:这一片的错原样上报,后面的片不再传、不下发合并,也不为最后一次失败再等一个退避;Agent 明确拒绝(路径被策略拦截 / 要下载的文件不存在)时不重试、直连那头拒绝了也不再问中继,退出码 5 / 4(与整文件传输一致) |
+| 已满快路径 | 带期望摘要的上传(`.part` 已满)直接 rename + complete,不等 sender 跳字节;**不带摘要的上传不续传**——网页控制台、管道上传(`file upload … -`)、SDK 拿不可定位的 reader 上传时,目标机上已有的 `.part` 丢掉、从头收(修前会接在旧文件的半截后面,或把等大的旧文件当成品) |
+| 孤儿分片 sweep | Agent 每 30 分钟清一次 2 小时没有新分片开始的残留分片——同一次上传还在进行的不算;只认分片的命名与 Agent 自己写的 `.part`,用户自己的文件不碰 |
+| 整文件下载的完整性 | 不超过 50MB 的文件(以及查不到远端大小的下载)走整文件下载:Relay 没传完不让应答正常收尾(客户端读到的是错误,不是「读完了」),应答头带 `X-Xfer-Size`;CLI 先写 `<目标>.dlpart`、长度对上才改名顶替目标文件——下不完时原来的文件不动;管道模式(`<local>` 写 `-`)的 stdout 里只有文件内容 |
+| 放弃即收尾 | Relay 中途放弃一次传输(续传跳字节失败、等 Agent ready 超时、等 ready 时客户端走了、数据帧送不到 Agent)时给 Agent 发取消:会话当场收掉,同一个文件马上重传不会被「路径被占用」挡住(修前会话要等约 2 分钟的空闲清扫);下载等 ready 时客户端走了,Relay 不再干等到超时。回给客户端的应答不变 |
+| 哈希检查点 | 带期望摘要的上传每写满 64MiB 把哈希的中间状态存到 `<目标>.part.hashck`;续传时只补算检查点之后的那一截(修前每次续传把整个半截重算一遍——半截大到算不完 30 秒就永远续不上,再大 Agent 还可能断线重连);旧版本留下的半截第一次续传仍要整个算一遍,第二次起只补算尾巴;检查点跟着 `.part` 走,上传结束、校验失败、取消时一起删 |
+| 隧道拨号不占读循环 | 开隧道的拨号在自己的协程里跑(修前跑在读循环里——目标不通时拨号要等满 10 秒,这期间该 Agent 上别的隧道、任务、文件传输全排队;真机上另一条可达的隧道等了 8.42 秒、一条 echo 任务 9.47 秒);拨号期间收到关闭或断线,拨出来的连接直接丢;Relay 等不到 ready 或客户端中途走了会通知 Agent 关隧道;Relay 等隧道 ready 的上限 10 → 15 秒,目标不通时拿到的是 Agent 给的原因(`accepted:false`「dial 失败: …」)而不是 504 |
+| 隧道断开的通知 | 隧道在 Agent 那头断掉(远端关了连接、写远端失败)时 Agent 发 `tunnel_close` 给 Relay(修前只在本机关会话,Relay 不知道——轮询流一直挂着,之后往这条隧道 POST 数据照样回 `sent:true`);Relay 的轮询流立刻结束,转发途中的数据请求停下并回 404、带上已转交的字节数;CLI `tunnel -L` 把「对端已关闭」传给本地程序(轮询流结束就半关本地连接;轮询不是 200 时 Relay 的错误体不会混进本地程序收到的数据) |
+| 隧道写远端不占读循环 | Agent 收到隧道数据后先排进这条隧道的发送队列(最多 8MiB)、由它自己的写协程写远端,读循环立刻回去收下一条消息(修前在读循环里同步写:目标暂时不读时最长卡 10 秒,这个 Agent 上别的隧道、任务全排队;实测往不读数据的目标灌 4MiB,期间一条任务 10.2 秒 → 0.62 秒)。队列满了还是要等(没有流控时的背压);一块数据 10 秒写不出去照旧关隧道 |
+| 上传初始化不占读循环 | Agent 收到 file_xfer_init 后占住 transferID 就返回,准备文件(续传时重算半截的哈希、.part 已满的快路径)放到自己的协程里,做完再回 ready(修前在读循环里同步做:重算多久读循环卡多久,这个 Agent 上别的隧道、任务全排队;实测 4GiB 没有检查点的半截,重算开始后连发三条任务,修前第一条 4.57 ~ 5.02 秒 → 修后三条都在 0.88 ~ 1.18 秒)。初始化期间取消 / 中断先到:做完再办、不回 ready;断线:算到当前一块就收手、什么都不登记;直连的初始化不跟着控制通道作废 |
+| 路径占用只属于上传 | 同一条路径上的上传互斥(第二次被拒,409);下载不占路径,下载退出也不会放掉正在进行的上传的占用;控制通道重连不会把直连下载的路径当成占用(修前下载一退出,同一路径的第二次上传就被接受、还被当成第一次的续传,两个会话往同一个 .part 里接着写;真机实测) |
+| 上传互斥按文件算 | 同一条路径上的上传互斥按解析出来的文件算(绝对路径 + 符号链接 + Windows 的目录联接 + 统一小写 + 去掉长路径前缀):大小写不同、经由符号链接 / 目录联接的另一种写法不再绕过(修前会被接受、还被当成第一次的续传,两个会话往同一个 .part 里接着写;真机实测);8.3 短名、映射盘符对 UNC 路径不处理 |
+| 下载的本地互斥 | 两个 CLI 同时往同一个本地文件下载,第二个立刻被拒(退出码 1,说得出是谁拿着);整文件 / 分片 / 直连回落中继拿同一把锁(`<目标>.reins-dl.lock`);持有者被 Ctrl+C / 杀掉之后,下一次按「进程不在了」直接接管(修前两边共写分片和 .dlpart,一边报分片大小不匹配或拼出坏文件;真机实测)。只管 CLI 自己,SDK 不在此列 |
 | 死连接 watchdog | 半开连接(NAT 超时)2×心跳无收包则强制重连,秒级恢复 |
 | 能力协商 | 分片下载需 Agent `xfer_offset` 能力,旧 Agent 显式拒绝 |
 
@@ -513,6 +541,9 @@ reins file upload -a <agent> --concurrency 8 --chunk-size 20M --chunk-retry 5 <l
 # 下载(大文件自动分片)
 reins file download -a <agent> <remote> <local>
 reins file download -a <agent> --concurrency 8 <remote> <local>
+
+# 下载到 stdout(管道;stdout 里只有文件内容,提示走 stderr,没下完退出码非 0)
+reins file download -a <agent> <remote> - > local.bin
 ```
 
 | flag | 默认 | 说明 |
@@ -622,6 +653,8 @@ result, _ := c.StreamCommand(ctx, "agent-1", "ping 8.8.8.8", 30, func(event stri
 info, _ := c.Sysinfo("agent-1")
 ```
 
+`RunCommand` / `StreamCommand` / `Sysinfo` 按目标 Agent 的平台选 shell——Windows 走 PowerShell,Linux / macOS 走 `sh`(命令按目标 Agent 的 shell 语法写),混合机群上同一个调用都能用。错误带 Relay 的原因(策略 / 标签白名单 / 租户),不只是一个 HTTP 状态码;`Files().Upload` 带大小与 SHA256,Agent 落盘后核对。
+
 ### MCP Server(AI 客户端原生接入)
 
 `reins-mcp`(每个 Release 附带)把同样的运维能力暴露为 [Model Context Protocol](https://modelcontextprotocol.io) stdio 服务——纯标准库零新依赖。Claude Desktop / Cursor / 任何 MCP 客户端:
@@ -637,7 +670,7 @@ info, _ := c.Sysinfo("agent-1")
 }
 ```
 
-14 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。
+16 个 curated 工具(`reins_run_command`/`reins_list_agents`/`reins_batch_run`/`reins_power`/cron 族(含启用 / 禁用)…),全部带 JSON Schema 输入描述——[上文的 AI Agent 快速接入](#ai-agent-快速接入)走的就是这条路。完整工具清单与各客户端配置见 [docs/mcp.md](./docs/mcp.md);TypeScript 参考实现见 [V-T-V/reins-mcp](https://github.com/V-T-V/reins-mcp)。规则门禁与客户端无关——MCP、SDK、CLI 走的都是执行层同一道闸。工具参数先在服务器里校验:缺必填项、数值超出范围会直接回 `isError` 并点名是哪个参数,不会向 Relay 发请求。
 
 ---
 
@@ -645,22 +678,26 @@ info, _ := c.Sysinfo("agent-1")
 
 | 项目 | 数值 |
 |------|------|
-| Go 文件 | 268 |
-| 代码行 | 33,700+(非测试 .go,`wc -l`,2026-11-24 实测) |
+| Go 文件 | 451 |
+| 代码行 | 44,500+(非测试 .go,`wc -l`,2026-12-27 实测) |
 | CLI 命令 | 50+ |
 | API 端点 | 40+(OpenAPI 全量契约) |
 | SDK 方法 | 45+ |
-| 测试用例 | 641(`^func Test` 全仓口径,2026-11-30) |
-| 基准测试 | 35 |
+| 测试用例 | 1426(`^func Test` 全仓口径,2026-12-28) |
+| 基准测试 | 37 |
 | 任务类型 | 9 |
 | CI | build + `go test -race` + golangci + 三平台编译门禁 |
 
 ### 诚实的边界
 
 - **Windows Agent 一等公民**;Linux Agent 覆盖 script/monitor + 15 组方言化运维命令(约 85%)——已在 Ubuntu 24.04/WSL2 实测全链路(linux relay+agent+sh 脚本执行+方言化 sysinfo,Windows CLI 跨系统操作)。
-- **单 Relay 是默认部署形态**;多 Relay 故障切换与 Redis TaskStore/EventBus 联邦已实现并有测试,生产硬化持续中。
+- **单 Relay 是目前唯一的部署形态**:多 Relay 之间共享状态(Redis 后端、事件联邦)没有实现;Agent 的 `relay_urls` 只是连不上时改连下一个 Relay,两边状态各管各的。单 Relay 的实际上限没有压测数据。
 - **租户隔离不是硬边界**:同一 Relay 上的所有租户共用一个进程、一套命令策略与一个版本仓库,Relay 运维方对一切有权限。客户之间或不同密级之间请分别部署 Relay。
+- **大小上限是写死的常量,不是配置项**:任务体序列化后超过 16 MiB 的,所有入口都回 413,不排队;Agent 的结果里 stdout、stderr 各最多留开头 8 MiB,带 `truncated` / `stdout_bytes` / `stderr_bytes` 与末尾一行说明,结果帧不超过 24 MiB(放不进一帧的结构化数据会放弃、任务结果改成失败并说明原因);定时规则的请求体上限 1 MiB;读 JSON 请求体的 20 个入口读之前就限——小请求 1 MiB、任务类 17 MiB(16 ~ 17 MiB 之间照旧走任务体那道闸)、编排 64 MiB、注册 / 续签 64 KiB,超过的回 413 并记审计 `request_oversized`,请求体不解码。只管读多少、不管读多快:请求体没有读超时。大脚本、大文件请走文件传输,落到 Agent 上再执行。升级之前的 Agent / Relay 遇到超大帧还是会断连接——两端都要升级。
+- **Secret 是「存」,不是「注入」**:`POST /api/secrets` 把值存在 Relay 内存里、给一个 `sec_…` 的 ref(默认 1 小时过期,不给 `one_time:false` 就是一次性)。任务 payload 里的 `secret_ref` 没有任何环节会替换——Relay、Agent 都不做这一步,存进去的凭据只能用 `GET /api/secrets/{ref}` 显式取。脚本库(`POST /api/scripts`)同理是「存」不是「沙箱」:名字要在哪个平台上都建得出来(不含 Windows 设备名、冒号、结尾的点或空格、控制字符——否则 400),单个脚本上限 8 MiB、Secret 的请求体上限 64 KiB(超过 413)。
+- **Webhook 告警是尽力而为**:`-webhooks` / `REINS_WEBHOOKS` 的每一项可以带 `slack=` / `dingtalk=` / `wecom=` / `json=` 前缀,不带前缀按主机名认(`hooks.slack.com` / `oapi.dingtalk.com` / `qyapi.weixin.qq.com`),其余地址发通用 JSON。没发成功(HTTP ≥ 400、连不上、钉钉 / 企业微信 errcode ≠ 0)记进 `webhook_failed_total`(`/api/metrics` 与 `/metrics` 都有),每个地址每分钟至多一条 WARN;不重试。每个地址一条队列(1024 条,满了丢最旧);钉钉 / 企业微信地址每 3 秒至多一条——积压的告警晚到,不丢。请求没有签名,也没有「Agent 恢复上线」事件。任务失败告警带退出码与 stderr 的末尾 500 字节——任务输出里别放敏感信息。
 - 命令黑名单是 best-effort 设计;严格环境请启用 allow-only 白名单(Relay `-policy-allow` + Agent `policy_allow`)。
+- **Web 控制台界面只有中文**:标签、按钮与提示文案未做本地化,CLI 输出也有部分是中文。
 
 ---
 

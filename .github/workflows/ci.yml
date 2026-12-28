@@ -16,6 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node
+        # relay 的控制台渲染检查(TestConsoleAppSafeWithHostileData)用 node 跑
+        # relay/testdata/console_harness.js;没有 node 时该测试会跳过,门禁就空转了
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -39,9 +46,20 @@ jobs:
         run: go vet ./...
 
       - name: Test (with coverage)
-        run: go test -cover -race -count=1 ./...
+        # 覆盖率落成 profile 文件供下一步上传;atomic 模式是配合 -race 的推荐写法
+        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
         env:
           CGO_ENABLED: "1"
+
+      # 覆盖率上传 Coveralls:让覆盖率有处可查,也是 awesome-go 投稿要求里的「覆盖率服务链接」
+      # (它的 CI 会从 PR 正文取 coveralls.io / codecov.io 的链接并检查可达)。公开仓库用
+      # GitHub Actions 自带的令牌即可,不需要另申请 Coveralls 的 repo token。
+      # continue-on-error:Coveralls 自己出故障时不该把整个 CI 拖红。
+      - name: Coveralls
+        continue-on-error: true
+        uses: coverallsapp/github-action@v2
+        with:
+          file: coverage.out
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
@@ -65,6 +83,17 @@ jobs:
         with:
           version: latest
           args: check
+
+      - name: MCPB bundle smoke
+        # reins-mcp 的 .mcpb 安装包(Claude Desktop 一键安装;官方 MCP Registry 与 Smithery 只认这个格式)。
+        # 用 release.yml 同一条脚本打一个 x64 包,解包后拿 e2e/mcp-image/introspect.jsonl 跑包里的
+        # linux 二进制,再把生成的 server.json 交给官方校验器——打包坏了或对方规范变了,在 PR 上
+        # 就红,而不是发版时才发现。校验不需要登录。
+        run: |
+          set -euo pipefail
+          scripts/build-mcpb.sh 0.0.0-ci build/mcpb --smoke
+          go run github.com/modelcontextprotocol/registry/cmd/publisher@latest validate \
+            build/mcpb/reins-mcp-0.0.0-ci.server.json
 
   # MCP Server 镜像:构建 + introspection 检查
   #

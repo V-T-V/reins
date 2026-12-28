@@ -19,7 +19,8 @@ func TestRegistryOnlineSince(t *testing.T) {
 	before := time.Now().UnixMilli()
 	r.Register(proto.Register{AgentID: "a-1"}, nil)
 	got := r.OnlineSince("a-1")
-	if got < before {
+	// 留 5 秒余量:两次取的都是墙钟,中间被回拨的话注册时刻会早于 before
+	if got < before-5000 {
 		t.Fatalf("online_since 应不早于注册时刻: %d < %d", got, before)
 	}
 	if got == 0 {

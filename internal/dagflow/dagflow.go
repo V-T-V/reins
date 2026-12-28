@@ -26,8 +26,11 @@ import (
 	"fmt"
 	"sort"
 	"sync"
-	"time"
+	"sync/atomic"
 )
+
+// schedulePasses 开工以来调度循环一共扫了多少遍图。测试拿它量「等在跑的节点时空不空转」;每遍一次原子自增。
+var schedulePasses atomic.Int64
 
 // Status 节点终态。
 type Status string
@@ -169,6 +172,10 @@ func (g *Graph) childrenMap() map[string][]string {
 // 调度循环:就绪集合(所有硬依赖 succeeded、软依赖已终态)按 ID 字典序
 // 取前 MaxConcurrency 个启动;任一节点终态后重新计算。就绪序与完成
 // 时序解耦,保证 StartOrder 可复现。
+//
+// 「等」靠叫醒,不靠轮询(2026-12-26 起):有节点在跑、又没有能启动的,就睡到
+// 下一个节点到终态。此前是按 50µs 定时轮询——只要有一个节点在跑,每秒醒几千遍
+// 把整张图扫一遍。
 func (g *Graph) Run(ctx context.Context) *Result {
 	byID := make(map[string]*Node, len(g.Nodes))
 	for i := range g.Nodes {
@@ -183,6 +190,15 @@ func (g *Graph) Run(ctx context.Context) *Result {
 		running  = make(map[string]bool)                 // 已启动未终态
 		startOrd []string
 	)
+	// wake:有节点到终态就叫醒调度循环。容量 1、发了不等人:连着几个终态并成一次;
+	// 通知永远在状态落账之后发,读的一头醒来一定看得到。
+	wake := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case wake <- struct{}{}:
+		default: // 上一次还没被处理,这次的终态那一回一起看
+		}
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -213,10 +229,9 @@ func (g *Graph) Run(ctx context.Context) *Result {
 		}
 	}
 
-	// finish:记录终态并级联下游。
+	// finish:记录终态并级联下游,出锁之后叫醒调度循环。
 	finish := func(id string, st Status, errText string) {
 		mu.Lock()
-		defer mu.Unlock()
 		delete(running, id)
 		status[id] = st
 		if errText != "" {
@@ -225,6 +240,8 @@ func (g *Graph) Run(ctx context.Context) *Result {
 		if st == StatusFailed || st == StatusSkipped {
 			cascadeLocked(id)
 		}
+		mu.Unlock()
+		notify()
 	}
 
 	maxC := g.MaxConcurrency
@@ -233,6 +250,7 @@ func (g *Graph) Run(ctx context.Context) *Result {
 	}
 
 	for {
+		schedulePasses.Add(1)
 		mu.Lock()
 		if len(status) == len(g.Nodes) {
 			mu.Unlock()
@@ -254,10 +272,9 @@ func (g *Graph) Run(ctx context.Context) *Result {
 				break
 			}
 			mu.Unlock()
-			select {
-			case <-ctx.Done():
-			case <-time.After(50 * time.Microsecond):
-			}
+			// 只等终态。这里不能再 select ctx.Done()——它已经关了、永远就绪,
+			// 和定时器一起 select 时一半的次数立刻回来,在跑的节点收尾多久就空转多久。
+			<-wake
 			continue
 		}
 		// 就绪 = 未终态、未运行、所有硬依赖 succeeded 且软依赖已终态。
@@ -319,11 +336,10 @@ func (g *Graph) Run(ctx context.Context) *Result {
 			}(byID[id])
 		}
 		if len(launch) == 0 {
-			// 全在跑,等下一个终态事件:轻量轮询(核心库不引 channel
-			// 广播,保持实现最小;50µs 粒度对调度语义无影响)。
+			// 全在跑:睡到下一个节点到终态(或者 ctx 被取消)。
 			select {
 			case <-ctx.Done():
-			case <-time.After(50 * time.Microsecond):
+			case <-wake:
 			}
 		}
 	}

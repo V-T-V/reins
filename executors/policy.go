@@ -100,34 +100,73 @@ func (p FilePolicy) Check(path string) error {
 	}
 	absLower := strings.ToLower(abs)
 
-	// 黑名单:绝对路径或片段命中即拒绝(文本层,快速)
+	// 黑名单:系统目录在路径边界上做前缀匹配,敏感文件按片段匹配(文本层,快速)
+	if err := p.checkDenied(absLower, path, ""); err != nil {
+		return err
+	}
+
+	// P0-S4:解析符号链接到真实路径,再过一遍黑名单与白名单。
+	// 目标文件通常还不存在(上传 / 新建的常态),整条路径的 EvalSymlinks 会失败——所以解析的是
+	// 「已存在的最近一级上级目录」,再把余下部分接回去。此前失败即退回纯文本校验:上级目录
+	// 是指向允许根之外的符号链接 / junction 时,写进去的文件落到了根外。
+	real, err := resolveExisting(abs)
+	if err != nil {
+		return fmt.Errorf("路径 %s 解析失败: %w", path, err)
+	}
+	if err := p.checkDenied(strings.ToLower(real), path, real); err != nil {
+		return err
+	}
+	return p.checkRoots(real, path)
+}
+
+// checkDenied 报告规范化的绝对路径(小写)是否命中黑名单;via 非空时说明是经符号链接解析后的真实路径。
+func (p FilePolicy) checkDenied(absLower, path, via string) error {
 	for _, d := range p.DeniedPaths {
-		dLower := strings.ToLower(d)
-		if strings.Contains(absLower, dLower) {
+		if deniedHit(absLower, strings.ToLower(d)) {
+			if via != "" {
+				return fmt.Errorf("路径 %s 经符号链接解析到 %s,命中禁止清单(含 %s)", path, via, d)
+			}
 			return fmt.Errorf("路径 %s 命中禁止清单(含 %s)", path, d)
 		}
 	}
+	return nil
+}
 
-	// P0-S4:解析符号链接到真实路径,再过一遍黑名单
-	// EvalSymlinks 解析整条路径链上的所有符号链接/junction,返回真实绝对路径
-	real, err := resolveSymlinksSafe(abs)
-	if err == nil && real != abs {
-		// 真实路径与文本路径不同 → 有符号链接,重新校验真实路径
-		realLower := strings.ToLower(real)
-		for _, d := range p.DeniedPaths {
-			dLower := strings.ToLower(d)
-			if strings.Contains(realLower, dLower) {
-				return fmt.Errorf("路径 %s 经符号链接解析到禁止位置 %s(含 %s)", path, real, d)
-			}
-		}
-		// 白名单校验改用真实路径
-		return p.checkRoots(real, path)
+// deniedHit 报告路径是否命中一条黑名单条目。绝对路径条目(系统目录:/bin、C:\Windows\System32)只在
+// 路径边界上匹配——此前一律子串匹配,路径里只要有一段以这些名字开头就拒:~/bin、/srv/data/bin、
+// /opt/etc-tools、/home/root-work 整棵子树都传不了文件(真实 Linux Agent 的端到端里撞到)。
+// 片段条目(.ssh、id_rsa)仍然是子串匹配。
+func deniedHit(pathLower, deniedLower string) bool {
+	isDir := strings.HasPrefix(deniedLower, "/") || strings.Contains(deniedLower, `:\`)
+	if !isDir {
+		return strings.Contains(pathLower, deniedLower)
 	}
-	// EvalSymlinks 失败:可能是文件不存在(download 路径)或权限问题。
-	// 不存在的文件用 abs 文本校验白名单(下载场景需放行到 Check 后才会 open 失败)。
+	if !strings.HasPrefix(pathLower, deniedLower) {
+		return false
+	}
+	rest := pathLower[len(deniedLower):]
+	return rest == "" || rest[0] == '/' || rest[0] == '\\'
+}
 
-	// 白名单:必须落在某个允许根内
-	return p.checkRoots(abs, path)
+// resolveExisting 把 abs 里已存在的最长前缀解析到真实路径(符号链接 / junction 全部展开),
+// 再把不存在的余下部分接回去。abs 须已 Clean(不含 ..)。
+func resolveExisting(abs string) (string, error) {
+	dir, tail := abs, ""
+	for {
+		real, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			if tail == "" {
+				return real, nil
+			}
+			return filepath.Join(real, tail), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", err
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
 }
 
 // checkRoots 校验 abs 是否落在 AllowedRoots 内。
@@ -150,10 +189,4 @@ func (p FilePolicy) checkRoots(abs, originalPath string) error {
 		}
 	}
 	return fmt.Errorf("路径 %s 不在任何允许根目录内(%v)", originalPath, p.AllowedRoots)
-}
-
-// resolveSymlinksSafe 安全地解析符号链接,失败时返回错误(不 panic)。
-// Windows 上 filepath.EvalSymlinks 对不存在的路径返回错误,调用方据此降级。
-func resolveSymlinksSafe(abs string) (string, error) {
-	return filepath.EvalSymlinks(abs)
 }

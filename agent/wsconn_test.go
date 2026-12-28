@@ -114,26 +114,26 @@ func TestAgentReconnectAfterDisconnect(t *testing.T) {
 		// 立即关闭，模拟服务器拒绝/断开
 		c.Close(websocket.StatusGoingAway, "test-disconnect")
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close) // 登记在 startAgentRun 之前：主循环退出之后才关服务器
 
 	cfg := DefaultConfig()
 	cfg.RelayURL = wsURL(srv)
 	cfg.AgentID = "reconnect-test"
 	cfg.Heartbeat = 50 * time.Millisecond // 加速心跳
 
-	// 临时缩短退避起点，加速重连测试（全局变量，测试后恢复）
+	// 临时缩短退避起点，加速重连测试（全局变量，测试后恢复）。
+	// 还原登记在 startAgentRun 之前：收尾后登记的先跑——先等主循环退出，再还原（不然它还在读这两个值）。
 	origInitial := initialBackoff
 	origMax := maxBackoff
 	initialBackoff = 50 * time.Millisecond
 	maxBackoff = 200 * time.Millisecond
-	defer func() { initialBackoff = origInitial; maxBackoff = origMax }()
+	t.Cleanup(func() { initialBackoff = origInitial; maxBackoff = origMax })
 
 	disp := newTestDispatcher()
 	a := NewAgent(cfg, disp)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	go func() { _ = a.Run(ctx) }()
+	startAgentRun(t, ctx, cancel, a.Run)
 
 	// 等待重连发生（至少 3 次连接）
 	deadline := time.Now().Add(2 * time.Second)

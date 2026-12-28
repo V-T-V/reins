@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-<url><loc>https://v-t-v.github.io/reins/</loc><changefreq>weekly</changefreq></url>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+<url><loc>https://v-t-v.github.io/reins/</loc><changefreq>weekly</changefreq><xhtml:link rel="alternate" hreflang="en" href="https://v-t-v.github.io/reins/"/><xhtml:link rel="alternate" hreflang="zh-CN" href="https://v-t-v.github.io/reins/zh/"/></url>
+<url><loc>https://v-t-v.github.io/reins/zh/</loc><changefreq>weekly</changefreq><xhtml:link rel="alternate" hreflang="en" href="https://v-t-v.github.io/reins/"/><xhtml:link rel="alternate" hreflang="zh-CN" href="https://v-t-v.github.io/reins/zh/"/></url>
 </urlset>

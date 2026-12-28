@@ -23,7 +23,7 @@ const healthCheckTimeout = 60 * time.Second
 // 在 Agent 启动早期、连接 Relay 之前调用。
 // 成功注册 Relay 后调 ConfirmUpdateHealthy() 取消倒计时。
 func StartHealthCheck() {
-	marker := updatePendingMarkerPath()
+	marker := updateMarkerPath()
 	data, err := os.ReadFile(marker)
 	if err != nil {
 		return // 无标记,正常启动
@@ -57,6 +57,12 @@ func StartHealthCheck() {
 // healthCheckCancel 全局 cancel 函数(由 StartHealthCheck 设置,sendRegister 成功后调用)。
 var healthCheckCancel func()
 
+// 回滚用到的几个口子:变量,测试换成假的(不在测试机上挪真的可执行文件)。
+var (
+	currentExePath   = os.Executable           // 当前可执行文件的路径
+	updateMarkerPath = updatePendingMarkerPath // 更新待确认标记的路径
+)
+
 // ConfirmUpdateHealthy 注册成功后调用,取消健康倒计时 + 清除标记。
 func ConfirmUpdateHealthy() {
 	if healthCheckCancel != nil {
@@ -67,7 +73,7 @@ func ConfirmUpdateHealthy() {
 
 // ClearUpdatePending 更新成功确认后删除标记文件。
 func ClearUpdatePending() {
-	marker := updatePendingMarkerPath()
+	marker := updateMarkerPath()
 	if err := os.Remove(marker); err == nil {
 		log.Printf("[health] 更新确认成功,已清除待确认标记")
 	}
@@ -77,7 +83,7 @@ func ClearUpdatePending() {
 // 流程:rename 当前(坏)exe → .bad,rename .bak → exe,删除 .update-pending 标记。
 // 返回后调用方应 os.Exit 让 SCM 重启旧版本。
 func RollbackUpdate() error {
-	currentExe, err := os.Executable()
+	currentExe, err := currentExePath()
 	if err != nil {
 		return err
 	}
@@ -92,19 +98,20 @@ func RollbackUpdate() error {
 
 	// rename 当前(坏)exe → .bad(Windows 允许重命名运行中的 exe)
 	os.Remove(badPath) // 清理上次回滚残留
-	if err := os.Rename(currentExe, badPath); err != nil {
+	if err := renameFile(currentExe, badPath); err != nil {
 		return err
 	}
 
 	// rename .bak → exe(恢复旧版本)
-	if err := os.Rename(bakPath, currentExe); err != nil {
-		// 失败:尝试把 .bad 改回来(至少保持能跑)
-		os.Rename(badPath, currentExe)
+	if err := renameFile(bakPath, currentExe); err != nil {
+		// 上一步已经把现役二进制挪成 .bad 了:正位上现在没有 exe,必须还回去——不然下次启动连程序都没有。
+		// 以前这里只试一次改名、不看结果:同一次拦截把「.bad → 正位」也挡了的话,exe 就此不在正位上。
+		_ = putBackInPlace("health", badPath, currentExe)
 		return err
 	}
 
 	// 删除更新标记
-	os.Remove(updatePendingMarkerPath())
+	os.Remove(updateMarkerPath())
 
 	// .bad 保留(供诊断),下次成功更新时清理
 	log.Printf("[health] 回滚完成: %s → %s(旧版),坏版本保留在 %s", currentExe, bakPath, badPath)

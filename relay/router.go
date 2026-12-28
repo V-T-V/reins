@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/V-T-V/reins/internal/taskstore"
+	"github.com/V-T-V/reins/internal/uniq"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -71,6 +74,8 @@ func (r *Relay) registerAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/crons", r.handleListCrons)                                           // H2 cron 列表
 	mux.HandleFunc("POST /api/crons", r.handleAddCron)                                            // H2 新建 cron
 	mux.HandleFunc("DELETE /api/crons/", r.handleDeleteCron)                                      // H2 删除 cron
+	mux.HandleFunc("POST /api/crons/{id}/enable", r.handleSetCronEnabled)                         // 启用 cron 规则
+	mux.HandleFunc("POST /api/crons/{id}/disable", r.handleSetCronEnabled)                        // 禁用 cron 规则
 	mux.HandleFunc("POST /api/shell/open", r.handleShellOpen)                                     // H3 开终端会话
 	mux.HandleFunc("POST /api/shell/input", r.handleShellInput)                                   // H3 发 stdin
 	mux.HandleFunc("POST /api/shell/close", r.handleShellClose)                                   // H3 关会话
@@ -276,8 +281,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 		Payload json.RawMessage `json:"payload"`
 		Timeout int             `json:"timeout"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, taskBodyLimit, "/api/tasks/batch") {
 		return
 	}
 	if body.Tag == "" || body.Type == "" {
@@ -290,6 +294,10 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if !r.requireTaskTypeRole(w, id, body.Type) {
+		return
+	}
+	if n, tooBig := payloadTooLarge(body.Type, body.Payload); tooBig {
+		r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: body.Type, Payload: body.Payload}, n, "同步批量 tag="+body.Tag)
 		return
 	}
 	// P1-1 修复（致命安全洞）：批量下发必须经过命令策略校验，否则可绕过 S4 下发 Format-Volume
@@ -317,7 +325,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, aid := range agentIDs {
-		taskID := "batch-" + body.Type + "-" + aid + "-" + fmt.Sprint(time.Now().UnixNano()) + "-" + randSuffix(4)
+		taskID := "batch-" + body.Type + "-" + aid + "-" + fmt.Sprint(uniqueNano()) + "-" + randSuffix(4)
 		task := proto.TaskRequest{
 			TaskID:  taskID,
 			Type:    body.Type,
@@ -325,10 +333,15 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 			Payload: body.Payload,
 			Timeout: body.Timeout,
 		}
-		metrics.Inc("submitted")
 		if r.store != nil {
-			r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: time.Now().UnixMilli(), Submitted: id.auditLabel(), Tenant: id.Tenant})
+			// 新建:ID 已存在时不覆盖(uniqueNano + 随机后缀之后实际上撞不了)。建不出来就不投、不记提交、不写审计——
+			// 此前 SaveTask 的错误被丢掉:任务照样往下投,审计里也记一笔「已提交」。
+			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: time.Now().UnixMilli(), Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+				log.Printf("[task] 批量任务落盘失败,跳过 %s: %v", aid, err)
+				continue
+			}
 		}
+		metrics.Inc("submitted")
 		wg.Add(1)
 		go func(agentID, tid string, t proto.TaskRequest) {
 			defer wg.Done()
@@ -371,6 +384,7 @@ func summarizePayload(taskType string, payload []byte) string {
 }
 
 // POST /api/tasks/cancel —— 取消任务（C6）。转发 task_cancel 到 Agent，并更新状态。
+// 排队中(还没投递出去)的任务不经 Agent,由 Relay 直接作废(2026-12-27 第五轮第四十批)。两条路都记审计。
 func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	req, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -382,8 +396,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		AgentID string `json:"agent_id"`
 		Reason  string `json:"reason,omitempty"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/tasks/cancel") {
 		return
 	}
 	if body.TaskID == "" {
@@ -394,6 +407,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	// 任务归属以存储里的记录为准:此前校验的是请求体自带的 agent_id,改状态却用自带的
 	// task_id——填自己的 agent + 他人的 task_id 就能把别家任务置为 cancelled。
 	agentID := body.AgentID
+	taskType := "" // 审计用
 	if r.store != nil {
 		t, err := r.store.GetTask(body.TaskID)
 		if err != nil || t == nil {
@@ -409,6 +423,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		agentID = t.Request.AgentID
+		taskType = t.Request.Type
 	}
 	if agentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("无法确定任务的 agent_id")))
@@ -416,6 +431,20 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	}
 	// 2026 租户加固:取消是动作——目标 Agent 必须归属本租户(admin 全量)。
 	if !r.requireAgentAccess(w, id, agentID) {
+		return
+	}
+
+	// 排队中(还没投递出去)的任务不用经过 Agent:Relay 自己就能作废。
+	// 此前一律先找 Agent 的连接,离线就回 404「agent 不在线」——排队中的任务谁也取消不了,Agent 一上线照样执行
+	// (2026-12-27 真机实测:离线下发 → 取消 404 → 上线后输出 queued-ran)。CancelIfPending 与投递互斥
+	// (投递前的 CAS 只认 pending):这里先改成 cancelled,那一头就投不出去;投递抢先了这里返回 false,照旧转发给 Agent。
+	if r.cancelQueuedTask(id, body.TaskID, agentID, taskType, body.Reason) {
+		r.noteBatchOutcome(body.TaskID, false, "任务已取消")
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"task_id":  body.TaskID,
+			"status":   StatusCancelled,
+			"agent_id": agentID,
+		})
 		return
 	}
 
@@ -436,9 +465,27 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 
 	// 更新持久化状态（D5：状态机校验，终态不可变更）
 	if r.store != nil {
+		// 还在途的任务（dispatched / acknowledged）取消之后就不在途了——在途计数要跟着减,
+		// 但只在这次取消真的改成了状态时才减:结果抢在前面把它变成终态的话,那一头已经减过。
+		wasInFlight := false
+		if t, _ := r.store.GetTask(body.TaskID); t != nil {
+			wasInFlight = inFlightStatus(t.Status)
+		}
 		if err := r.store.UpdateTaskStatus(body.TaskID, StatusCancelled); err == nil {
 			metrics.Inc("cancelled") // D7
+			if wasInFlight {
+				r.agents.DecInFlight(agentID)
+			}
 		}
+		// Agent 停掉这条任务后会空出一个位置:留给被拒的任务(位置还没真的空出来也只是被再拒一次)
+		r.backlog.slotFreed(agentID)
+		r.pumpIfRefused(agentID)
+	}
+	// 异步批次里的任务被取消:批次别再等它的结果(2026-12-26 第五轮第三十一批;不是批次里的任务什么也不做)
+	r.noteBatchOutcome(body.TaskID, false, "任务已取消")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: body.TaskID, AgentID: agentID, Type: taskType,
+			Operator: id.auditLabel(), Detail: cancelAuditDetail("已转发给 Agent", body.Reason), Tenant: id.Tenant})
 	}
 	log.Printf("[task] 取消 task=%s → agent=%s", body.TaskID, agentID)
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -446,6 +493,33 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		"status":   StatusCancelled,
 		"agent_id": agentID,
 	})
+}
+
+// cancelQueuedTask 排队中(pending)的任务直接作废并记审计;任务已经投递出去或已是终态时什么都不做、返回 false。
+// 没开持久化(没有存储记录)时也返回 false——那种任务只在投递路径上存在,照旧走 Agent。
+func (r *Relay) cancelQueuedTask(id Identity, taskID, agentID, taskType, reason string) bool {
+	if r.store == nil {
+		return false
+	}
+	done, err := r.store.CancelIfPending(taskID)
+	if err != nil || !done {
+		return false
+	}
+	metrics.Inc("cancelled")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: taskID, AgentID: agentID, Type: taskType,
+			Operator: id.auditLabel(), Detail: cancelAuditDetail("排队中(还没投递),Relay 直接作废", reason), Tenant: id.Tenant})
+	}
+	log.Printf("[task] 取消排队中的任务 task=%s → agent=%s(没投递过,不用经过 Agent)", taskID, agentID)
+	return true
+}
+
+// cancelAuditDetail 审计里取消的说明:走的是哪条路,带上了原因就附在后面。
+func cancelAuditDetail(path, reason string) string {
+	if reason = strings.TrimSpace(reason); reason != "" {
+		return path + " · " + reason
+	}
+	return path
 }
 
 // GET /api/tasks/{id} —— 单任务详情 + 结果。
@@ -572,8 +646,7 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var task proto.TaskRequest
-	if err := json.NewDecoder(req.Body).Decode(&task); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &task, taskBodyLimit, "/api/tasks") {
 		return
 	}
 	if task.TaskID == "" {
@@ -606,6 +679,12 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 	}
 	// 短1:高危任务类型 RBAC(power/update)——与其它会产生任务的入口走同一个检查
 	if !r.requireTaskTypeRole(w, id, task.Type) {
+		return
+	}
+	// 单帧上限(2026-12-27 第五轮第四十一批,见 tasksize.go):超大的任务在落盘 / 排队之前就拒掉——
+	// 排了也投不出去,投出去 Agent 那头会断连接
+	if n, tooBig := taskTooLarge(task); tooBig {
+		r.rejectOversizedPayload(w, id, task, n, "单发")
 		return
 	}
 	// task_id 由调用方指定,已存在的 ID 一律 409:此前 SaveTask 无条件覆盖——用他人任务的
@@ -663,7 +742,13 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 			Submitted: id.auditLabel(),
 			Tenant:    id.Tenant,
 		}
-		if err := r.store.SaveTask(queued); err != nil {
+		// 新建走 CreateTask:前面那次查重与这里的写入之间没有互斥,并发的同 ID 提交会全部过查重——
+		// CreateTask 在同一个写事务里「不存在才建」
+		if err := r.store.CreateTask(queued); err != nil {
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("缓存离线任务失败: %w", err)))
 			return
 		}
@@ -690,21 +775,8 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// C9 审计：记录任务提交(2026 租户加固:记 Operator/Tenant)
-	metrics.Inc("submitted")
-	if r.audit != nil {
-		r.audit.Log(AuditEntry{
-			Event:    "task_submitted",
-			AgentID:  task.AgentID,
-			TaskID:   task.TaskID,
-			Type:     task.Type,
-			Operator: id.auditLabel(),
-			Detail:   summarizePayload(task.Type, task.Payload),
-			Tenant:   id.Tenant,
-		})
-	}
-
-	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）
+	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）。新建走 CreateTask——前面那次查重与这里的写入之间
+	// 没有互斥,并发的同 ID 提交会全部过查重;CreateTask 在同一个写事务里「不存在才建」。
 	now := time.Now().UnixMilli()
 	stored := StoredTask{
 		Request:   task,
@@ -716,9 +788,27 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		Tenant:    id.Tenant,
 	}
 	if r.store != nil {
-		if err := r.store.SaveTask(stored); err != nil {
+		if err := r.store.CreateTask(stored); err != nil {
+			if errors.Is(err, taskstore.ErrTaskExists) {
+				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+				return
+			}
 			log.Printf("[task] 持久化失败(继续投递): %v", err)
 		}
+	}
+
+	// C9 审计：记录任务提交(2026 租户加固:记 Operator/Tenant)——建成了才记
+	metrics.Inc("submitted")
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{
+			Event:    "task_submitted",
+			AgentID:  task.AgentID,
+			TaskID:   task.TaskID,
+			Type:     task.Type,
+			Operator: id.auditLabel(),
+			Detail:   summarizePayload(task.Type, task.Payload),
+			Tenant:   id.Tenant,
+		})
 	}
 
 	// S3 修复:能力感知路由——校验 Agent 是否支持该任务类型(在投递前,不管在线否)
@@ -742,27 +832,56 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
+// dispatchWritten 测试接缝:任务帧写进 WS 之后、收尾之前的通知点(nil = 什么都不做)。
+// Agent 的回帧(ACK / NACK / result)可能比收尾先到;测试用它把收尾挡住,确定性地排出这个先后。
+var dispatchWritten func(taskID string)
+
+// dispatchWrite 测试接缝:替换「把任务帧写进 WS」这一步(nil = 真的写)。
+// 测试用它确定性地模拟写失败——真把连接弄断的话,断开与补投谁先谁后要看调度。
+var dispatchWrite func(conn *wsConn, ctx context.Context, env proto.Envelope) error
+
 // dispatchTask 把任务封装为 Envelope 并转发给 Agent,更新持久化状态为 dispatched。
+func (r *Relay) dispatchTask(conn *wsConn, task proto.TaskRequest) error {
+	_, err := r.deliverTask(conn, task)
+	return err
+}
+
+// deliverTask 投递一条任务,返回这次调用是不是真的把它投出去了(false + nil = 别的路径刚好抢先
+// 投了同一条任务——它在路上,不算失败;补投据此知道自己的凭据没花出去)。
 //
 // P0-C3 修复:投递前 CAS 占坑(CASDispatchToPending),只允许 pending→dispatched。
 // 防止 reaper.tryRedispatch 与 dispatchPendingTasks 并发向 Agent 发同一任务两次。
-func (r *Relay) dispatchTask(conn *wsConn, task proto.TaskRequest) error {
+func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) {
+	// 信封先于一切构造:构造失败时任务还留在 pending,不占坑、不计在途
+	env, err := proto.NewEnvelope(proto.TypeTaskRequest, "relay", task.AgentID, task)
+	if err != nil {
+		return false, err
+	}
+	existed := false // store 里本来就有这条任务(与「不经持久化的调用方」区分)
 	if r.store != nil {
-		if existing, _ := r.store.GetTask(task.TaskID); existing != nil {
+		existing, _ := r.store.GetTask(task.TaskID)
+		existed = existing != nil
+		if existed {
 			// 2026 租户加固·中央闸:租户任务只经**同租户**连接投递。这是全部投递路径
 			// (直接下发/离线补投/reaper 重投/batch 重试/DAG/cron)的唯一咽喉——
 			// 即使某条路径的目标解析有疏漏,任务也出不了本租户。admin 域任务不受限。
 			// 必须在 CAS 之前:被拒的投递不改任务状态(留在 pending)。
-			if existing.Tenant != "" {
+			// 判据在 taskPassesGate(backlog.go):补投挑任务用的是同一条。
+			if !taskPassesGate(*existing, conn) {
 				connTenant := ""
 				if conn != nil {
 					connTenant = conn.tenant
 				}
-				if connTenant != existing.Tenant {
-					log.Printf("[tenant] 拒绝投递 task=%s: 任务归属租户 %q 与连接租户 %q 不符",
-						task.TaskID, existing.Tenant, connTenant)
-					return fmt.Errorf("任务 %s 归属租户与目标连接不符", task.TaskID)
-				}
+				log.Printf("[tenant] 拒绝投递 task=%s: 任务归属租户 %q 与连接租户 %q 不符",
+					task.TaskID, existing.Tenant, connTenant)
+				return false, fmt.Errorf("任务 %s 归属租户与目标连接不符", task.TaskID)
+			}
+			// 单帧上限兜底(2026-12-27 第五轮第四十一批,见 tasksize.go):闸之前排进存储的超大任务在这里转 failed,
+			// 不发帧——发出去 Agent 那头会断连接,没 ACK、reaper 回退重投、再断,直到投递次数用完。
+			// 留 dispatchSlackBytes 的余量:入口只按类型 + 载荷量过,别把入口收下的任务在这里判成过大
+			if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
+				r.failOversizedTask(task, len(env.Payload))
+				return false, fmt.Errorf("%w: %s(%d 字节),已转 failed", errTaskTooLarge, task.TaskID, len(env.Payload))
 			}
 			// E2/W1:maxAttempts 兜底,防 poison task 无限重投
 			if existing.Attempt >= MaxTaskAttempts {
@@ -776,52 +895,71 @@ func (r *Relay) dispatchTask(conn *wsConn, task proto.TaskRequest) error {
 				if r.audit != nil {
 					r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
 				}
-				return fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
+				return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
 			}
 		}
 		// P0-C3:CAS 占坑——只允许 pending→dispatched,防止并发重复投递
 		// 已 dispatched/acknowledged/终态的任务跳过(返回 error,调用方可 log 后继续)
 		if err := r.store.CASDispatchToPending(task.TaskID); err != nil {
+			// 别的路径(空位补投 / reaper 重投 / 重连补投)刚好先把这条任务投出去了:它已经在路上,
+			// 当作投递成功。报错的话 POST /api/tasks 会回 502「转发任务失败」——任务其实在跑。
+			// 终态(已取消 / 已失败)的仍然报错。
+			if cur, _ := r.store.GetTask(task.TaskID); cur != nil && inFlightStatus(cur.Status) {
+				log.Printf("[task] task=%s 已被别的路径投递(状态 %s),不重复下发", task.TaskID, cur.Status)
+				return false, nil
+			}
 			log.Printf("[task] task=%s 已被并发投递或终态,跳过: %v", task.TaskID, err)
-			return err
+			return false, err
 		}
+		// 在途 +1 要在帧写出去**之前**:Agent 拒收 / 回结果可以快到赶在下发的收尾之前——
+		// 先减后加的话,减的那一下被钳在 0,任务结束了在途却还多 1。
+		r.agents.IncInFlight(task.AgentID) // H2
+	}
+	// 不经持久化的超大任务(没地方记失败):同样不发帧
+	if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
+		return false, fmt.Errorf("%w: %s(%d 字节)", errTaskTooLarge, task.TaskID, len(env.Payload))
 	}
 
-	env, err := proto.NewEnvelope(proto.TypeTaskRequest, "relay", task.AgentID, task)
-	if err != nil {
-		return err
-	}
 	// 用独立 ctx(不绑请求生命周期,因 Agent 可能慢)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := conn.writeJSON(ctx, env); err != nil {
-		// WS 写失败:回退到 pending 让 reaper 补投
-		if r.store != nil {
-			r.store.UpdateTaskStatus(task.TaskID, StatusPending)
-		}
-		return err
+	var werr error
+	if dispatchWrite != nil {
+		werr = dispatchWrite(conn, ctx, env)
+	} else {
+		werr = conn.writeJSON(ctx, env)
+	}
+	if werr != nil {
+		// WS 写失败:这次投递不算(状态回 pending、在途减回去)。错误带着「没写出去」的标记——
+		// 补投据此停下等重连;别的失败(这一条任务过不了这条连接)是跳过去看下一个
+		r.undoDispatch(task)
+		return false, fmt.Errorf("%w: %w", errTaskNotWritten, werr)
+	}
+	if dispatchWritten != nil {
+		dispatchWritten(task.TaskID)
 	}
 	// 更新持久化状态
 	if r.store != nil {
-		var st StoredTask
-		if existing, err := r.store.GetTask(task.TaskID); err == nil && existing != nil {
-			st = *existing
-		} else {
-			st = StoredTask{Request: task, CreatedAt: time.Now().UnixMilli()}
+		cur, _ := r.store.GetTask(task.TaskID)
+		if cur == nil && !existed {
+			// 条目一直不存在(不经持久化的调用方):建一条
+			now := time.Now().UnixMilli()
+			cur = &StoredTask{Request: task, Status: StatusDispatched, Attempt: 1, CreatedAt: now, UpdatedAt: now}
+			_ = r.store.SaveTask(*cur)
 		}
-		st.Status = StatusDispatched
-		st.Attempt++
-		st.Request = task
-		st.UpdatedAt = time.Now().UnixMilli()
-		_ = r.store.SaveTask(st)
+		// 条目本来就有的时候这里**不回写**:CAS 已经一步记好了状态 / 次数 / 时间。曾经还会再存一份
+		// dispatched 快照——Attempt 被记两次(MaxTaskAttempts=5 实际只允许投 3 次),夹在写帧与回写之间
+		// 到达的 ACK / NACK / result 还会被盖回 dispatched(任务被执行第二次、被拒的任务要等 reaper 超时才重投)。
 		metrics.Inc("dispatched")
-		r.agents.IncInFlight(task.AgentID) // H2
-		log.Printf("[task] 下发 task=%s type=%s → agent=%s (attempt=%d)",
-			task.TaskID, task.Type, task.AgentID, st.Attempt)
+		if cur == nil {
+			log.Printf("[task] 下发 task=%s type=%s → agent=%s", task.TaskID, task.Type, task.AgentID)
+		} else {
+			log.Printf("[task] 下发 task=%s type=%s → agent=%s (attempt=%d)", task.TaskID, task.Type, task.AgentID, cur.Attempt)
+		}
 	} else {
 		log.Printf("[task] 下发 task=%s type=%s → agent=%s", task.TaskID, task.Type, task.AgentID)
 	}
-	return nil
+	return true, nil
 }
 
 // agentSupports 检查 Agent 是否支持任务类型(S3 能力感知路由)。
@@ -834,24 +972,18 @@ func (r *Relay) agentCapabilities(agentID string) []string {
 	return r.agents.Capabilities(agentID)
 }
 
-// dispatchPendingTasks 在 Agent 上线时调用:找出该 Agent 的 pending 任务并投递。
+// dispatchPendingTasks 在 Agent 上线时调用:找出该 Agent 的 pending 任务并全部投递。
+// 上线这一次不受凭据限制(修前只有这一条补投途径);超出的会被 Agent 拒收,之后由 backlog 调度——
+// 见 backlog.go。
 func (r *Relay) dispatchPendingTasks(agentID string) {
 	if r.store == nil {
-		return
-	}
-	pending, err := r.store.ListTasksByStatus(StatusPending)
-	if err != nil {
-		log.Printf("[task] 查询 pending 任务失败: %v", err)
 		return
 	}
 	conn := r.agents.Conn(agentID)
 	if conn == nil {
 		return
 	}
-	for _, t := range pending {
-		if t.Request.AgentID != agentID {
-			continue
-		}
+	for _, t := range r.pendingTasksFor(agentID) {
 		if err := r.dispatchTask(conn, t.Request); err != nil {
 			// M5 修复：补投失败用 continue 而非 break，
 			// 避免尾部任务在 Agent 频繁闪断时长期饥饿
@@ -1004,10 +1136,21 @@ func errMap(err error) map[string]any {
 }
 
 // randSuffix 生成 n 字符的十六进制随机后缀,用于 taskID 去重。
+// uniqueNano 任务 ID 里的「纳秒戳」:进程内严格递增(uniq.Nano)。做成变量是为了测试能换成不动的时钟。
+var uniqueNano = uniq.Nano
+
 func randSuffix(n int) string {
+	// 此前是「连续调 n 次 time.Now()、各取 4 个位」:名字叫随机,其实是时钟位——Windows 上连续调用拿到
+	// 同一个值,「随机后缀」每次都一样。现在用系统随机源;读不到时退化为 uniqueNano 的低位(仍不重复)。
 	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		for i := range b {
+			b[i] = "0123456789abcdef"[byte(uniqueNano()>>(uint(i)*4))&0xf]
+		}
+		return string(b)
+	}
 	for i := range b {
-		b[i] = "0123456789abcdef"[time.Now().UnixNano()>>uint((i+1)*4)&0xf]
+		b[i] = "0123456789abcdef"[b[i]&0xf]
 	}
 	return string(b)
 }
@@ -1034,7 +1177,10 @@ func (r *Relay) handleUnbindAgent(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		AgentID string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/agents/unbind") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1092,7 +1238,10 @@ func (r *Relay) handleGenEnrollToken(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		AgentID string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/enroll-token") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1132,8 +1281,7 @@ func (r *Relay) handleEnroll(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var enroll proto.Enroll
-	if err := json.NewDecoder(req.Body).Decode(&enroll); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &enroll, enrollBodyLimit, "/api/enroll") {
 		return
 	}
 	if enroll.AgentID == "" || enroll.Token == "" || enroll.CSRPEM == "" {
@@ -1185,7 +1333,10 @@ func (r *Relay) handleRevokeAgent(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		AgentID string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/agents/revoke") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1209,6 +1360,7 @@ func (r *Relay) handleRevokeAgent(w http.ResponseWriter, req *http.Request) {
 		conn.close(websocket.StatusPolicyViolation, "certificate revoked")
 	}
 	r.agents.Unregister(body.AgentID, conn)
+	r.backlog.forget(body.AgentID)
 	r.console.Broadcast(Event{
 		Kind:    proto.TypeAgentOffline,
 		AgentID: body.AgentID,
@@ -1223,6 +1375,23 @@ func (r *Relay) handleRevokeAgent(w http.ResponseWriter, req *http.Request) {
 		"agent_id": body.AgentID,
 		"status":   "revoked",
 	})
+}
+
+// validCronRuleID 规则 ID 进 URL 路径与 bbolt 键:只允许字母、数字、. _ -,最长 64。
+func validCronRuleID(id string) bool {
+	if id == "" || len(id) > 64 || strings.Trim(id, ".") == "" { // ".", ".." 会被 URL 路径清洗吃掉
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if !cronIDChar(id[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func cronIDChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
 }
 
 // --- H2 定时任务 ---
@@ -1263,7 +1432,22 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var rule CronRule
-	if err := json.NewDecoder(req.Body).Decode(&rule); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(req.Body, cronBodyLimit+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
+		return
+	}
+	// 请求体超上限:413 并说清上限(2026-12-27 第五轮第四十一批)。修前读满 1 MiB 就截断,接着按「JSON 解析失败」
+	// 回 400——调用方照着「请求体解析失败」改不出来。
+	if len(raw) > cronBodyLimit {
+		log.Printf("[cron] 拒绝超大请求体: %d 字节 > 上限 %d 字节", len(raw), cronBodyLimit)
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "task_oversized", Operator: id.auditLabel(), Detail: fmt.Sprintf("定时规则请求体:%d 字节,上限 %d MiB", len(raw), cronBodyLimit>>20), Tenant: id.Tenant})
+		}
+		writeJSON(w, http.StatusRequestEntityTooLarge, errMap(fmt.Errorf("请求体过大:超过 %d MiB(定时规则连载荷一起的上限;大脚本请走文件传输,在 Agent 上落地后再执行)", cronBodyLimit>>20)))
+		return
+	}
+	if err := json.Unmarshal(raw, &rule); err != nil {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
 		return
 	}
@@ -1293,22 +1477,53 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
 	}
-	// 生成 ID
+	// 生成 ID;调用方给了 ID 就必须是安全的——它进 URL 路径(DELETE /api/crons/{id})与 bbolt 键,
+	// 带斜杠 / 空白的 ID 建出来就删不掉
 	if rule.ID == "" {
-		rule.ID = "cron-" + fmt.Sprint(time.Now().UnixMilli())
+		// 纳秒戳(uniqueNano):此前是毫秒戳——Windows 上系统时间隔一阵才走一格,脚本连着建规则会拿到同一个 ID,
+		// 第二条被当成「规则 ID 已存在」回 409(调用方根本没给 ID)
+		rule.ID = "cron-" + fmt.Sprint(uniqueNano())
+	} else if !validCronRuleID(rule.ID) {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("规则 ID 只能由字母、数字、. _ - 组成,最长 64 个字符")))
+		return
 	}
 	rule.Tenant = id.Tenant // 服务端维护,请求体声明不参与
+	// enabled 省略 = 启用,显式 false = 禁用。CronRule.Enabled 是 bool,解码后两者无法区分,
+	// 所以单独看一眼请求体里有没有这个字段;CLI 的 --disabled 另带 CreatedAt<0 标记(兼容)。
+	var probe struct {
+		Enabled *bool `json:"enabled"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	if (probe.Enabled != nil && !*probe.Enabled) || rule.CreatedAt < 0 {
+		rule.CreatedAt = -1 // AddRule 识别为「创建为禁用」
+	} else {
+		rule.CreatedAt = 0
+	}
 	if err := r.scheduler.AddRule(rule); err != nil {
+		if errors.Is(err, errCronRuleExists) {
+			writeJSON(w, http.StatusConflict, errMap(err))
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, errMap(err))
 		return
 	}
 	if r.audit != nil {
 		r.audit.Log(AuditEntry{Event: "cron_added", AgentID: rule.AgentID, Operator: id.auditLabel(), Detail: rule.CronExpr, Tenant: id.Tenant})
 	}
+	// 回落库后的规则(ID / enabled / created_at 已由调度器定稿),不回显请求体
+	if stored, ok := r.scheduler.GetRule(rule.ID); ok {
+		rule = stored
+	}
 	writeJSON(w, http.StatusCreated, rule)
 }
 
-// DELETE /api/crons/{id} —— 删除定时规则。
+// DELETE /api/crons/{id} —— 删除定时规则。规则攒下的、还没投递的任务一并作废(应答里给条数)。
+//
+// 2026-12-27 第五轮第四十批:
+//   - 删一条不存在的规则回 404(修前 admin 回 200 deleted:true——CLI 的 `cron delete <写错的 ID>` 照样打印「已删除」;
+//     租户凭据那条路本来就回 404,两边不一致);
+//   - 修前只动规则本身:Agent 离线期间攒下的任务原样留在 pending,Agent 一上线全部执行
+//     (真机:离线 7 秒攒 3 条,删规则,上线后 3 条全跑完)。删规则 = 这个规则不再执行。
 func (r *Relay) handleDeleteCron(w http.ResponseWriter, req *http.Request) {
 	_, id, err := r.authenticateCtx(req)
 	if err != nil {
@@ -1325,20 +1540,125 @@ func (r *Relay) handleDeleteCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	// 2026 租户加固:非本租户的规则按不存在处理
-	if id.Tenant != "" {
-		if rl, ok := r.scheduler.GetRule(ruleID); !ok || rl.Tenant != id.Tenant {
-			writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("规则不存在")))
-			return
-		}
+	rule, ok := r.scheduler.GetRule(ruleID)
+	if !ok || (id.Tenant != "" && rule.Tenant != id.Tenant) {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("规则不存在")))
+		return
 	}
 	if err := r.scheduler.RemoveRule(ruleID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errMap(err))
 		return
 	}
+	cancelled := r.cancelQueuedCronTasks(ruleID, id.auditLabel())
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "cron_deleted", Operator: id.auditLabel(), Detail: ruleID, Tenant: id.Tenant})
+		detail := ruleID
+		if cancelled > 0 {
+			detail += fmt.Sprintf(" · 一并作废排队中的任务 %d 条", cancelled)
+		}
+		r.audit.Log(AuditEntry{Event: "cron_deleted", Operator: id.auditLabel(), Detail: detail, Tenant: id.Tenant})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": ruleID, "deleted": true})
+	writeJSON(w, http.StatusOK, map[string]any{"id": ruleID, "deleted": true, "cancelled_pending": cancelled})
+}
+
+// cancelQueuedCronTasks 作废某条规则攒下的、还没投递的任务(它们的提交者是 "cron:<规则 ID>")。返回作废了几条。
+// 已经投递出去(dispatched / acknowledged)与已经结束的不动——那些是规则还在的时候开始的。
+func (r *Relay) cancelQueuedCronTasks(ruleID, operator string) int {
+	if r.store == nil {
+		return 0
+	}
+	pending, err := r.store.ListTasksByStatus(StatusPending)
+	if err != nil {
+		log.Printf("[cron] 删规则 %s 之后查排队任务失败: %v", ruleID, err)
+		return 0
+	}
+	by := "cron:" + ruleID
+	n := 0
+	for _, t := range pending {
+		if t.Submitted != by {
+			continue
+		}
+		done, err := r.store.CancelIfPending(t.Request.TaskID)
+		if err != nil {
+			log.Printf("[cron] 作废规则 %s 的排队任务 %s 失败: %v", ruleID, t.Request.TaskID, err)
+			continue
+		}
+		if !done {
+			continue // 刚被投出去:算规则还在时开始的
+		}
+		n++
+		metrics.Inc("cancelled")
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: t.Request.TaskID, AgentID: t.Request.AgentID, Type: t.Request.Type,
+				Operator: operator, Detail: "规则 " + ruleID + " 已删除,排队中(还没投递)的任务一并作废", Tenant: t.Tenant})
+		}
+	}
+	return n
+}
+
+// POST /api/crons/{id}/enable、/disable —— 启用 / 禁用定时规则(2026-12-27 第五轮第四十批)。
+//
+// 此前没有这条路:`cron add -disabled` 建出来的规则只能删了重建。启用 = 今后会定时执行,所以与新建规则走同一道闸:
+// 目标 Agent 归属、任务类型的角色、命令策略(规则建好之后策略可能收紧过——建规则时查、启用时不查,
+// 收紧之前建的规则一启用就是绕过)。
+func (r *Relay) handleSetCronEnabled(w http.ResponseWriter, req *http.Request) {
+	_, id, err := r.authenticateCtx(req)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, errMap(err))
+		return
+	}
+	if r.scheduler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, errMap(fmt.Errorf("调度器未启用")))
+		return
+	}
+	ruleID := req.PathValue("id")
+	if ruleID == "" {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("缺少规则 ID")))
+		return
+	}
+	enabled := strings.HasSuffix(req.URL.Path, "/enable")
+	rule, ok := r.scheduler.GetRule(ruleID)
+	if !ok || (id.Tenant != "" && rule.Tenant != id.Tenant) {
+		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("规则不存在")))
+		return
+	}
+	if enabled {
+		if !r.requireAgentAccess(w, id, rule.AgentID) {
+			return
+		}
+		if !r.requireTaskTypeRole(w, id, rule.TaskType) {
+			return
+		}
+		// 单帧上限与新建规则同一道(规则可能是闸之前建下的;见 tasksize.go)
+		if n, tooBig := payloadTooLarge(rule.TaskType, rule.Payload); tooBig {
+			r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: rule.TaskType, Payload: rule.Payload, AgentID: rule.AgentID}, n, "定时规则 "+ruleID)
+			return
+		}
+		if err := r.policy.CheckCommandPayload(rule.TaskType, rule.Payload); err != nil {
+			log.Printf("[policy] 拦截启用 cron 规则 agent=%s type=%s: %v", rule.AgentID, rule.TaskType, err)
+			metrics.Inc("blocked")
+			if r.audit != nil {
+				r.audit.Log(AuditEntry{Event: "cron_blocked", AgentID: rule.AgentID, Type: rule.TaskType, Operator: id.auditLabel(), Detail: err.Error(), Tenant: id.Tenant})
+			}
+			writeJSON(w, http.StatusForbidden, errMap(err))
+			return
+		}
+	}
+	if err := r.scheduler.SetEnabled(ruleID, enabled); err != nil {
+		if errors.Is(err, errCronRuleNotFound) {
+			writeJSON(w, http.StatusNotFound, errMap(err))
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, errMap(err))
+		return
+	}
+	event := "cron_disabled"
+	if enabled {
+		event = "cron_enabled"
+	}
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{Event: event, AgentID: rule.AgentID, Operator: id.auditLabel(), Detail: ruleID, Tenant: id.Tenant})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": ruleID, "enabled": enabled})
 }
 
 // --- H3 交互式终端 REST ---
@@ -1357,7 +1677,10 @@ func (r *Relay) handleShellOpen(w http.ResponseWriter, req *http.Request) {
 		Rows    int    `json:"rows"`
 		Shell   string `json:"shell"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/shell/open") {
+		return
+	}
+	if body.AgentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("agent_id 不能为空")))
 		return
 	}
@@ -1370,7 +1693,9 @@ func (r *Relay) handleShellOpen(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("agent %s 不在线", body.AgentID)))
 		return
 	}
-	sessionID := "shell-" + fmt.Sprint(time.Now().UnixNano())
+	// 纳秒戳(uniqueNano):此前是裸 time.Now——Windows 上同时打开的两个会话会拿到同一个 ID,Agent 侧与
+	// Relay 的会话表按 ID 认会话,两个终端的输出会串到一起
+	sessionID := "shell-" + fmt.Sprint(uniqueNano())
 	open := proto.ShellOpen{
 		SessionID: sessionID, Cols: body.Cols, Rows: body.Rows, Shell: body.Shell,
 	}
@@ -1408,7 +1733,10 @@ func (r *Relay) handleShellInput(w http.ResponseWriter, req *http.Request) {
 		AgentID   string `json:"agent_id"`
 		DataB64   string `json:"data_b64"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.SessionID == "" {
+	if !r.readJSONLimited(w, req, &body, shellInputBodyLimit, "/api/shell/input") {
+		return
+	}
+	if body.SessionID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("session_id 不能为空")))
 		return
 	}
@@ -1476,7 +1804,10 @@ func (r *Relay) handleShellClose(w http.ResponseWriter, req *http.Request) {
 		SessionID string `json:"session_id"`
 		AgentID   string `json:"agent_id"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.SessionID == "" {
+	if !r.readJSONLimited(w, req, &body, jsonBodyLimit, "/api/shell/close") {
+		return
+	}
+	if body.SessionID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("session_id 不能为空")))
 		return
 	}
@@ -1499,7 +1830,163 @@ func (r *Relay) handleShellClose(w http.ResponseWriter, req *http.Request) {
 
 // --- J2 大文件传输 stream-through ---
 
-// handleTransferUpload 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
+// normalizeSHA256 校验并归一化请求里的 sha256 参数:空串原样返回(不带摘要的上传仍允许),
+// 其余必须是 64 位十六进制(大小写均可),返回小写。
+func normalizeSHA256(s string) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	if len(s) != 64 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if !hexDigit(s[i]) {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
+func hexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// xferReadyTimeout 传输(上传 / 下载)等 Agent 回 ready 的上限;测试里调短。
+// 慢 Agent 初始化、已满快路径算整文件哈希都算在这 30 秒里。
+var xferReadyTimeout = 30 * time.Second //nolint:gochecknoglobals // 测试要调短
+
+// xferTransferTimeout 一次中继传输(上传 / 下载)从头到尾的上限;测试里调短。
+var xferTransferTimeout = 30 * time.Minute //nolint:gochecknoglobals // 测试要调短
+
+// tellAgentToStopXfer Relay 放弃一次传输时让 Agent 一起收尾(2026-12-25)。会话在 Agent 回 ready 之前就建好了、
+// 占着目标路径:Relay 这头只回错误就走了,那头的会话一直占到空闲清扫(2 分钟),期间同一个文件重传被
+// 「路径被占用」拒绝;下载的话 Agent 回了 ready 就开始往外发,整个文件白发。
+// Agent 的读循环按顺序处理信令:取消排在 init 后面,一定在建会话之后被处理——哪怕取消发出时 init 还没处理完。
+// keep_partial:收到的部分是完整文件的前缀,Agent 留着它续传;false 走「取消」,上传连 .part 一起删。
+func tellAgentToStopXfer(conn *wsConn, agentID, transferID, reason string, keepPartial bool) {
+	cancelEnv, err := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
+		proto.FileTransferCancel{TransferID: transferID, Reason: reason, KeepPartial: keepPartial})
+	if err != nil {
+		return
+	}
+	// 不能拿请求的 ctx 写:连接断了它已经取消,多半写不出去(实测 30 次里丢 13 次)
+	notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer notifyCancel()
+	conn.writeJSON(notifyCtx, cancelEnv)
+}
+
+// uploadDrainMaxBytes / uploadDrainTimeout 上传还没读完请求体就要回错误时,替客户端把剩下的请求体读掉的预算
+// (见 drainUploadBody);没通过鉴权的请求只给 uploadDrainAnonBytes / uploadDrainAnonTimeout。
+var (
+	uploadDrainMaxBytes    int64         = 64 << 20
+	uploadDrainTimeout     time.Duration = 30 * time.Second
+	uploadDrainAnonBytes   int64         = 1 << 20
+	uploadDrainAnonTimeout time.Duration = 5 * time.Second
+)
+
+// uploadBodyProbe 套在请求体外面的读数:读到 EOF / 读出错之后,就不用再替它读。
+type uploadBodyProbe struct {
+	io.ReadCloser
+	eof  bool
+	stop bool
+}
+
+func (b *uploadBodyProbe) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	switch err {
+	case nil:
+	case io.EOF:
+		b.eof = true
+	default:
+		b.stop = true
+	}
+	return n, err
+}
+
+// uploadStatusWriter 记下处理函数写的第一个状态码,以及这次拒绝是不是发生在鉴权 / 归属校验(authDenied)。
+type uploadStatusWriter struct {
+	http.ResponseWriter
+	status     int
+	authDenied bool
+}
+
+func (u *uploadStatusWriter) WriteHeader(code int) {
+	if u.status == 0 {
+		u.status = code
+	}
+	u.ResponseWriter.WriteHeader(code)
+}
+
+func (u *uploadStatusWriter) Write(p []byte) (int, error) {
+	if u.status == 0 {
+		u.status = http.StatusOK
+	}
+	return u.ResponseWriter.Write(p)
+}
+
+// Flush / Unwrap:让 http.ResponseController 与 Flusher 能穿到真正的 ResponseWriter(读超时要设在连接上)。
+func (u *uploadStatusWriter) Flush() {
+	if f, ok := u.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (u *uploadStatusWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+// markUploadAuthDenied 记一笔:这次拒绝发生在鉴权 / 归属校验(没到 Agent)——后面的替读只给小预算。
+func markUploadAuthDenied(w http.ResponseWriter) {
+	if uw, ok := w.(*uploadStatusWriter); ok {
+		uw.authDenied = true
+	}
+}
+
+// handleTransferUpload POST /api/transfer/upload:外层只管一件事——应答是错误(≥ 400)而请求体还没读完时,
+// 把剩下的请求体读掉再返回(第五轮第三十八批)。原因见 drainUploadBody;上传本身在 handleTransferUploadInner。
+func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
+	body := &uploadBodyProbe{ReadCloser: req.Body}
+	req.Body = body
+	w2 := &uploadStatusWriter{ResponseWriter: w}
+	r.handleTransferUploadInner(w2, req)
+	if w2.status < http.StatusBadRequest || body.eof || body.stop || req.ContentLength == 0 {
+		return
+	}
+	maxBytes, timeout := uploadDrainMaxBytes, uploadDrainTimeout
+	if w2.authDenied {
+		// 没通过鉴权的请求少花点:只为让对方读到「鉴权失败」
+		maxBytes, timeout = uploadDrainAnonBytes, uploadDrainAnonTimeout
+	}
+	drainUploadBody(w2, body, maxBytes, timeout)
+}
+
+// drainUploadBody 替客户端把还没读的请求体读掉(有字节 / 时间预算),读到的内容丢掉。
+//
+// 上传还没读完请求体就要回错误(入口的 4xx / 5xx、Agent 回 ready 不接受、转发到一半 Agent 掉了)时不读的话:
+// net/http 在处理函数返回之后最多只替它读 256 KB,多出来的还在路上时连接被带 RST 关掉——浏览器里的 XHR / fetch
+// 只看到「网络错误」,读不到这里给的状态码和原因(真机:300 KB 的文件、目标目录不存在,Chromium 里是
+// net::ERR_CONNECTION_RESET;curl 拿得到 500 的 JSON)。错误应答还在缓冲里,读完了才发出去:客户端先发完、再读到它。
+// 预算用完(字节数 / 时间)或客户端断开就停:这一段只为对方读得到应答,不值得无限等。
+func drainUploadBody(w http.ResponseWriter, body *uploadBodyProbe, maxBytes int64, timeout time.Duration) {
+	if timeout > 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
+		defer func() { _ = http.NewResponseController(w).SetReadDeadline(time.Time{}) }()
+	}
+	buf := Get256K()
+	defer Put256K(buf)
+	left := maxBytes
+	for left > 0 {
+		chunk := buf
+		if int64(len(chunk)) > left {
+			chunk = buf[:left]
+		}
+		n, err := body.Read(chunk)
+		left -= int64(n)
+		if err != nil {
+			return // EOF:读完了;别的错:超时 / 客户端走了
+		}
+	}
+}
+
+// handleTransferUploadInner 上传：Console HTTP body → Relay 转发 init → Agent ready → 二进制帧流。
 //
 // Console 用 multipart 或 raw body 上传文件。Relay 做 stream-through：
 // 1. 发 file_xfer_init 给 Agent
@@ -1507,10 +1994,11 @@ func (r *Relay) handleShellClose(w http.ResponseWriter, req *http.Request) {
 // 3. 读 HTTP body 分块转二进制 WS 帧发给 Agent
 // 4. Agent 收完算 SHA256 + 回 complete
 // Relay 不落盘，仅 256KB 缓冲转发。
-func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
+func (r *Relay) handleTransferUploadInner(w http.ResponseWriter, req *http.Request) {
 	xferStart := time.Now() // Q4:传输耗时日志
 	req, id, err := r.authenticateCtx(req)
 	if err != nil {
+		markUploadAuthDenied(w)
 		writeJSON(w, http.StatusUnauthorized, errMap(err))
 		return
 	}
@@ -1523,10 +2011,20 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	}
 	// 2026 租户加固:上传是写动作——目标 Agent 归属校验
 	if !r.requireAgentAccess(w, id, agentID) {
+		markUploadAuthDenied(w)
 		return
 	}
+	// 摘要会原样进 Agent 的上传 init 并参与完成比对:非 64 位十六进制在这里就拒绝
+	// (畸形值走到 Agent 才在失败日志的定长切片上出问题)。大写归一成小写——Agent 比对区分大小写。
+	sha256sum, ok := normalizeSHA256(req.URL.Query().Get("sha256"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("sha256 必须是 64 位十六进制")))
+		return
+	}
+	// 调用方没给 transfer_id:纳秒戳(uniqueNano)。此前是裸 time.Now——Windows 上同时发起的两次上传会拿到
+	// 同一个 ID,Relay 与 Agent 都按它登记通道 / 落盘分片,两次上传的分片混进同一个文件
 	if transferID == "" {
-		transferID = "xfer-" + fmt.Sprint(time.Now().UnixNano())
+		transferID = "xfer-" + fmt.Sprint(uniqueNano())
 	}
 
 	conn := r.agents.Conn(agentID)
@@ -1535,13 +2033,18 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// 2026-12-23:先占住 transfer_id——已在进行中(同一个 ID 的上传 / 下载 / 隧道还没结束)回 409。
+	// 此前按 ID 无条件登记:后到的请求顶掉先到的通道,任一方退出时还把对方的通道一并删掉。
+	if !conn.xferBegin(transferID) {
+		writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("transfer_id %s 已在进行中", transferID)))
+		return
+	}
 	// 1. 注册 ready + complete channel（A4/A5 修复）
 	readyCh := conn.registerReadyChannel(transferID)
 	completeCh := conn.registerCompleteChannel(transferID)
 	defer conn.unregisterXferChannels(transferID)
 
 	// 2. 发 init
-	sha256sum := req.URL.Query().Get("sha256")
 	// FT 修复:大文件经 nginx 反代时,Content-Length 可能不可靠或 -1(chunked)。
 	// 优先用 query 参数 size(CLI 显式传),其次用 ContentLength。
 	fileSize := req.ContentLength
@@ -1558,7 +2061,7 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		SHA256:     sha256sum,
 	}
 	initEnv, _ := proto.NewEnvelope(proto.TypeFileTransferInit, "relay", agentID, init)
-	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(req.Context(), xferTransferTimeout)
 	defer cancel()
 	if err := conn.writeJSON(ctx, initEnv); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("发送 init 失败: %w", err)))
@@ -1568,23 +2071,37 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	// A4 修复:等 Agent ready(检查路径校验是否通过 + 获取续传偏移)
 	// P1-P10 修复:加 case <-ctx.Done() 让客户端断开及时取消
 	select {
-	case ready := <-readyCh:
+	case ready, ok := <-readyCh:
+		if !ok || ready == nil {
+			// Agent 在回 ready 之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
+			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF)
+			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待 ready")))
+			return
+		}
 		if !ready.Accepted {
-			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
+			// 状态码按拒绝的种类来(2026-12-24):只有策略拦截才是 403——CLI 把 403 当成「策略拦截」的终态退出码。
+			writeJSON(w, proto.RefusalHTTPStatus(ready.Refuse, ready.Reason), errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
 			return
 		}
 		// A6 修复:续传偏移——丢弃 HTTP body 前 N 字节
 		if ready.ResumeOffset > 0 {
 			if _, err := io.CopyN(io.Discard, req.Body, ready.ResumeOffset); err != nil {
+				// 请求体比续传偏移短,或者跳到一半客户端的流断了(这一段客户端在满速上传,断线概率与正式传一样)。
+				// 这一次没往 Agent 的半成品里写过:已有的 .part 原样留着(keep_partial)。
+				log.Printf("[xfer] 续传 %s: 跳过前 %d 字节时请求体断了: %v", transferID, ready.ResumeOffset, err)
+				tellAgentToStopXfer(conn, agentID, transferID, "resume skip failed: "+err.Error(), true)
 				writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("续传 seek 失败: %w", err)))
 				return
 			}
 			log.Printf("[xfer] 续传 %s: 跳过 %d 字节", transferID, ready.ResumeOffset)
 		}
-	case <-time.After(30 * time.Second): // S5:10s→30s,慢 Agent 初始化/已满快路径算 hash
+	case <-time.After(xferReadyTimeout): // S5:10s→30s,慢 Agent 初始化/已满快路径算 hash
+		// Agent 迟早回 ready、建起会话(比如已满快路径的哈希还在算):得有人让它收掉
+		tellAgentToStopXfer(conn, agentID, transferID, "relay stopped waiting for ready", true)
 		writeJSON(w, http.StatusGatewayTimeout, errMap(fmt.Errorf("等待 Agent ready 超时")))
 		return
 	case <-ctx.Done():
+		tellAgentToStopXfer(conn, agentID, transferID, "client left before ready", true)
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("客户端断开等待 ready")))
 		return
 	}
@@ -1610,6 +2127,9 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		if n > 0 {
 			frame := proto.BuildBinaryFrame(transferID, false, buf[:n])
 			if err := writeFrame(frame); err != nil {
+				// 数据帧送不到 Agent 了(数据面连接断了 / 这次传输的总超时到了):会话开着等后面的数据——
+				// 让它收尾。已经写过去的都是这个文件的前缀,留着续传。
+				tellAgentToStopXfer(conn, agentID, transferID, "relay could not forward the data: "+err.Error(), true)
 				writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("WS写失败: %w", err)))
 				return
 			}
@@ -1617,12 +2137,18 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
-				// 客户端中断或读错误:不发 isLast,通知 Agent 取消
+				// 客户端中断或读错误:不发 isLast,通知 Agent 停下。
 				aborted = true
 				log.Printf("[xfer] 上传中断 %s: 已发 %d bytes, 错误: %v", transferID, totalSent, readErr)
-				cancelEnv, _ := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
-					proto.FileTransferCancel{TransferID: transferID, Reason: "client aborted: " + readErr.Error()})
-				conn.writeJSON(ctx, cancelEnv)
+				metrics.IncXfer("upload_fail", 1)
+				if r.audit != nil {
+					// 已经写到 Agent 上的字节留在 .part 里等续传——单独记一笔,不混进上传成功的记录
+					r.audit.Log(AuditEntry{Event: "file_upload_aborted", AgentID: agentID, Operator: id.auditLabel(), Tenant: id.Tenant,
+						Detail: fmt.Sprintf("%s aborted after %d bytes", transferID, totalSent)})
+				}
+				// keep_partial:收到的部分是完整文件的前缀,Agent 留着它续传(以前走「取消」,连 .part 一起删)。
+				// 取消信令拿单独的短 ctx 写,理由见 tellAgentToStopXfer。
+				tellAgentToStopXfer(conn, agentID, transferID, "client aborted: "+readErr.Error(), true)
 			}
 			break
 		}
@@ -1634,6 +2160,8 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 		frame := proto.BuildBinaryFrame(transferID, true, nil)
 		// H-5:isLast 写错检查(原 ignoring 让 Agent 悬挂→Relay 卡 completeCh 至 30 分钟)
 		if wErr := writeFrame(frame); wErr != nil {
+			// isLast 没送到:Agent 不知道已经传完,会话开着等后面的数据——同上,让它收尾(半成品是完整的前缀)
+			tellAgentToStopXfer(conn, agentID, transferID, "relay could not deliver the last frame: "+wErr.Error(), true)
 			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("isLast 帧写失败: %w", wErr)))
 			return
 		}
@@ -1646,12 +2174,20 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 	// A5 修复:等 Agent 完成校验后再返回(而非发完就 200)
 	// P1-P10:加 ctx.Done() 让客户端断开及时取消
 	select {
-	case complete := <-completeCh:
+	case complete, ok := <-completeCh:
+		if !ok || complete == nil {
+			// Agent 在回校验结果之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
+			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF——数据已经全部发出,写没写成功无从得知)
+			log.Printf("[xfer] 上传后 Agent 断线 %s agent=%s: 已发 %d bytes,没有收到校验结果", transferID, agentID, totalSent)
+			metrics.IncXfer("upload_fail", 1)
+			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待校验结果: 已发 %d bytes,是否写入成功未知", totalSent)))
+			return
+		}
 		elapsed := time.Since(xferStart) // Q4:传输耗时
 		if complete.Success {
 			rate := float64(complete.Bytes) / 1024 / 1024 / elapsed.Seconds()
 			log.Printf("[xfer] 上传完成 %s agent=%s: %d bytes %.2f MB/s %s sha=%s",
-				transferID, agentID, complete.Bytes, rate, elapsed.Truncate(time.Millisecond), complete.SHA256Actual[:16])
+				transferID, agentID, complete.Bytes, rate, elapsed.Truncate(time.Millisecond), truncate(complete.SHA256Actual, 16))
 			// M1:文件传输指标埋点(成功次数 + 字节)
 			metrics.IncXfer("upload_success", 1)
 			metrics.IncXfer("upload_bytes", complete.Bytes)
@@ -1700,8 +2236,9 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	if !r.requireAgentAccess(w, id, agentID) {
 		return
 	}
+	// 调用方没给 transfer_id:纳秒戳(uniqueNano),理由同上传
 	if transferID == "" {
-		transferID = "xfer-" + fmt.Sprint(time.Now().UnixNano())
+		transferID = "xfer-" + fmt.Sprint(uniqueNano())
 	}
 
 	conn := r.agents.Conn(agentID)
@@ -1710,9 +2247,15 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 		return
 	}
 
+	// 2026-12-23:先占住 transfer_id——已在进行中回 409(理由同上传)
+	if !conn.xferBegin(transferID) {
+		writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("transfer_id %s 已在进行中", transferID)))
+		return
+	}
 	// B1/D9 修复：先注册 channel 再发 init，防止 Agent 处理过快时
 	// 二进制帧在 channel 就绪前到达被 routeXferData 丢弃。
 	ch := conn.registerXferChannel(transferID)
+	sess, _ := conn.xferSession(transferID) // 下面的循环要看它的 done(Agent 断线 / 传输被取消)
 	readyCh := conn.registerReadyChannel(transferID)
 	defer conn.unregisterXferChannels(transferID)
 
@@ -1736,12 +2279,12 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	}
 	// S4:能力协商。分片下载(offset>0)需要 Agent 支持 xfer_offset。
 	// 旧 Agent 无此能力 → 显式拒绝(而非静默从头读返回错误内容,导致 CLI 死循环重试)。
-	if init.Offset > 0 && !r.agents.Supports(agentID, "xfer_offset") {
+	if init.Offset > 0 && !r.agents.Supports(agentID, proto.CapXferOffset) {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 不支持分片下载(xfer_offset),请升级 Agent")))
 		return
 	}
 	initEnv, _ := proto.NewEnvelope(proto.TypeFileTransferInit, "relay", agentID, init)
-	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(req.Context(), xferTransferTimeout)
 	defer cancel()
 	if err := conn.writeJSON(ctx, initEnv); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("发送 init 失败: %w", err)))
@@ -1749,60 +2292,120 @@ func (r *Relay) handleTransferDownload(w http.ResponseWriter, req *http.Request)
 	}
 
 	// D9 修复：等待 Agent ready（检查文件是否存在、路径策略是否通过）
+	// ready 留到 select 之外用:下面的应答头要带它报的文件大小。
+	var ready *proto.FileTransferReady
+	var readyOK bool
 	select {
-	case ready := <-readyCh:
-		if !ready.Accepted {
-			writeJSON(w, http.StatusForbidden, errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
+	case ready, readyOK = <-readyCh:
+		if !readyOK || ready == nil {
+			// Agent 在回 ready 之前断线:等待通道被关闭(2026-12-23 起回 502;此前对着空指针取字段 panic,
+			// 被 net/http 接住、连接直接被掐断,客户端只拿到 EOF)
+			writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("agent 断开等待 ready")))
 			return
 		}
-	case <-time.After(30 * time.Second): // S5:10s→30s
+		if !ready.Accepted {
+			// 状态码按拒绝的种类来(2026-12-24):只有策略拦截才是 403——CLI 把 403 当成「策略拦截」的终态退出码。
+			writeJSON(w, proto.RefusalHTTPStatus(ready.Refuse, ready.Reason), errMap(fmt.Errorf("agent 拒绝: %s", ready.Reason)))
+			return
+		}
+	case <-time.After(xferReadyTimeout): // S5:10s→30s
+		// Agent 迟到的 ready 之后跟着的是整个文件:得让它停下(理由见 tellAgentToStopXfer)
+		tellAgentToStopXfer(conn, agentID, transferID, "relay stopped waiting for ready", true)
 		writeJSON(w, http.StatusGatewayTimeout, errMap(fmt.Errorf("等待 Agent 就绪超时")))
+		return
+	case <-ctx.Done():
+		// 客户端走了就别干等了(2026-12-25;此前要等满上面的超时才收尾)
+		tellAgentToStopXfer(conn, agentID, transferID, "client left before ready", true)
+		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("客户端断开等待 ready")))
 		return
 	}
 
+	// 整文件下载的应答头带文件大小:客户端据此对长度(2026-12-25)。分片下载(offset / limit)的应答只是文件的
+	// 一段,不带。
+	if init.Offset == 0 && init.Size == 0 && ready.Size > 0 {
+		w.Header().Set("X-Xfer-Size", strconv.FormatInt(ready.Size, 10))
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filepath.Base(path)))
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
 	totalWritten := int64(0)
+	complete := false // Agent 的 isLast 到了、而且每一笔都写给客户端了
 	for {
+		var data []byte
+		var ok bool
 		select {
 		case <-ctx.Done():
 			goto done
-		case data, ok := <-ch:
-			if !ok {
-				goto done // channel 关闭
-			}
-			if data == nil {
-				// isLast 空帧 → EOF（D9 修复：不能忽略 nil，否则永久阻塞）
+		case data, ok = <-ch:
+		case <-sess.done:
+			// Agent 断线 / 这次传输被取消:缓冲里还有的就发完(2026-12-23 起;此前不看 done,一律挂到 30 分钟超时)
+			select {
+			case data, ok = <-ch:
+			default:
 				goto done
 			}
-			if len(data) > 0 {
-				w.Write(data)
-				if flusher != nil {
-					flusher.Flush()
-				}
-				totalWritten += int64(len(data))
+		}
+		if !ok {
+			goto done // channel 关闭
+		}
+		if data == nil {
+			// isLast 空帧 → EOF（D9 修复：不能忽略 nil，否则永久阻塞）
+			complete = true
+			goto done
+		}
+		if len(data) > 0 {
+			if _, werr := w.Write(data); werr != nil {
+				goto done // 客户端断了:这一笔没写出去,别再往里灌
 			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			totalWritten += int64(len(data))
 		}
 	}
 done:
 	elapsed := time.Since(xferStart) // Q4:下载耗时日志
-	rate := float64(totalWritten) / 1024 / 1024 / elapsed.Seconds()
-	if elapsed.Seconds() > 0 && totalWritten > 0 {
-		log.Printf("[xfer] 下载完成 %s agent=%s: %d bytes %.2f MB/s %s",
-			transferID, agentID, totalWritten, rate, elapsed.Truncate(time.Millisecond))
-	}
-	// M1:下载指标埋点。totalWritten>0 算成功(可能部分),=0 且 ctx 超时算失败
-	if totalWritten > 0 {
+	if complete && ctx.Err() == nil {
+		// 注:数据交给了内核缓冲就算写出去了——客户端在处理函数返回之后才断开,这里看不到。
+		rate := float64(totalWritten) / 1024 / 1024 / elapsed.Seconds()
+		if elapsed.Seconds() > 0 && totalWritten > 0 {
+			log.Printf("[xfer] 下载完成 %s agent=%s: %d bytes %.2f MB/s %s",
+				transferID, agentID, totalWritten, rate, elapsed.Truncate(time.Millisecond))
+		}
+		// M1:下载指标埋点(传完的才算成功——空文件也是传完)
 		metrics.IncXfer("download_success", 1)
 		metrics.IncXfer("download_bytes", totalWritten)
-	} else {
-		metrics.IncXfer("download_fail", 1)
+		if r.audit != nil {
+			r.audit.Log(AuditEntry{Event: "file_download", AgentID: agentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %d bytes", transferID, totalWritten), Tenant: id.Tenant})
+		}
+		return
 	}
+
+	// 没传完(2026-12-24):客户端中途断了,或者 Agent 那头断了 / 这次传输被取消。
+	//   - 让 Agent 停下:以前不发取消,客户端 Ctrl+C 之后 Agent 照样把剩下的整个文件发完;
+	//   - 记成失败:以前只要写出过字节就记成功、日志写「下载完成」,审计里和传完的下载分不开;
+	//   - 写不出去的那一笔不算字节(以前连它一起加)。
+	// 取消信令用单独的短 ctx 写:请求的 ctx 这时候多半已经取消,拿它写不出去(同上传中断)。
+	log.Printf("[xfer] 下载中断 %s agent=%s: 客户端收到 %d bytes 之后断开 %s",
+		transferID, agentID, totalWritten, elapsed.Truncate(time.Millisecond))
+	metrics.IncXfer("download_fail", 1)
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "file_download", AgentID: agentID, Operator: id.auditLabel(), Detail: fmt.Sprintf("%s %d bytes", transferID, totalWritten), Tenant: id.Tenant})
+		r.audit.Log(AuditEntry{Event: "file_download_aborted", AgentID: agentID, Operator: id.auditLabel(), Tenant: id.Tenant,
+			Detail: fmt.Sprintf("%s aborted after %d bytes", transferID, totalWritten)})
+	}
+	if cancelEnv, err := proto.NewEnvelope(proto.TypeFileTransferCancel, "relay", agentID,
+		proto.FileTransferCancel{TransferID: transferID, Reason: "client aborted download"}); err == nil {
+		notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn.writeJSON(notifyCtx, cancelEnv)
+		notifyCancel()
+	}
+	// 没传完的应答不能正常收尾(2026-12-25)。收尾了,客户端看到的就是「读完了」:整文件下载(不超过 50MB 的
+	// 文件走的正是这条路)把半截文件落盘、报成功——修前这里照常 return,应答正常收尾。掐断连接,客户端读到的是错误。
+	// 已经写给客户端的字节收不回来,所以上面的 X-Xfer-Size 是第二道(中间的代理可能把掐断「理顺」成正常收尾)。
+	if !complete {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -1829,7 +2432,10 @@ func (r *Relay) handleRenew(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		CSRPEM string `json:"csr_pem"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.CSRPEM == "" {
+	if !r.readJSONLimited(w, req, &body, enrollBodyLimit, "/api/renew") {
+		return
+	}
+	if body.CSRPEM == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("csr_pem 不能为空")))
 		return
 	}

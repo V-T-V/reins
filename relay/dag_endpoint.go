@@ -127,8 +127,7 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		MaxConcurrency int             `json:"max_concurrency"`
 		Nodes          []dagSubmitNode `json:"nodes"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体解析失败: %w", err)))
+	if !r.readJSONLimited(w, req, &body, dagBodyLimit, "/api/dag") {
 		return
 	}
 	if body.Name == "" {
@@ -160,6 +159,10 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		if !r.requireTaskTypeRole(w, id, n.Type) {
 			return
 		}
+		if nsize, tooBig := payloadTooLarge(n.Type, n.Payload); tooBig {
+			r.rejectOversizedPayload(w, id, proto.TaskRequest{Type: n.Type, Payload: n.Payload, AgentID: n.AgentID}, nsize, "编排 "+body.Name+"/"+n.ID)
+			return
+		}
 		if err := r.policy.CheckCommandPayload(n.Type, n.Payload); err != nil {
 			log.Printf("[policy] DAG 节点被拦截 name=%s node=%s type=%s: %v", body.Name, n.ID, n.Type, err)
 			metrics.Inc("blocked")
@@ -186,7 +189,8 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	dagID := fmt.Sprintf("dag-%d-%s", time.Now().UnixNano(), randSuffix(4))
+	// 纳秒戳(uniqueNano):撞号时后一个编排顶掉前一个的状态快照(同批量作业)
+	dagID := fmt.Sprintf("dag-%d-%s", uniqueNano(), randSuffix(4))
 	td := &trackedDAG{id: dagID, name: body.Name, createdAt: time.Now(), done: make(chan struct{}), tenant: id.Tenant, owner: id.auditLabel()}
 	// 快照视图节点(按 ID 字典序)与执行闭包共享同一份 dagNodeStatus。
 	statuses := make(map[string]*dagNodeStatus, len(body.Nodes))
@@ -221,12 +225,16 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 		})
 	}
 	go func() {
-		td.result = run.Run(context.Background())
+		res := run.Run(context.Background())
 		// 用调度核心的权威终态回填快照(skipped 节点从未执行 Action,
 		// 实时字段不会更新;失败原因保留 Action 记录的文本)。
+		//
+		// 回填和结果在同一把锁里一起落地(2026-12-26 起):状态端点一次锁里把节点状态和结果一起取走(见 dagStatusView)。
+		// 此前这里先回填、出锁之后才写「结束」标记(结果还是在锁外写的),读的一头先拷节点、出锁之后才看「结束了没」——
+		// 两头都是分两次看,中间编排收了尾,就回出「已结束」配上几毫秒前的旧节点状态(被跳过的节点还显示未启动;CI 上真实发生过)。
 		td.mu.Lock()
 		for i := range td.nodes {
-			for _, nr := range td.result.Nodes {
+			for _, nr := range res.Nodes {
 				if nr.ID == td.nodes[i].ID {
 					td.nodes[i].Status = string(nr.Status)
 					if nr.Err != "" {
@@ -236,11 +244,13 @@ func (r *Relay) handleDAGSubmit(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 		}
+		td.result = res
 		td.mu.Unlock()
+		// 「结束」标记只给列表和清理看:它们不读这条编排的别的状态。状态端点以「结果在不在」为准(和节点状态同一次加锁里取)。
 		td.finished.Store(true)
 		close(td.done)
 		log.Printf("[dag] 编排 %s(%s) 结束: 成功 %d / 失败 %d / 跳过 %d",
-			dagID, body.Name, td.result.Succeeded, td.result.Failed, td.result.Skipped)
+			dagID, body.Name, res.Succeeded, res.Failed, res.Skipped)
 	}()
 
 	if r.audit != nil {
@@ -289,7 +299,12 @@ func (r *Relay) executeDAGNode(ctx context.Context, td *trackedDAG, sn *dagSubmi
 		task := proto.TaskRequest{TaskID: taskID, Type: sn.Type, AgentID: aid, Payload: sn.Payload, Timeout: sn.Timeout}
 		now := time.Now().UnixMilli()
 		if r.store != nil {
-			_ = r.store.SaveTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: td.owner, Tenant: td.tenant})
+			// 新建:ID 已存在时不覆盖;落盘失败就不投(此前错误被丢掉,投出去的任务可能没有记录)
+			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: td.owner, Tenant: td.tenant}); err != nil {
+				log.Printf("[dag] %s/%s 的任务 %s 落盘失败: %v", td.id, sn.ID, taskID, err)
+				failed = append(failed, fmt.Sprintf("%s: 任务落盘失败: %v", aid, err))
+				continue
+			}
 		}
 		conn := r.agents.Conn(aid)
 		if conn == nil {
@@ -419,10 +434,14 @@ func (r *Relay) handleDAGStatus(w http.ResponseWriter, req *http.Request) {
 }
 
 // dagStatusView 编排的对外视图。
+// 节点状态和结果在一次加锁里一起取(2026-12-26 起):两样要么都是收尾之前的,要么都是收尾之后的;「已结束」以结果在不在为准
+// (收尾把回填和结果放在同一把锁里一起落地,见 handleDAGSubmit)。此前先在锁里拷节点、出锁之后才看「结束了没」,
+// 两次观察之间编排收了尾,就回出「已结束」配上几毫秒前的旧节点状态。
 func dagStatusView(td *trackedDAG) map[string]any {
 	td.mu.Lock()
 	nodes := make([]dagNodeStatus, len(td.nodes))
 	copy(nodes, td.nodes)
+	res := td.result
 	td.mu.Unlock()
 
 	out := map[string]any{
@@ -431,13 +450,13 @@ func dagStatusView(td *trackedDAG) map[string]any {
 		"created_at": td.createdAt.UnixMilli(),
 		"nodes":      nodes,
 	}
-	if td.finished.Load() && td.result != nil {
+	if res != nil {
 		out["status"] = "finished"
-		out["start_order"] = td.result.StartOrder
-		out["succeeded"] = td.result.Succeeded
-		out["failed"] = td.result.Failed
-		out["skipped"] = td.result.Skipped
-		out["success"] = td.result.Success()
+		out["start_order"] = res.StartOrder
+		out["succeeded"] = res.Succeeded
+		out["failed"] = res.Failed
+		out["skipped"] = res.Skipped
+		out["success"] = res.Success()
 	} else {
 		out["status"] = "running"
 	}

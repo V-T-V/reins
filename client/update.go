@@ -6,6 +6,7 @@ package client
 // 第三方消费者无法驱动自动更新链路(列表/最新/推送/下载)。
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,22 +101,42 @@ func (s *UpdateService) Push(agentID, version, binaryPath string) (*UpdateApplyR
 
 // DownloadStream 流式下载指定版本二进制(调用方负责 Close)。
 // 响应头 X-Xfer-SHA256 可与 Latest().SHA256 对拍。
+//
+// 走流式连接:修前用带 60 秒总超时的 http 客户端——那个超时连读 body 也算在内,
+// 二进制在慢链路上读到 60 秒就被客户端自己掐断。现在整次下载(含读 body)上限 30 分钟。
 func (s *UpdateService) DownloadStream(version string) (io.ReadCloser, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), downloadMaxTime)
 	u := s.c.baseURL + "/api/updates/download?version=" + url.QueryEscape(version)
-	req, err := http.NewRequest("GET", u, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
+		cancel()
 		return nil, "", err
 	}
 	if s.c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.c.token)
 	}
-	resp, err := s.c.http.Do(req)
+	resp, err := s.c.stream.Do(req)
 	if err != nil {
-		return nil, "", err
+		cancel()
+		return nil, "", fmt.Errorf("下载 %s: %w", version, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, "", fmt.Errorf("download %s: HTTP %d", version, resp.StatusCode)
+		defer func() { drainBody(resp.Body); _ = resp.Body.Close() }()
+		err := fmt.Errorf("下载 %s: %w", version, statusError("GET", "/api/updates/download", resp))
+		cancel()
+		return nil, "", err
 	}
-	return resp.Body, resp.Header.Get("X-Xfer-SHA256"), nil
+	return &ctxBody{ReadCloser: resp.Body, cancel: cancel}, resp.Header.Get("X-Xfer-SHA256"), nil
+}
+
+// ctxBody 关 body 时一并取消请求的 ctx(连接与定时器才释放)。
+type ctxBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *ctxBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }

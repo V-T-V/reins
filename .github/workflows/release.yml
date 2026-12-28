@@ -50,6 +50,17 @@ jobs:
       - name: Install syft (SBOM tooling)
         run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
 
+      # reins-mcp 的 MCPB 安装包(.mcpb:Claude Desktop 一键安装;官方 MCP Registry / Smithery 的入口),
+      # 与 CI 冒烟是同一条脚本。goreleaser 的 --clean 会清空 dist/,所以产物放 build/mcpb,
+      # 由 .goreleaser.yaml 的 release.extra_files 随 Release 上传。打完先过官方 Registry 的 server.json
+      # 校验(不需要登录)——不合规就停在这里,不带着坏的登记文件发版。
+      - name: Build MCPB bundles (reins-mcp one-click install)
+        run: |
+          set -euo pipefail
+          scripts/build-mcpb.sh "${GITHUB_REF_NAME#v}" build/mcpb
+          go run github.com/modelcontextprotocol/registry/cmd/publisher@latest validate \
+            "build/mcpb/reins-mcp-${GITHUB_REF_NAME#v}.server.json"
+
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: latest

@@ -58,41 +58,45 @@ func cmdBootstrap(cfg config, args []string) error {
 		return fmt.Errorf("获取 bootstrap 信息失败: %w", err)
 	}
 
-	fmt.Println("═══════════════════════════════════════════════════════════════")
-	fmt.Println(" reins 一行命令远程部署")
-	fmt.Println("═══════════════════════════════════════════════════════════════")
-	fmt.Printf("Server:        %s\n", info.ServerURL)
-	fmt.Printf("Relay:         %s\n", info.RelayURL)
+	if jsonMode {
+		outputJSON(info)
+		return nil
+	}
+	textln("═══════════════════════════════════════════════════════════════")
+	textln(" reins 一行命令远程部署")
+	textln("═══════════════════════════════════════════════════════════════")
+	textf("Server:        %s\n", info.ServerURL)
+	textf("Relay:         %s\n", info.RelayURL)
 	if info.Token != "" {
 		masked := info.Token
 		if len(masked) > 8 {
 			masked = masked[:6] + "..." + masked[len(masked)-4:]
 		}
-		fmt.Printf("Token:         %s\n", masked)
+		textf("Token:         %s\n", masked)
 	}
-	fmt.Printf("Agent 二进制:  ")
+	textf("Agent 二进制:  ")
 	if info.AgentBinaryReady {
-		fmt.Println("✅ 已就绪 (", info.AgentDownloadURL, ")")
+		textln("✅ 已就绪 (", info.AgentDownloadURL, ")")
 	} else {
-		fmt.Println("⚠️  未就绪(需把 agent.exe 拷到 Relay 的 dl/ 目录)")
+		textln("⚠️  未就绪(需把 agent.exe 拷到 Relay 的 dl/ 目录)")
 	}
-	fmt.Println("═══════════════════════════════════════════════════════════════")
-	fmt.Println()
-	fmt.Println("👉 在目标 Win10 机器(管理员 PowerShell)执行:")
-	fmt.Println()
+	textln("═══════════════════════════════════════════════════════════════")
+	textln()
+	textln("👉 在目标 Win10 机器(管理员 PowerShell)执行:")
+	textln()
 	if *dev || info.Token == "" {
-		fmt.Println("   " + info.OneLineDevCmd)
+		textln("   " + info.OneLineDevCmd)
 	} else {
-		fmt.Println("   " + info.OneLineCmd)
+		textln("   " + info.OneLineCmd)
 	}
-	fmt.Println()
-	fmt.Println("═══════════════════════════════════════════════════════════════")
+	textln()
+	textln("═══════════════════════════════════════════════════════════════")
 	if !info.AgentBinaryReady {
-		fmt.Println()
-		fmt.Println("⚠️  Agent 二进制未就绪,需先准备:")
-		fmt.Println("   1. 编译: ./scripts/build-all.sh")
-		fmt.Println("   2. 确认 bin/dl/reins-agent.exe 存在")
-		fmt.Println("   3. 重启 Relay")
+		textln()
+		textln("⚠️  Agent 二进制未就绪,需先准备:")
+		textln("   1. 编译: ./scripts/build-all.sh")
+		textln("   2. 确认 bin/dl/reins-agent.exe 存在")
+		textln("   3. 重启 Relay")
 	}
 	return nil
 }

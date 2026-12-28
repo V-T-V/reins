@@ -57,9 +57,8 @@ func TestInstallScriptBakesExternalURL(t *testing.T) {
 		t.Errorf("占位符应全部被替换,仍残留 __REINS_")
 	}
 	// 主 Token(cfg.Token)绝不烘焙——本端点未鉴权,防管理凭据随脚本泄漏。
-	// 烘焙值不是主 Token(install.ps1 源文件为两空格格式,两种空格形态都查)。
-	if strings.Contains(s, `$BakedToken  = "tk"`) || strings.Contains(s, `$BakedToken = "tk"`) {
-		t.Errorf("主 Token 不得被烘焙进脚本,BakedToken 值应是空串而非 tk")
+	if got := bakedLiteral(t, s, "BakedToken"); got != "''" {
+		t.Errorf("主 Token 不得被烘焙进脚本,BakedToken 应是空串字面量,实际 %s", got)
 	}
 }
 
@@ -82,8 +81,8 @@ func TestInstallScriptBakesInstallToken(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	s := string(body)
-	if !strings.Contains(s, `"deploy-tok-123"`) {
-		t.Errorf("脚本应烘焙部署专用 Token deploy-tok-123")
+	if got := bakedLiteral(t, s, "BakedToken"); got != "'deploy-tok-123'" {
+		t.Errorf("脚本应把部署专用 Token 烘焙成单引号字面量 'deploy-tok-123',实际 %s", got)
 	}
 	if strings.Contains(s, "__REINS_") {
 		t.Errorf("占位符应全部被替换,仍残留 __REINS_")

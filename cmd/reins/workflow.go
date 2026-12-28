@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -78,18 +79,22 @@ func workflowValidate(cfg config, args []string) error {
 			return fmt.Errorf("step[%d] command 不能为空", i)
 		}
 	}
-	fmt.Printf("✅ workflow 校验通过\n")
-	fmt.Printf("   名称: %s\n", wf.Name)
-	fmt.Printf("   步骤: %d\n", len(wf.Steps))
+	if jsonMode {
+		outputJSON(map[string]any{"valid": true, "name": wf.Name, "target": wf.Target, "steps": wf.Steps})
+		return nil
+	}
+	textf("✅ workflow 校验通过\n")
+	textf("   名称: %s\n", wf.Name)
+	textf("   步骤: %d\n", len(wf.Steps))
 	for i, s := range wf.Steps {
-		fmt.Printf("     %d. %s", i+1, s.Name)
+		textf("     %d. %s", i+1, s.Name)
 		if s.Condition != "" {
-			fmt.Printf(" (条件: %s)", s.Condition)
+			textf(" (条件: %s)", s.Condition)
 		}
 		if len(s.Extract) > 0 {
-			fmt.Printf(" (提取: %d 变量)", len(s.Extract))
+			textf(" (提取: %d 变量)", len(s.Extract))
 		}
-		fmt.Println()
+		textln()
 	}
 	return nil
 }
@@ -116,29 +121,53 @@ func workflowRun(cfg config, args []string) error {
 		vars[k] = v
 	}
 
-	fmt.Printf("🔄 工作流: %s (%d 步)\n\n", wf.Name, len(wf.Steps))
+	textf("🔄 工作流: %s (%d 步)\n\n", wf.Name, len(wf.Steps))
+
+	// 每一步的结局(JSON 模式输出用;文本模式的打印照旧逐行走)
+	type stepOutcome struct {
+		Index     int               `json:"index"`
+		Name      string            `json:"name"`
+		Status    string            `json:"status"` // completed / skipped / failed
+		Command   string            `json:"command,omitempty"`
+		Stdout    string            `json:"stdout,omitempty"`
+		Error     string            `json:"error,omitempty"`
+		Extracted map[string]string `json:"extracted,omitempty"`
+	}
+	var outcomes []stepOutcome
+	// 输出结果文档。中止时也输出(已经跑过的步骤和失败原因都在里面),退出码另算。
+	emit := func() {
+		if jsonMode {
+			outputJSON(map[string]any{"name": wf.Name, "target": wf.Target, "steps": outcomes, "variables": vars})
+		}
+	}
 
 	for i, step := range wf.Steps {
+		oc := stepOutcome{Index: i, Name: step.Name, Status: "completed"}
+		finish := func() { outcomes = append(outcomes, oc) }
 		// 条件检查
 		if step.Condition != "" {
 			re, err := regexp.Compile(step.Condition)
 			if err != nil {
+				finish()
+				emit()
 				return fmt.Errorf("step[%d] 条件正则错误: %w", i, err)
 			}
 			prevVar := vars["__last_stdout__"]
 			if !re.MatchString(prevVar) {
-				fmt.Printf("[%d/%d] %s ⏭️ skip (条件不匹配)\n", i+1, len(wf.Steps), step.Name)
+				oc.Status = "skipped"
+				textf("[%d/%d] %s ⏭️ skip (条件不匹配)\n", i+1, len(wf.Steps), step.Name)
+				finish()
 				continue
 			}
 		}
 
-		// 变量替换 ${var}
-		cmd := step.Command
-		for k, v := range vars {
-			cmd = strings.ReplaceAll(cmd, "${"+k+"}", v)
-		}
+		// 变量替换 ${var}:和 deploy run 同一个函数——单遍扫描,值里的占位符不展开。
+		// 第五轮第三十三批——此前按 map 的遍历序逐个 ReplaceAll:一个变量的值里含另一个变量的占位符时,
+		// 展得开展不开看哪个先被替换,同一条工作流时好时坏。
+		cmd := substituteVars(step.Command, vars)
+		oc.Command = cmd
 
-		fmt.Printf("[%d/%d] %s\n", i+1, len(wf.Steps), step.Name)
+		textf("[%d/%d] %s\n", i+1, len(wf.Steps), step.Name)
 
 		// 执行
 		timeout := step.Timeout
@@ -147,14 +176,19 @@ func workflowRun(cfg config, args []string) error {
 		}
 		stdout, err := runOpsTask(cfg, wf.Target, cmd, timeout)
 		if err != nil {
-			fmt.Printf("  ❌ 失败: %v\n", err)
+			oc.Status, oc.Error = "failed", err.Error()
+			textf("  ❌ 失败: %v\n", err)
 			if wf.OnFailure != "continue" {
-				fmt.Println("\n🛑 工作流中止(on_failure=abort)")
+				finish()
+				textln("\n🛑 工作流中止(on_failure=abort)")
+				emit()
 				return errTaskFailed(fmt.Sprintf("step %s 失败", step.Name))
 			}
-			fmt.Println("  ⚠️ continue(配置了 on_failure=continue)")
+			textln("  ⚠️ continue(配置了 on_failure=continue)")
+			finish()
 			continue
 		}
+		oc.Stdout = stdout
 
 		// 提取变量
 		for varName, pattern := range step.Extract {
@@ -165,16 +199,22 @@ func workflowRun(cfg config, args []string) error {
 			matches := re.FindStringSubmatch(stdout)
 			if len(matches) > 1 {
 				vars[varName] = matches[1]
-				fmt.Printf("  📎 提取 %s = %s\n", varName, matches[1])
+				if oc.Extracted == nil {
+					oc.Extracted = map[string]string{}
+				}
+				oc.Extracted[varName] = matches[1]
+				textf("  📎 提取 %s = %s\n", varName, matches[1])
 			}
 		}
 
 		// 保存 stdout 供下一步条件判断
 		vars["__last_stdout__"] = stdout
-		fmt.Printf("  ✅ 完成\n")
+		textf("  ✅ 完成\n")
+		finish()
 	}
 
-	fmt.Printf("\n🎉 工作流完成: %s\n", wf.Name)
+	emit()
+	textf("\n🎉 工作流完成: %s\n", wf.Name)
 	return nil
 }
 
@@ -207,28 +247,54 @@ func cmdAlert(cfg config, args []string) error {
 	}
 }
 
+// alertAdd 建告警规则(cron 规则,按周期跑一段 PowerShell 检查命令)。--gt / --lt 的值修前原样拼进那段
+// 命令:--gt "90); calc;" 也「告警规则已创建」;--gt 与 --lt 同时给时 --lt 被悄悄丢掉;--op 写错了按 gt。
 func alertAdd(cfg config, args []string) error {
-	agentID := extractArg(args, "--agent")
-	metric := extractArg(args, "--metric")
-	operator := extractArg(args, "--op")
-	thresholdStr := extractArg(args, "--gt")
-	if thresholdStr == "" {
-		thresholdStr = extractArg(args, "--lt")
-		operator = "lt"
+	a, err := parseArgs(&cfg, args, "--agent", "--metric", "--op", "--gt", "--lt", "--cron")
+	if err != nil {
+		return err
 	}
-	if operator == "" {
+	usage := "用法: reins alert add --agent <id> --metric cpu --gt 90 [--op gt|lt|ge|le] [--cron '*/1 * * * *']"
+	if len(a.pos) > 0 {
+		return fmt.Errorf("alert add 不接位置参数(多余的是: %s)\n%s", strings.Join(a.pos, " "), usage)
+	}
+	agentID, metric := a.Get("--agent"), a.Get("--metric")
+	gt, hasGt, err := a.floatFlag("--gt")
+	if err != nil {
+		return err
+	}
+	lt, hasLt, err := a.floatFlag("--lt")
+	if err != nil {
+		return err
+	}
+	if hasGt && hasLt {
+		return fmt.Errorf("--gt 与 --lt 二选一(阈值按大于还是小于比较)")
+	}
+	operator := a.Get("--op")
+	switch {
+	case operator != "":
+	case hasLt:
+		operator = "lt"
+	default:
 		operator = "gt"
 	}
-	cronExpr := extractArg(args, "--cron")
-	if cronExpr == "" {
-		cronExpr = "*/1 * * * *"
+	if !containsStr([]string{"gt", "lt", "ge", "le"}, operator) {
+		return fmt.Errorf("--op 只支持 gt / lt / ge / le,实际 %q", operator)
 	}
-
-	if agentID == "" || metric == "" || thresholdStr == "" {
-		return fmt.Errorf("用法: reins alert add --agent <id> --metric cpu --gt 90 [--cron '*/1 * * * *']")
+	if agentID == "" || metric == "" || (!hasGt && !hasLt) {
+		return fmt.Errorf("%s", usage)
 	}
 	if !containsStr([]string{"cpu", "mem", "disk"}, metric) {
 		return fmt.Errorf("metric 只支持: cpu / mem / disk")
+	}
+	threshold := gt
+	if hasLt {
+		threshold = lt
+	}
+	thresholdText := strconv.FormatFloat(threshold, 'f', -1, 64)
+	cronExpr := a.Get("--cron")
+	if cronExpr == "" {
+		cronExpr = "*/1 * * * *"
 	}
 
 	// 构造检查命令(根据 metric + operator + threshold)
@@ -236,13 +302,13 @@ func alertAdd(cfg config, args []string) error {
 	switch metric {
 	case "cpu":
 		checkCmd = `$cpu=[math]::Round((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples.CookedValue,1);` +
-			`if($cpu ` + psOperator(operator) + ` ` + thresholdStr + `){Write-Output ('ALERT: CPU='+$cpu+'%')};$cpu`
+			`if($cpu ` + psOperator(operator) + ` ` + thresholdText + `){Write-Output ('ALERT: CPU='+$cpu+'%')};$cpu`
 	case "mem":
 		checkCmd = `$os=Get-CimInstance Win32_OperatingSystem;$mem=[math]::Round(($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/$os.TotalVisibleMemorySize*100,1);` +
-			`if($mem ` + psOperator(operator) + ` ` + thresholdStr + `){Write-Output ('ALERT: MEM='+$mem+'%')};$mem`
+			`if($mem ` + psOperator(operator) + ` ` + thresholdText + `){Write-Output ('ALERT: MEM='+$mem+'%')};$mem`
 	case "disk":
 		checkCmd = `$d=Get-PSDrive C;$disk=[math]::Round($d.Used/($d.Used+$d.Free)*100,1);` +
-			`if($disk ` + psOperator(operator) + ` ` + thresholdStr + `){Write-Output ('ALERT: DISK='+$disk+'%')};$disk`
+			`if($disk ` + psOperator(operator) + ` ` + thresholdText + `){Write-Output ('ALERT: DISK='+$disk+'%')};$disk`
 	}
 
 	// 创建 cron 规则
@@ -259,12 +325,16 @@ func alertAdd(cfg config, args []string) error {
 		return err
 	}
 
-	fmt.Printf("✅ 告警规则已创建\n")
-	fmt.Printf("   Agent: %s\n", agentID)
-	fmt.Printf("   条件: %s %s %s%%\n", metric, operatorStr(operator), thresholdStr)
-	fmt.Printf("   频率: %s\n", cronExpr)
-	fmt.Printf("   cron ID: %s\n", created.ID)
-	fmt.Printf("   (配 REINS_WEBHOOKS 环境变量可自动推送告警到 Slack/钉钉)\n")
+	if jsonMode {
+		outputJSON(map[string]any{"cron_id": created.ID, "agent_id": agentID, "metric": metric, "operator": operator, "threshold": threshold, "cron_expr": cronExpr})
+		return nil
+	}
+	textf("✅ 告警规则已创建\n")
+	textf("   Agent: %s\n", agentID)
+	textf("   条件: %s %s %s%%\n", metric, operatorStr(operator), thresholdText)
+	textf("   频率: %s\n", cronExpr)
+	textf("   cron ID: %s\n", created.ID)
+	textf("   (配 REINS_WEBHOOKS 环境变量可自动推送告警到 Slack/钉钉)\n")
 	return nil
 }
 
@@ -276,19 +346,23 @@ func alertList(cfg config, args []string) error {
 	if err := apiGet(cfg, "/api/crons", &resp); err != nil {
 		return err
 	}
-	var alerts []cronRuleCLI
+	alerts := []cronRuleCLI{}
 	for _, c := range resp.Crons {
 		if strings.Contains(string(c.Payload), "ALERT") {
 			alerts = append(alerts, c)
 		}
 	}
-	if len(alerts) == 0 {
-		fmt.Println("无告警规则(用 alert add 创建)")
+	if jsonMode {
+		outputJSON(map[string]any{"alerts": alerts, "count": len(alerts)})
 		return nil
 	}
-	fmt.Printf("告警规则 (%d):\n", len(alerts))
+	if len(alerts) == 0 {
+		textln("无告警规则(用 alert add 创建)")
+		return nil
+	}
+	textf("告警规则 (%d):\n", len(alerts))
 	for _, a := range alerts {
-		fmt.Printf("  %s  agent=%s  cron=%s\n", a.ID, a.AgentID, a.CronExpr)
+		textf("  %s  agent=%s  cron=%s\n", a.ID, a.AgentID, a.CronExpr)
 	}
 	return nil
 }

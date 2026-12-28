@@ -5,12 +5,14 @@
 //   - 控制帧优先:data 队列先堆满后投 control,control 帧仍先到对端
 //   - Done 回传:写成功返回 nil,连接关闭后返回错误
 //   - ctx 取消:WriteControl/WriteData 立即返回 ctx.Err
+//   - writer 已退出:之后的投递立即回 ErrWriterClosed,不等调用方的 ctx 超时
 //   - Start 幂等:重复 Start 不会启动第二个 writer(帧不重复)
 package wsx
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,7 +54,8 @@ func newLoopback(t *testing.T) (*Writer, *websocket.Conn, func()) {
 	}
 	cleanup := func() {
 		cancel()
-		client.Close(websocket.StatusNormalClosure, "")
+		// CloseNow 而不是 Close:Close 要等对端回关闭帧,服务侧这时没有谁在读,每条用例收尾都要白等 5 秒
+		client.CloseNow()
 		srv.Close()
 	}
 	return srvW, client, cleanup
@@ -278,5 +281,157 @@ func TestStartIdempotent(t *testing.T) {
 		if len(data) != 1 || data[0] != byte(i) {
 			t.Fatalf("frame %d corrupted: %v", i, data)
 		}
+	}
+}
+
+// waitWriterExit 等 writer goroutine 真的退出(连接的 ctx 取消之后)。
+func waitWriterExit(t *testing.T, w *Writer) {
+	t.Helper()
+	select {
+	case <-w.finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer 没有在 ctx 取消之后退出")
+	}
+}
+
+// bothWrites 两种投递各一次(控制队列 / 数据队列)。
+var bothWrites = []struct {
+	name string
+	call func(w *Writer, ctx context.Context) error
+}{
+	{"WriteControl", func(w *Writer, ctx context.Context) error {
+		return w.WriteControl(ctx, websocket.MessageText, []byte("late"))
+	}},
+	{"WriteData", func(w *Writer, ctx context.Context) error {
+		return w.WriteData(ctx, websocket.MessageText, []byte("late"))
+	}},
+}
+
+// TestWriteAfterWriterExitFailsFast writer 退出之后再投递:消息进得了队列,却没有谁会写出它、也没有谁回值。
+// 修前只能等到调用方自己的 ctx 超时——Relay 在 Agent 断线后给下载 / 上传的处理函数发「取消传输」用的是 5 秒的 ctx,
+// 请求有几率在断线之后多挂 5 秒(relay 的 TestDownloadEndsWhenTheAgentGoesAway 本地 6000 次里撞上 3 次,
+// PR 的 CI 上也红过一次;栈显示处理函数卡在等 writer 回值)。
+func TestWriteAfterWriterExitFailsFast(t *testing.T) {
+	w, _, cleanup := newLoopback(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(context.Background())
+	w.Start(ctx)
+	cancel()
+	waitWriterExit(t, w)
+
+	for _, c := range bothWrites {
+		t.Run(c.name, func(t *testing.T) {
+			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer ccancel()
+			start := time.Now()
+			err := c.call(w, cctx)
+			if !errors.Is(err, ErrWriterClosed) {
+				t.Fatalf("writer 已经退出,应立即报 ErrWriterClosed;实际等了 %v 得到 %v(调用方的超时是 3 秒)", time.Since(start), err)
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("不该等调用方的 ctx 超时,耗时 %v", elapsed)
+			}
+		})
+	}
+}
+
+// TestEnqueueIntoAFullQueueOfAnExitedWriterFailsFast 队列满了、writer 也退出了:投递这一步就该立即失败。
+func TestEnqueueIntoAFullQueueOfAnExitedWriterFailsFast(t *testing.T) {
+	w, _, cleanup := newLoopback(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(context.Background())
+	w.Start(ctx)
+	cancel()
+	waitWriterExit(t, w)
+	// 直接把两个队列塞满(不走 Write*:writer 退了,那样投进去的不会有回值,测试收不干净)
+	stuck := Item{MsgType: websocket.MessageText, Data: []byte("stuck")}
+	for len(w.controlCh) < cap(w.controlCh) {
+		w.controlCh <- stuck
+	}
+	for len(w.dataCh) < cap(w.dataCh) {
+		w.dataCh <- stuck
+	}
+
+	for _, c := range bothWrites {
+		t.Run(c.name, func(t *testing.T) {
+			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer ccancel()
+			start := time.Now()
+			err := c.call(w, cctx)
+			if !errors.Is(err, ErrWriterClosed) {
+				t.Fatalf("队列满、writer 已退出,应立即报 ErrWriterClosed;实际等了 %v 得到 %v(调用方的超时是 3 秒)", time.Since(start), err)
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("不该等调用方的 ctx 超时,耗时 %v", elapsed)
+			}
+		})
+	}
+}
+
+// TestEnqueueIntoAFullQueueWithoutAWriterWaitsForTheCaller 对照:队列满、writer 没启动(也就没退出)——
+// 这时没有别的办法,只能等调用方的 ctx,到期回的是 ctx.Err(),不是 ErrWriterClosed。
+func TestEnqueueIntoAFullQueueWithoutAWriterWaitsForTheCaller(t *testing.T) {
+	w, _, cleanup := newLoopback(t)
+	defer cleanup()
+	stuck := Item{MsgType: websocket.MessageText, Data: []byte("stuck")}
+	for len(w.controlCh) < cap(w.controlCh) {
+		w.controlCh <- stuck
+	}
+	for len(w.dataCh) < cap(w.dataCh) {
+		w.dataCh <- stuck
+	}
+
+	for _, c := range bothWrites {
+		t.Run(c.name, func(t *testing.T) {
+			cctx, ccancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer ccancel()
+			if err := c.call(w, cctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("writer 没退出、队列又满:应等调用方的 ctx 到期、回 DeadlineExceeded,实际 %v", err)
+			}
+		})
+	}
+}
+
+// TestWaitReportsWhatActuallyHappened writer 退出那一刻,这一条的回值在就是写的结果(写成功了不能报成失败——
+// 调用方会当成没发出去),不在就是 ErrWriterClosed;两种都不等调用方的 ctx。
+func TestWaitReportsWhatActuallyHappened(t *testing.T) {
+	w, _, cleanup := newLoopback(t)
+	defer cleanup()
+	close(w.finished) // 模拟 writer 已退出(不经 Start)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	done := acquireDone()
+	done <- nil // writer 写成功了才退出
+	if err := w.wait(ctx, done); err != nil {
+		t.Fatalf("写成功了、writer 随后退出:应按回值算(成功),实际 %v", err)
+	}
+	done = acquireDone()
+	writeErr := errors.New("write: connection reset")
+	done <- writeErr
+	if err := w.wait(ctx, done); !errors.Is(err, writeErr) {
+		t.Fatalf("回值是写的错,应原样返回,实际 %v", err)
+	}
+	// 上面两种里「回值」和「writer 已退出」同时就绪,select 选哪个是随机的——各重复 40 遍,
+	// 保证「走了已退出那个分支时也按回值算」这条路径真的被跑到过(概率上漏掉的可能是 2 的 −80 次方)
+	for i := 0; i < 40; i++ {
+		done = acquireDone()
+		done <- nil
+		if err := w.wait(ctx, done); err != nil {
+			t.Fatalf("第 %d 遍:写成功了、writer 随后退出,应按回值算(成功),实际 %v", i, err)
+		}
+		done = acquireDone()
+		done <- writeErr
+		if err := w.wait(ctx, done); !errors.Is(err, writeErr) {
+			t.Fatalf("第 %d 遍:回值是写的错,应原样返回,实际 %v", i, err)
+		}
+	}
+	done = acquireDone()
+	start := time.Now()
+	if err := w.wait(ctx, done); !errors.Is(err, ErrWriterClosed) {
+		t.Fatalf("没有回值、writer 已退出:应立即报 ErrWriterClosed,实际等了 %v 得到 %v(调用方的超时是 3 秒)", time.Since(start), err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("不该等调用方的 ctx 超时,耗时 %v", elapsed)
 	}
 }

@@ -10,10 +10,13 @@
 //   - done channel 同步返回 Write error(保留"写失败检测"语义)
 //   - ctx 取消即退出 writer;生产者在 ctx 超时后放弃等待,帧仍会随队列消费被写出
 //     ("可能迟到但不会丢")
+//   - writer 退出之后再投的没人写出、也没人回值:不等调用方的 ctx,立即回 ErrWriterClosed
+//     (2026-12-24;见 Writer.wait)
 package wsx
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/coder/websocket"
@@ -39,12 +42,16 @@ type Item struct {
 	Done    chan error // 同步:writer goroutine 写完后回传 error
 }
 
+// ErrWriterClosed writer goroutine 已经退出(连接的 ctx 取消了):之后投进来的消息不会被写出。
+var ErrWriterClosed = errors.New("wsx: writer 已退出,这条消息不会被写出")
+
 // Writer 优先级写引擎(P0 控制 / P1 数据)。
 type Writer struct {
 	conn      *websocket.Conn
 	controlCh chan Item
 	dataCh    chan Item
 	once      sync.Once
+	finished  chan struct{} // writer goroutine 退出时关闭
 }
 
 // New 构造写引擎(control 缓冲 8 / data 缓冲 64)。必须在首次写之前 Start。
@@ -53,6 +60,7 @@ func New(conn *websocket.Conn) *Writer {
 		conn:      conn,
 		controlCh: make(chan Item, 8),
 		dataCh:    make(chan Item, 64),
+		finished:  make(chan struct{}),
 	}
 }
 
@@ -63,6 +71,7 @@ func (w *Writer) Conn() *websocket.Conn { return w.conn }
 func (w *Writer) Start(ctx context.Context) {
 	w.once.Do(func() {
 		go func() {
+			defer close(w.finished)
 			doWrite := func(item Item) {
 				err := w.conn.Write(ctx, item.MsgType, item.Data)
 				if item.Done != nil {
@@ -95,15 +104,14 @@ func (w *Writer) WriteControl(ctx context.Context, msgType websocket.MessageType
 	done := acquireDone()
 	select {
 	case w.controlCh <- Item{msgType, data, done}:
-		if err, received := waitDone(ctx, done); received {
-			releaseDone(done)
-			return err
-		}
-		return ctx.Err() // 未收到不还池(writer 迟到写入防污染,见 donePool)
+	case <-w.finished:
+		releaseDone(done) // 没投进去:writer 已经退出,它不会被写出、也不会被触碰,安全还池
+		return ErrWriterClosed
 	case <-ctx.Done():
 		releaseDone(done) // 未投递,writer 不会触碰,安全还池
 		return ctx.Err()
 	}
+	return w.wait(ctx, done)
 }
 
 // WriteData 投 P1(低优先:数据帧)+ 同步等 Write 结果。
@@ -111,23 +119,38 @@ func (w *Writer) WriteData(ctx context.Context, msgType websocket.MessageType, d
 	done := acquireDone()
 	select {
 	case w.dataCh <- Item{msgType, data, done}:
-		if err, received := waitDone(ctx, done); received {
-			releaseDone(done)
-			return err
-		}
-		return ctx.Err() // 未收到不还池
+	case <-w.finished:
+		releaseDone(done) // 同上
+		return ErrWriterClosed
 	case <-ctx.Done():
 		releaseDone(done) // 未投递,安全还池
 		return ctx.Err()
 	}
+	return w.wait(ctx, done)
 }
 
-// waitDone 同步等待 writer 回值;received=false 表示 ctx 先到期(调用方不得还池)。
-func waitDone(ctx context.Context, done chan error) (error, bool) {
+// wait 等这一条的回值:写完了回写的结果;writer 没写它就退出了回 ErrWriterClosed;调用方先到期回 ctx.Err()。
+//
+// writer 退出这一条不能少(2026-12-24):连接的 ctx 一取消 writer 就退了,可队列里、正要进队列的消息没人写出、
+// 也没人回值——以前只能等到调用方自己的 ctx 超时。Relay 在 Agent 断线后给下载 / 上传的处理函数发「取消传输」
+// 用的是 5 秒的 ctx,请求就有几率在断线之后多挂 5 秒(处理函数不返回,响应就不结束)。
+func (w *Writer) wait(ctx context.Context, done chan error) error {
 	select {
 	case err := <-done:
-		return err, true
+		releaseDone(done)
+		return err
+	case <-w.finished:
+		// writer 写完手头那一条才退出,所以回值要是在,它一定已经在了:按回值算——
+		// 写成功了不能报成失败(调用方会当成没发出去,重发就重复了)
+		select {
+		case err := <-done:
+			releaseDone(done)
+			return err
+		default:
+		}
+		releaseDone(done) // 它没被取走,writer 也退出了:没有谁还会往里写
+		return ErrWriterClosed
 	case <-ctx.Done():
-		return ctx.Err(), false
+		return ctx.Err() // 未收到不还池(writer 可能还在写,迟到的回值会污染下一个使用者,见 donePool)
 	}
 }

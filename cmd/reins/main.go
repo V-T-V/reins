@@ -39,10 +39,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/V-T-V/reins/internal/uniq"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -51,13 +51,9 @@ var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		// B6:区分退出码——exitError 携带语义化 code,否则默认 1
-		if ee, ok := err.(*exitError); ok {
-			fmt.Fprintf(os.Stderr, "reins: %v\n", err)
-			os.Exit(ee.code)
-		}
+		// B6:区分退出码——exitError 携带语义化 code(被包过一层也算),否则默认 1
 		fmt.Fprintf(os.Stderr, "reins: %v\n", err)
-		os.Exit(exitGeneric)
+		os.Exit(exitCodeFor(err))
 	}
 }
 
@@ -73,7 +69,17 @@ type config struct {
 
 // === 命令路由 ===
 
-func run(args []string) error {
+// run 解析全局 flag 并分派子命令。
+//
+// 任何一层 flag 集上的 -h / --help 都让 flag 包返回 ErrHelp(用法已由 Usage 打印)。
+// 这不是错误:此前它被当成普通解析错误原样返回,`reins --help`、`reins task run -h`
+// 都会打印「reins: flag: help requested」并以退出码 1 结束(`reins help` 才是 0)。
+func run(args []string) (err error) {
+	defer func() {
+		if errors.Is(err, flag.ErrHelp) {
+			err = nil
+		}
+	}()
 	if len(args) == 0 {
 		printUsage()
 		return nil
@@ -190,7 +196,11 @@ func run(args []string) error {
 	case "rescue":
 		return cmdRescue(cfg, posArgs[1:])
 	case "version":
-		fmt.Println("reins", version)
+		if jsonMode {
+			outputJSON(map[string]string{"name": "reins", "version": version})
+			return nil
+		}
+		textln("reins", version)
 		return nil
 	case "help", "-h", "--help":
 		printUsage()
@@ -267,29 +277,26 @@ func agentList(cfg config, args []string) error {
 		if tagFilter != "" {
 			return errNotFound("无匹配 tag=" + tagFilter + " 的在线 Agent")
 		}
-		fmt.Println("暂无在线 Agent")
+		textln("暂无在线 Agent")
 		return nil
 	}
-	fmt.Printf("%-24s %-20s %-12s %-12s %s\n", "AGENT ID", "HOSTNAME", "OS", "VERSION", "CAPS")
-	fmt.Println(strings.Repeat("-", 100))
+	textf("%-24s %-20s %-12s %-12s %s\n", "AGENT ID", "HOSTNAME", "OS", "VERSION", "CAPS")
+	textln(strings.Repeat("-", 100))
 	for _, a := range filtered {
 		onlineSince := "—"
 		if a.OnlineSince > 0 {
 			onlineSince = time.UnixMilli(a.OnlineSince).Format("15:04:05")
 		}
+		// 标签按名字排序(第五轮第三十三批——此前按 map 的遍历序,同一台 Agent 每次运行的先后都不同)
 		tagsStr := ""
 		if len(a.Tags) > 0 {
-			var parts []string
-			for k, v := range a.Tags {
-				parts = append(parts, k+"="+v)
-			}
-			tagsStr = " [" + strings.Join(parts, ",") + "]"
+			tagsStr = " [" + formatTags(a.Tags) + "]"
 		}
-		fmt.Printf("%-24s %-20s %-12s %-12s %s%s (在线自 %s)\n",
+		textf("%-24s %-20s %-12s %-12s %s%s (在线自 %s)\n",
 			a.AgentID, a.Hostname, a.OS, a.Version,
 			strings.Join(a.Capabilities, ","), tagsStr, onlineSince)
 	}
-	fmt.Printf("\n共 %d 个在线\n", len(filtered))
+	textf("\n共 %d 个在线\n", len(filtered))
 	return nil
 }
 
@@ -396,9 +403,9 @@ func taskRun(cfg config, args []string) error {
 	// lang 选择优先级:显式 -lang > 目标 Agent OS 推断 > 文件扩展名(.bat/.cmd) > ps1 默认。
 	// 2026-10-27 WSL 实测改进:此前裸 task run -t script -s 对 linux agent 也默认 ps1,
 	// Agent 报"lang=ps1 仅在 Windows 上可用"才知要手动传 lang=sh(错误信息指引了正解,
-	// 但本就该自动)。isLinuxAgent 查询失败返回 false → 回退 ps1 旧行为,向后兼容。
+	// 但本就该自动)。usesShDialect 查询失败返回 false → 回退 ps1 旧行为,向后兼容。
 	langSel := *langFlag
-	if langSel == "" && isLinuxAgent(cfg, *agentID) {
+	if langSel == "" && usesShDialect(cfg, *agentID) {
 		langSel = "sh"
 	}
 	payload, err := buildPayload(*taskType, *command, *script, *payloadFile, langSel)
@@ -415,7 +422,9 @@ func taskRun(cfg config, args []string) error {
 		*idemKey = defaultIdemKey(*agentID, *taskType, payload)
 	}
 
-	taskID := "cli-" + *taskType + "-" + fmt.Sprint(time.Now().UnixMilli())
+	// 纳秒戳(uniqueNano):此前是毫秒戳——第四轮把其余命令都换成了 uniqueNano,这一处漏了。Windows 上系统时间
+	// 隔一阵才走一格,背靠背跑两条 `task run` 会拿到同一个 ID,Relay 对重复的 task_id 回 409。
+	taskID := "cli-" + *taskType + "-" + fmt.Sprint(uniqueNano())
 	// 项目规则 ack:显式 > 本地 .reins/rules.md(打印全文,AI 上下文可见)>
 	// rules read 缓存。--no-rules 仅跳过自动来源,显式 --rules-ack 仍生效。
 	ack := *rulesAck
@@ -454,21 +463,21 @@ func taskRun(cfg config, args []string) error {
 			return nil
 		}
 	} else {
-		fmt.Printf("task_id:  %s\n", resp.TaskID)
-		fmt.Printf("agent_id: %s\n", resp.AgentID)
-		fmt.Printf("status:   %s\n", resp.Status)
-		fmt.Printf("idem_key: %s\n", *idemKey)
+		textf("task_id:  %s\n", resp.TaskID)
+		textf("agent_id: %s\n", resp.AgentID)
+		textf("status:   %s\n", resp.Status)
+		textf("idem_key: %s\n", *idemKey)
 		if resp.Message != "" {
-			fmt.Printf("message:  %s\n", resp.Message)
+			textf("message:  %s\n", resp.Message)
 		}
 		if *noWait {
 			return nil
 		}
 		if resp.Status == proto.StatusPending && resp.Message != "" {
-			fmt.Println("\nAgent 离线,任务已缓存。上线后自动投递。")
+			textln("\nAgent 离线,任务已缓存。上线后自动投递。")
 			return nil
 		}
-		fmt.Printf("\n等待结果...")
+		textf("\n等待结果...")
 	}
 	// P2-#11:waitResult 现在监听 SIGINT,可 Ctrl+C 中断
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -491,8 +500,10 @@ func taskRun(cfg config, args []string) error {
 // taskFailed 由 waitResult 设置,供 taskRun 判断是否返回任务失败退出码。
 var taskFailed bool
 
-// lastIdemNano 记录 defaultIdemKey 已用的最大纳秒戳,保证同进程内严格递增。
-var lastIdemNano atomic.Int64
+// resultSink 非 nil 时,waitResult 在 JSON 模式下拿到结果不打印、交给它。deploy run 的每一步都走 waitResult:
+// 修前 JSON 模式下每一步各打一份 {"result": …},两步以上的 playbook 在 stdout 上是好几份 JSON 拼在一起;
+// 现在整份部署结果由 deployRun 汇总成一份文档(2026-12-26,第五轮第三十二批)。
+var resultSink func(taskID string, res *proto.TaskResult)
 
 // defaultIdemKey 生成 CLI 默认幂等键:内容 hash(可读指纹) + 单调纳秒戳(唯一性)。
 // 时间戳保证每次 CLI 调用都是新执行意图,不命中 Agent 端幂等缓存;
@@ -502,20 +513,10 @@ func defaultIdemKey(agentID, taskType string, payload []byte) string {
 	return fmt.Sprintf("cli-%x-%d", h[:8], uniqueNano())
 }
 
-// uniqueNano 返回严格递增的纳秒戳。Windows time.Now 连续调用可能返回相同时刻
-// (实测同值),CAS 循环保证同进程内每次调用必大于上一次;时钟回拨时退化为 last+1。
-func uniqueNano() int64 {
-	for {
-		now := time.Now().UnixNano()
-		last := lastIdemNano.Load()
-		if now > last && lastIdemNano.CompareAndSwap(last, now) {
-			return now
-		}
-		if lastIdemNano.CompareAndSwap(last, last+1) {
-			return last + 1
-		}
-	}
-}
+// uniqueNano 返回严格递增的纳秒戳(实现挪到了 internal/uniq——Relay 侧的任务 ID 也用它):
+// Windows time.Now 连续调用可能返回相同时刻(实测同值),裸的 UnixNano 拼出来的 ID 会撞。
+// 做成变量是为了测试能换成钉住的序列。
+var uniqueNano = uniq.Nano
 
 // inferScriptDefaults -s 单独出现(未显式 -t)时自动推断 script 任务类型,
 // 且默认超时 60→120s(deploy PlayStep 同款)。显式 -t/--timeout 永远优先。
@@ -614,7 +615,12 @@ func looksLikeLocalPath(s string) bool {
 // 日志实证任务多为亚秒级完成却要等轮询对齐),1s 轮询兜底(SSE 断连/事件
 // 丢失/cancelled 类无 result 事件的终态仍可靠)。
 // 返回 (true, nil) 表示拿到终态; (false, nil) 表示被中断或超时(已在 stderr 提示)。
+//
+// taskFailed 在这里清零再按本次结果置位。此前只有失败分支写它、成功分支不动:同进程里
+// 多次等待(deploy 步骤的 retry、多步 playbook)时,上一次失败的标记会留给下一次——
+// 重试明明成功,runTaskSync 仍按 taskFailed 判「任务失败」,部署中止。
 func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bool, error) {
+	taskFailed = false
 	deadline := time.Now().Add(time.Duration(timeout+10) * time.Second)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -624,29 +630,33 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 		select {
 		case <-ctx.Done():
 			if !jsonMode {
-				fmt.Println("\n已中断")
+				textln("\n已中断")
 			}
 			return false, nil
 		case res := <-sseCh:
 			// SSE 即时通道:结果事件推送到达(快任务省去最长 1s 的轮询周期;
 			// 轮询兜底仍保留,防 SSE 断连/事件丢失)
 			if jsonMode {
-				status := proto.StatusFailed
-				if res.Success {
-					status = proto.StatusCompleted
+				if resultSink == nil {
+					status := proto.StatusFailed
+					if res.Success {
+						status = proto.StatusCompleted
+					}
+					outputJSON(map[string]any{"task_id": taskID, "status": status, "result": res})
+				} else {
+					resultSink(taskID, res)
 				}
-				outputJSON(map[string]any{"task_id": taskID, "status": status, "result": res})
 				taskFailed = !res.Success
 				return true, nil
 			}
-			fmt.Println()
+			textln()
 			printResult(res)
 			taskFailed = !res.Success
 			return true, nil
 		case <-ticker.C:
 			if time.Now().After(deadline) {
 				if !jsonMode {
-					fmt.Println("\n等待超时")
+					textln("\n等待超时")
 				}
 				return false, nil
 			}
@@ -658,15 +668,21 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 			}
 			if err := apiGet(cfg, "/api/tasks/"+url.PathEscape(taskID), &resp); err != nil {
 				if !jsonMode {
-					fmt.Print(".")
+					textp(".")
 				}
 				continue
 			}
 			if resp.Task == nil {
 				if !jsonMode {
-					fmt.Print(".")
+					textp(".")
 				}
 				continue
+			}
+			if jsonMode && resultSink != nil {
+				// 结果交给调用方(deploy run 把每一步收进自己的那份文档),不单独打印
+				resultSink(taskID, resp.Result)
+				taskFailed = resp.Task.Status == proto.StatusFailed
+				return true, nil
 			}
 			switch resp.Task.Status {
 			case proto.StatusCompleted:
@@ -674,7 +690,7 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 					outputJSON(map[string]any{"task_id": taskID, "status": resp.Task.Status, "result": resp.Result})
 					return true, nil
 				}
-				fmt.Println()
+				textln()
 				printResult(resp.Result)
 				return true, nil
 			case proto.StatusFailed:
@@ -683,7 +699,7 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 					taskFailed = true
 					return true, nil
 				}
-				fmt.Println()
+				textln()
 				printResult(resp.Result)
 				taskFailed = true // B6:标记任务失败,taskRun 据此返回 exitTaskFail
 				return true, nil
@@ -692,11 +708,11 @@ func waitResult(ctx context.Context, cfg config, taskID string, timeout int) (bo
 					outputJSON(map[string]any{"task_id": taskID, "status": resp.Task.Status, "result": nil})
 					return true, nil
 				}
-				fmt.Println("\n任务已取消")
+				textln("\n任务已取消")
 				return true, nil
 			default:
 				if !jsonMode {
-					fmt.Print(".")
+					textp(".")
 				}
 			}
 		}
@@ -753,30 +769,30 @@ func subscribeTaskResult(ctx context.Context, cfg config, taskID string) <-chan 
 
 func printResult(r *proto.TaskResult) {
 	if r == nil {
-		fmt.Println("结果为空")
+		textln("结果为空")
 		return
 	}
 	// P2: 过滤 PowerShell CLIXML 噪音(stderr 中的 #< CLIXML ... <Objs> 块)
 	stdout := filterCLIXML(r.Stdout)
 	stderr := filterCLIXML(r.Stderr)
-	fmt.Printf("\n=== 任务结果 ===\n")
-	fmt.Printf("成功:      %v\n", r.Success)
-	fmt.Printf("退出码:    %d\n", r.ExitCode)
-	fmt.Printf("耗时:      %d ms\n", r.Duration)
+	textf("\n=== 任务结果 ===\n")
+	textf("成功:      %v\n", r.Success)
+	textf("退出码:    %d\n", r.ExitCode)
+	textf("耗时:      %d ms\n", r.Duration)
 	if stdout != "" {
-		fmt.Printf("--- stdout ---\n%s\n", stdout)
+		textf("--- stdout ---\n%s\n", stdout)
 	}
 	if stderr != "" {
-		fmt.Printf("--- stderr ---\n%s\n", stderr)
+		textf("--- stderr ---\n%s\n", stderr)
 	}
 	if r.Error != "" {
-		fmt.Printf("错误:      %s\n", r.Error)
+		textf("错误:      %s\n", r.Error)
 	}
 	if len(r.Data) > 0 && string(r.Data) != "null" {
-		fmt.Printf("数据:      %s\n", string(r.Data))
+		textf("数据:      %s\n", string(r.Data))
 	}
 	if h := resultFailureHint(stdout, stderr, r.Error); h != "" {
-		fmt.Printf("--- 建议 ---\n%s\n", h)
+		textf("--- 建议 ---\n%s\n", h)
 	}
 }
 
@@ -807,7 +823,10 @@ func detectFileAntiPattern(taskType, command string) (string, bool) {
 func resultFailureHint(stdout, stderr, errMsg string) string {
 	all := stdout + "\n" + stderr + "\n" + errMsg
 	switch {
-	case strings.Contains(all, "ParserError") || strings.Contains(all, "表达式或语句中"):
+	case strings.Contains(all, "reins hint: "):
+		// Agent 已经按这一条语法错误给了具体提示(stderr 里),不再叠一条通用的
+		return ""
+	case strings.Contains(all, "ParserError") || strings.Contains(all, "表达式或语句中") || strings.Contains(all, "reins syntax error: "):
 		return "脚本在远端 PS 5.1 报语法错误(最常见:嵌套引号被吃)。\n把命令写进本地 .ps1 后用 `-t script -s <文件>` 执行:自动 BOM/UTF-8,免转义。"
 	case strings.Contains(all, "路径策略拒绝"):
 		return "目标路径不在 Agent 允许根目录内。上传/写文件请用 workspace 路径,或在 Agent 配置 allowed_roots 追加目标根。"
@@ -846,7 +865,7 @@ func taskList(cfg config, args []string) error {
 		return err
 	}
 	if !resp.Enabled && !jsonMode {
-		fmt.Println("任务持久化未启用(Relay 未配置 store)")
+		textln("任务持久化未启用(Relay 未配置 store)")
 		return nil
 	}
 
@@ -889,12 +908,12 @@ func taskList(cfg config, args []string) error {
 		}
 		filterDesc = " (过滤: " + strings.Join(parts, ",") + ")"
 	}
-	fmt.Printf("最近 %d 条任务(共 %d)%s:\n", len(filtered), resp.Count, filterDesc)
-	fmt.Printf("%-40s %-14s %-24s %-12s %s\n", "TASK ID", "TYPE", "AGENT", "STATUS", "CREATED")
-	fmt.Println(strings.Repeat("-", 110))
+	textf("最近 %d 条任务(共 %d)%s:\n", len(filtered), resp.Count, filterDesc)
+	textf("%-40s %-14s %-24s %-12s %s\n", "TASK ID", "TYPE", "AGENT", "STATUS", "CREATED")
+	textln(strings.Repeat("-", 110))
 	for _, t := range filtered {
 		ts := time.UnixMilli(t.CreatedAt).Format("01-02 15:04:05")
-		fmt.Printf("%-40s %-14s %-24s %-12s %s\n",
+		textf("%-40s %-14s %-24s %-12s %s\n",
 			t.Request.TaskID, t.Request.Type, t.Request.AgentID, t.Status, ts)
 	}
 	return nil
@@ -924,15 +943,10 @@ func taskResult(cfg config, args []string) error {
 	}
 
 	if *watch {
-		// B2:轮询直到终态
+		// B2:轮询直到终态(P2-#11 同 task run:Ctrl+C 可中断)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		fmt.Printf("跟踪 task=%s (Ctrl+C 中止)...\n", taskID)
-		done, _ := waitResult(ctx, cfg, taskID, 3600) // 默认跟 1 小时
-		if !done {
-			fmt.Println("\n跟踪被中断")
-		}
-		return nil
+		return taskResultWatch(cfg, taskID, ctx)
 	}
 
 	// 单次查询
@@ -953,8 +967,30 @@ func taskResult(cfg config, args []string) error {
 		outputJSON(map[string]any{"task": resp.Task, "result": resp.Result})
 		return nil
 	}
-	fmt.Printf("状态: %s\n", resp.Task.Status)
+	textf("状态: %s\n", resp.Task.Status)
 	printResult(resp.Result)
+	return nil
+}
+
+// taskResultWatch 跟踪一个已经提交的任务直到终态(默认跟 1 小时)。ctx 被取消 = 用户 Ctrl+C 中断。
+//
+// 退出码跟着结局走(2026-12-26 起,第五轮第三十批;和 task run 等结果时一致):任务失败 → 2「任务执行失败」;
+// 跟踪被中断或超时 → 3(任务可能还在跑);成功 → 0。此前一律返回 nil、退出码 0。
+// JSON 模式下不打「跟踪 …」那一行:stdout 只留结果文档(以前前面混着一行文本,整段不是合法 JSON)。
+func taskResultWatch(cfg config, taskID string, ctx context.Context) error {
+	if !jsonMode {
+		textf("跟踪 task=%s (Ctrl+C 中止)...\n", taskID)
+	}
+	done, err := waitResult(ctx, cfg, taskID, 3600)
+	if err != nil {
+		return err
+	}
+	if !done { // 中断或超时:waitResult 已经打过「已中断 / 等待超时」,这里只定退出码
+		return errWaitTimeout("跟踪被中断或超时,任务可能仍在运行,可用 `reins task result " + taskID + "` 稍后查询")
+	}
+	if taskFailed {
+		return errTaskFailed("任务执行失败")
+	}
 	return nil
 }
 
@@ -982,7 +1018,11 @@ func taskCancel(cfg config, args []string) error {
 	if err := apiPost(cfg, "/api/tasks/cancel", body, &resp); err != nil {
 		return err
 	}
-	fmt.Printf("已取消: %s (status=%s)\n", resp.TaskID, resp.Status)
+	if jsonMode {
+		outputJSON(resp)
+		return nil
+	}
+	textf("已取消: %s (status=%s)\n", resp.TaskID, resp.Status)
 	return nil
 }
 
@@ -994,14 +1034,22 @@ func cmdFile(cfg config, args []string) error {
 	}
 	// Phase1 直连开关(--no-direct / REINS_NO_DIRECT),剥离后不进位置参数
 	args = applyDirectFlag(args)
+	lastXfer = xferOutcome{}
+	var err error
 	switch args[0] {
 	case "upload", "up":
-		return fileUpload(cfg, args[1:])
+		err = fileUpload(cfg, args[1:])
 	case "download", "down", "dl":
-		return fileDownload(cfg, args[1:])
+		err = fileDownload(cfg, args[1:])
 	default:
 		return fmt.Errorf("未知 file 子命令: %s (可用: upload download)", args[0])
 	}
+	// JSON 模式:传完了在 stdout 上给一份结局(进度和提示都在 stderr)。下载到 stdout(目标写 `-`)的除外——
+	// 那个 stdout 是文件内容本身。
+	if err == nil && jsonMode && lastXfer.Direction != "" {
+		outputJSON(lastXfer)
+	}
+	return err
 }
 
 // P0-#1:上传用 TeeReader 边读边算 hash,只读一次文件
@@ -1016,20 +1064,13 @@ func cmdFile(cfg config, args []string) error {
 //
 // 解决单请求传 1GB 经 nginx 504 超时的问题。
 func fileUpload(cfg config, args []string) error {
-	// Q3:统一解析分片 flag(剥离 + 应用 + 校验上限)
-	var flagErr error
-	args, flagErr = applyChunkFlags(args)
-	if flagErr != nil {
-		return flagErr
+	cfg, agentID, localPath, remotePath, aerr := fileArgs(cfg, args,
+		"用法: reins file upload -a <agent> [--concurrency N] [--chunk-size 10M] [--chunk-retry 3] <local-path|-> <remote-path>")
+	if aerr != nil {
+		return aerr
 	}
-
-	agentID := extractArg(args, "-a")
-	localPath, remotePath, rest := extractTwoPos(args, "-a", agentID)
-	if len(rest) > 0 {
-		_ = rest
-	}
-	if localPath == "" || remotePath == "" {
-		return errors.New("用法: reins file upload -a <agent> [--concurrency N] [--chunk-size 10M] [--chunk-retry 3] <local-path|-> <remote-path>")
+	if agentID == "" {
+		return errors.New("-a <agent_id> 必填")
 	}
 
 	// 管道模式不支持分片(stdin 无大小)
@@ -1037,9 +1078,6 @@ func fileUpload(cfg config, args []string) error {
 		if fi, err := os.Stat(localPath); err == nil && fi.Size() > chunkThreshold {
 			return fileUploadChunked(cfg, agentID, localPath, remotePath, fi.Size())
 		}
-	}
-	if agentID == "" {
-		return errors.New("-a <agent_id> 必填")
 	}
 
 	// Phase1 直连优先:非管道模式先试直连(Agent 开启 xfer_listen 且同网段可达时
@@ -1049,8 +1087,8 @@ func fileUpload(cfg config, args []string) error {
 		switch {
 		case err == nil:
 			return nil
-		case isExitBlocked(err):
-			return err // 路径策略拒绝是终态:中继路径同样会被 Agent 拒,直接上报
+		case isExitFinalRefusal(err):
+			return err // 策略拦截 / 文件不存在是终态:中继路径同样会被 Agent 拒,直接上报
 		case !errors.Is(err, errDirectUnavailable):
 			fmt.Fprintf(os.Stderr, "⚠️  直连上传失败(%v),回落中继路径\n", err)
 		}
@@ -1065,7 +1103,7 @@ func fileUpload(cfg config, args []string) error {
 	if localPath == "-" {
 		f = io.NopCloser(os.Stdin)
 		totalSize = -1 // 未知大小,进度条降级
-		fmt.Println("(从 stdin 读取)")
+		textln("(从 stdin 读取)")
 	} else {
 		fi, err := os.Stat(localPath)
 		if err != nil {
@@ -1091,7 +1129,7 @@ func fileUpload(cfg config, args []string) error {
 		tee = io.TeeReader(pr, hasher)
 	}
 
-	transferID := "xfer-" + fmt.Sprint(time.Now().UnixNano())
+	transferID := "xfer-" + fmt.Sprint(uniqueNano())
 	q := url.Values{}
 	q.Set("agent_id", agentID)
 	q.Set("path", remotePath)
@@ -1116,7 +1154,7 @@ func fileUpload(cfg config, args []string) error {
 	u := cfg.relay + "/api/transfer/upload?" + q.Encode()
 
 	if !syncQuiet.Load() {
-		fmt.Printf("上传 %s → %s:%s\n", localPath, agentID, remotePath)
+		textf("上传 %s → %s:%s\n", localPath, agentID, remotePath)
 	}
 
 	req, err := http.NewRequest("POST", u, tee)
@@ -1161,16 +1199,20 @@ func fileUpload(cfg config, args []string) error {
 	// P0-#1:本地 hasher 此时已完成,与 Agent 回传的 sha256 比对
 	localSHA := fmt.Sprintf("%x", hasher.Sum(nil))
 	if !syncQuiet.Load() {
-		fmt.Println()
-		fmt.Printf("✅ 上传完成: %s\n", formatSize(result.Bytes))
-		fmt.Printf("   Agent SHA256: %s\n", result.SHA256)
+		textln()
+		textf("✅ 上传完成: %s\n", formatSize(result.Bytes))
+		textf("   Agent SHA256: %s\n", result.SHA256)
 		if result.SHA256 == localSHA {
-			fmt.Printf("   ✅ 本地 SHA256 一致\n")
+			textf("   ✅ 本地 SHA256 一致\n")
 		}
 	}
 	if result.SHA256 != "" && localSHA != result.SHA256 {
 		fmt.Fprintf(os.Stderr, "   ⚠️  校验不一致!本地=%s\n", localSHA)
 		return errors.New("SHA256 校验失败,文件可能损坏")
+	}
+	lastXfer = xferOutcome{
+		Direction: "upload", Mode: "relay", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath,
+		Bytes: result.Bytes, SHA256: result.SHA256, SHA256Verified: result.SHA256 != "" && result.SHA256 == localSHA,
 	}
 	return nil
 }
@@ -1180,47 +1222,66 @@ func fileUpload(cfg config, args []string) error {
 // A7:支持 - 作为 localPath,写 stdout(管道: reins file download -a x remote - | gzip > f.gz)
 // O3:大文件(>50MB)自动走分片下载(并发 + 断点续传),经 nginx 不再依赖单连接超时
 func fileDownload(cfg config, args []string) error {
-	// Q3:统一解析分片 flag(剥离 + 应用 + 校验上限)
-	var flagErr error
-	args, flagErr = applyChunkFlags(args)
-	if flagErr != nil {
-		return flagErr
-	}
-
-	agentID := extractArg(args, "-a")
-	remotePath, localPath, _ := extractTwoPos(args, "-a", agentID)
-	if remotePath == "" || localPath == "" {
-		return errors.New("用法: reins file download -a <agent> [--concurrency N] [--chunk-size 10M] <remote-path> <local-path|->")
+	cfg, agentID, remotePath, localPath, err := fileArgs(cfg, args,
+		"用法: reins file download -a <agent> [--concurrency N] [--chunk-size 10M] [--chunk-retry 3] <remote-path> <local-path|->")
+	if err != nil {
+		return err
 	}
 	if agentID == "" {
 		return errors.New("-a <agent_id> 必填")
 	}
 
 	// O3:管道模式(stdout)不分片(无法切片写 stdout);非管道大文件走分片
+	knownSize := int64(-1) // 探到的远端文件大小:整文件下载拿它对长度(没探到、管道模式是 -1)
 	if localPath != "-" {
-		// 先查远端文件大小(powershell 任务)
+		// 先查远端文件大小(按 Agent 平台选方言)。查不到不等于文件不存在——相对路径靠目标机上的
+		// workspace 探测,探不到时也算没查到——所以照旧走整文件下载,由 Agent 那头给出真实结果;
+		// 这里只把「为什么没走分片」说出来(修前一声不响:Linux Agent 上大文件从来不分片)。
 		if sz, err := remoteFileSize(cfg, agentID, remotePath); err == nil && sz > chunkThreshold {
 			return fileDownloadChunked(cfg, agentID, remotePath, localPath, sz)
+		} else if errors.Is(err, errRemoteNotFound) {
+			fmt.Fprintf(os.Stderr, "⚠️  远端没查到 %s(相对路径按 Agent 的 workspace 探测,探不到时也算没查到),不分片、按整文件下载\n", remotePath)
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  查询远端文件大小失败(%v),不分片、按整文件下载\n", err)
+		} else {
+			knownSize = sz
 		}
+	}
+
+	// 同一个本地文件,同一时刻只许一个下载在写:整文件(下面的直连路径和中继路径)写的是同一个 <目标>.dlpart。
+	// 分片那条路在 fileDownloadChunked 里拿同一把锁;管道模式(-)没有本地文件,不拿。见 downloadlock.go。
+	if localPath != "-" {
+		release, lerr := acquireDownloadLock(localPath)
+		if lerr != nil {
+			return lerr
+		}
+		defer release()
 	}
 
 	// Phase1 直连优先:非管道模式先试直连,失败回落中继
 	if !noDirectMode && !directDisabled.Load() && localPath != "-" {
 		if err := tryDirectDownloadFile(cfg, agentID, remotePath, localPath); err == nil {
 			return nil
+		} else if isExitFinalRefusal(err) {
+			return err // 策略拦截 / 文件不存在是终态:中继路径同样会被 Agent 拒,直接上报(上传方向一直如此)
 		} else if !errors.Is(err, errDirectUnavailable) {
 			fmt.Fprintf(os.Stderr, "⚠️  直连下载失败(%v),回落中继路径\n", err)
 		}
 	}
 
-	transferID := "xfer-" + fmt.Sprint(time.Now().UnixNano())
+	transferID := "xfer-" + fmt.Sprint(uniqueNano())
 	q := url.Values{}
 	q.Set("agent_id", agentID)
 	q.Set("path", remotePath)
 	q.Set("transfer_id", transferID)
 	u := cfg.relay + "/api/transfer/download?" + q.Encode()
 
-	fmt.Printf("下载 %s:%s → %s\n", agentID, remotePath, localPath)
+	// 管道模式下 stdout 只有文件的内容:这一行走 stderr(修前走 stdout,数据流前面多一行文字——2026-12-25)
+	if localPath == "-" {
+		fmt.Fprintf(os.Stderr, "下载 %s:%s → stdout\n", agentID, remotePath)
+	} else {
+		textf("下载 %s:%s → %s\n", agentID, remotePath, localPath)
+	}
 
 	req, err := http.NewRequest("POST", u, nil)
 	if err != nil {
@@ -1252,46 +1313,71 @@ func fileDownload(cfg config, args []string) error {
 		return fmt.Errorf("下载失败: %s", errMsg)
 	}
 
-	// A7:管道模式或普通模式选 writer
-	var out io.Writer
-	pipeMode := localPath == "-"
-	if pipeMode {
-		out = os.Stdout
-		fmt.Fprintln(os.Stderr, "(写入 stdout)")
-	} else {
-		if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
-			return fmt.Errorf("创建目录失败: %w", err)
+	// 长度对账(2026-12-25):应答正常收尾了、字节却不够的事是有的——Agent 断线、被中间的代理掐断。
+	// Relay 没传完不让应答正常收尾(同日),应答头里还带文件大小 X-Xfer-Size;老 Relay 没有这个头,退而用前面
+	// 探到的大小;都没有(管道模式 + 老 Relay)就没法对。修前这条路只看「读的时候没报错」——半截文件落盘、
+	// 打「下载完成」、退出码 0(分片下载逐片对长度、直连下载 2026-12-24 起对长度,只有这条路漏着)。
+	wantSize := knownSize
+	if v := resp.Header.Get("X-Xfer-Size"); v != "" {
+		if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n >= 0 {
+			wantSize = n
 		}
-		f, err := os.Create(localPath)
-		if err != nil {
-			return fmt.Errorf("创建文件失败: %w", err)
-		}
-		defer f.Close()
-		out = f
 	}
 
-	totalSize := resp.ContentLength // 可能 -1(流式)
-	// P0-P1 修复:管道模式禁止 progressWriter(会污染 stdout 数据流)
+	// A7:管道模式或普通模式选 writer
+	pipeMode := localPath == "-"
 	if pipeMode {
-		written, err := io.Copy(out, resp.Body)
+		// 已经写出去的收不回来:长度不对时退出码说明没下完,别让下游把这半截当成整个文件
+		written, err := io.Copy(os.Stdout, resp.Body)
 		if err != nil {
 			return fmt.Errorf("写入 stdout 失败: %w", err)
 		}
+		if wantSize >= 0 && written != wantSize {
+			return fmt.Errorf("下载不完整: 收到 %s,应为 %s(已写出的部分留在 stdout 里)", formatSize(written), formatSize(wantSize))
+		}
 		fmt.Fprintf(os.Stderr, "✅ 下载完成: %s\n", formatSize(written))
-		return nil
+		return nil // stdout 是文件内容:不记结局(cmdFile 不会再往 stdout 上接 JSON)
 	}
-	pw := &progressWriter{w: out, total: totalSize, label: "下载"}
+
+	// 先写 <目标>.dlpart,下完了改名顶替目标文件:下不完的时候目标位置原来的文件不动
+	// (修前一开始就 os.Create 目标文件——原来的好文件先被截了,下载再失败就什么也不剩)。
+	// 与直连下载同一个临时名(两条路径不会同时写它)。
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		return fmt.Errorf("创建目录失败: %w", err)
+	}
+	partPath := localPath + ".dlpart"
+	f, err := os.Create(partPath)
+	if err != nil {
+		return fmt.Errorf("创建文件失败: %w", err)
+	}
+	discard := func() { f.Close(); os.Remove(partPath) }
+	pw := &progressWriter{w: f, total: resp.ContentLength, label: "下载"} // ContentLength 可能 -1(流式)
 	written, err := io.Copy(pw, resp.Body)
 	if err != nil {
+		discard()
 		return fmt.Errorf("写入文件失败: %w", err)
+	}
+	if wantSize >= 0 && written != wantSize {
+		discard()
+		return fmt.Errorf("下载不完整: 收到 %s,应为 %s", formatSize(written), formatSize(wantSize))
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(partPath)
+		return fmt.Errorf("写入文件失败: %w", err)
+	}
+	if err := os.Rename(partPath, localPath); err != nil {
+		os.Remove(partPath)
+		return fmt.Errorf("落盘失败: %w", err)
 	}
 	if !syncQuiet.Load() {
 		pw.finish()
-		fmt.Println()
+		textln()
 		// 成功提示打 stdout(与 upload 路径一致);写文件模式 stdout 无数据流,不会互相污染。
 		// 使用会话实证(2026-08):成功信息打 stderr 会被 PS 5.1 $ErrorActionPreference='Stop' 误判为错误。
-		fmt.Printf("✅ 下载完成: %s\n", formatSize(written))
+		textf("✅ 下载完成: %s\n", formatSize(written))
 	}
+	// 整文件下载两端都不算 SHA256(已入档的边界):结局里只有长度对过账
+	lastXfer = xferOutcome{Direction: "download", Mode: "relay", AgentID: agentID, RemotePath: remotePath, LocalPath: localPath, Bytes: written}
 	return nil
 }
 
@@ -1345,8 +1431,8 @@ func shellOpen(cfg config, args []string) error {
 		return err
 	}
 	sessionID := openResp.SessionID
-	fmt.Printf("已开启 shell 会话: %s (agent=%s shell=%s)\n", sessionID, *agentID, *shellName)
-	fmt.Printf("输入命令回车发送,输入 :q 或 Ctrl+C 退出\n\n")
+	textf("已开启 shell 会话: %s (agent=%s shell=%s)\n", sessionID, *agentID, *shellName)
+	textf("输入命令回车发送,输入 :q 或 Ctrl+C 退出\n\n")
 
 	// 2. 启动 SSE 订阅 goroutine 接收输出
 	ctx, stop := context.WithCancel(context.Background())
@@ -1358,7 +1444,7 @@ func shellOpen(cfg config, args []string) error {
 		// 关闭会话
 		closeBody := map[string]string{"session_id": sessionID, "agent_id": *agentID}
 		_ = apiPost(cfg, "/api/shell/close", closeBody, nil)
-		fmt.Println("\n已关闭 shell 会话")
+		textln("\n已关闭 shell 会话")
 	}()
 
 	// 监听 Ctrl+C
@@ -1447,7 +1533,7 @@ func sseSubscribe(ctx context.Context, cfg config, sessionID, agentID string) {
 			}
 		}
 		if out.Exit {
-			fmt.Printf("\n[进程退出 code=%d]\n", out.ExitCode)
+			textf("\n[进程退出 code=%d]\n", out.ExitCode)
 			return
 		}
 	}
@@ -1543,7 +1629,7 @@ func apiGet(cfg config, path string, v any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s: %s", path, readError(resp.Body))
+		return apiStatusError(path, resp.StatusCode, readError(resp.Body))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
 		return fmt.Errorf("%s: 解析响应失败: %w", path, err)
@@ -1571,7 +1657,7 @@ func apiPost(cfg config, path string, body any, v any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s: %s", path, readError(resp.Body))
+		return apiStatusError(path, resp.StatusCode, readError(resp.Body))
 	}
 	if v != nil {
 		if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
@@ -1579,6 +1665,16 @@ func apiPost(cfg config, path string, body any, v any) error {
 		}
 	}
 	return nil
+}
+
+// apiStatusError 把 Relay 的 4xx / 5xx 变成 error。403 是策略 / 权限拒绝(命令黑名单、电源操作的标签白名单、
+// 角色与租户边界)——退出码 5「策略拦截」,与 help 里写的一致;修前一律 1,这个退出码只有文件传输被 Agent
+// 拒绝时才会出现。文案不变。
+func apiStatusError(path string, status int, msg string) error {
+	if status == http.StatusForbidden {
+		return errBlocked(path + ": " + msg)
+	}
+	return errors.New(path + ": " + msg)
 }
 
 // readError 读取错误响应体并尝试提取 error 字段。
@@ -1618,87 +1714,53 @@ func formatSize(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// extractArg 从 args 中提取指定 flag 的值(支持 -flag value 和 -flag=value)。
-func extractArg(args []string, flagName string) string {
-	for i, a := range args {
-		if a == flagName && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(a, flagName+"=") {
-			return strings.TrimPrefix(a, flagName+"=")
-		}
+// fileArgs 解析 file upload / download 的参数:目标 Agent、三个分片 flag、恰好两个位置参数。
+// 修前是 extractArg + extractTwoPos:分片 flag 写错(--concurrency abc / --chunk-size -5)被静默忽略、
+// 按默认值继续传;不认识的参数和多余的位置参数悄悄丢掉;写在子命令后面的 --relay / --token 不生效,
+// 连的还是默认地址。
+func fileArgs(cfg config, args []string, usage string) (config, string, string, string, error) {
+	a, err := parseArgs(&cfg, args, "-a", "--concurrency", "--chunk-size", "--chunk-retry")
+	if err != nil {
+		return cfg, "", "", "", err
 	}
-	return ""
+	if err := applyChunkArgs(a); err != nil {
+		return cfg, "", "", "", err
+	}
+	switch {
+	case len(a.pos) == 2:
+	case len(a.pos) > 2:
+		return cfg, "", "", "", fmt.Errorf("%s\n(恰好两个位置参数,多余的是: %s)", usage, strings.Join(a.pos[2:], " "))
+	default:
+		return cfg, "", "", "", errors.New(usage + "\n(需要 <local-path> <remote-path> 两个位置参数;下载时是 <remote-path> <local-path>)")
+	}
+	return cfg, a.Get("-a"), a.pos[0], a.pos[1], nil
 }
 
-// extractTwoPos 从 args 中提取两个位置参数(跳过 flag 及其值)。
-// A7 修复:单独的 "-" 视为位置参数(stdin/stdout 管道),不当作 flag 跳过。
-func extractTwoPos(args []string, skipFlag string, skipVal string) (string, string, []string) {
-	var pos []string
-	skipNext := false
-	for _, a := range args {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if a == skipFlag || (skipVal != "" && a == skipVal) {
-			skipNext = true
-			continue
-		}
-		if strings.HasPrefix(a, skipFlag+"=") || (skipVal != "" && strings.HasPrefix(a, skipVal+"=")) {
-			continue
-		}
-		// "-" 单独是位置参数(管道); 其它 - 开头的是 flag
-		if a != "-" && strings.HasPrefix(a, "-") {
-			continue
-		}
-		pos = append(pos, a)
+// applyChunkArgs 取三个分片 flag 的值(严格:写错了报错,不悄悄用默认值)。
+// --chunk-size 上限 128MB,防 OOM(流式上传后内存占用小,但仍需限制单片大小)。
+func applyChunkArgs(a cmdArgs) error {
+	n, err := a.posCount("--concurrency", concurrencyArg, 1, 1024)
+	if err != nil {
+		return err
 	}
-	if len(pos) >= 2 {
-		return pos[0], pos[1], pos[2:]
-	}
-	if len(pos) == 1 {
-		return pos[0], "", nil
-	}
-	return "", "", nil
-}
-
-// stripValueFlags 从 args 中移除指定的"带值 flag"及其值(如 --concurrency 4 → 都移除)。
-// 用于 fileUpload 在 extractTwoPos 之前清理,避免 flag 的值被误当位置参数。
-// 同时支持 --flag value 和 --flag=value 两种写法。
-func stripValueFlags(args []string, flags ...string) []string {
-	flagSet := make(map[string]bool, len(flags))
-	for _, f := range flags {
-		flagSet[f] = true
-	}
-	var out []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		// --flag=value 形式
-		if eq := strings.IndexByte(a, '='); eq > 0 && flagSet[a[:eq]] {
-			continue
+	concurrencyArg = n
+	if a.Has("--chunk-size") {
+		v := strings.TrimSpace(a.Get("--chunk-size"))
+		size, err := parseSize(v)
+		if err != nil || size <= 0 {
+			return fmt.Errorf("--chunk-size 应为大于 0 的大小(可带 K / M / G),实际 %q", v)
 		}
-		// --flag value 形式
-		if flagSet[a] {
-			i++ // 跳过值
-			continue
+		if size > 128*1024*1024 {
+			return fmt.Errorf("--chunk-size 超过上限 128M: %s", v)
 		}
-		out = append(out, a)
+		chunkSizeArg = size
 	}
-	return out
-}
-
-// flagVal 取 flag 的值(支持 --flag value 和 --flag=value),不存在返回空。
-func flagVal(args []string, name string) string {
-	for i := 0; i < len(args); i++ {
-		if args[i] == name && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(args[i], name+"=") {
-			return args[i][len(name)+1:]
-		}
+	n, err = a.posCount("--chunk-retry", chunkMaxRetryArg, 1, 1000)
+	if err != nil {
+		return err
 	}
-	return ""
+	chunkMaxRetryArg = n
+	return nil
 }
 
 // parseSize 解析带单位的大小字符串("10M"/"1G"/"5242880"),返回字节数。
@@ -1721,36 +1783,6 @@ func parseSize(s string) (int64, error) {
 		return 0, err
 	}
 	return n * mult, nil
-}
-
-// applyChunkFlags 解析并应用分片相关的三个 flag(--concurrency/--chunk-size/--chunk-retry),
-// 同时从 args 中剥离它们(避免 extractTwoPos 把 flag 的值误当位置参数)。
-// Q3:抽公共函数消除 fileUpload/fileDownload 的重复解析逻辑(两处逐字相同)。
-// 返回剥离 flag 后的 args;chunk-size 超过 128MB 上限返回 error。
-func applyChunkFlags(args []string) ([]string, error) {
-	// 先从原始 args 解析 flag 值(此时 flag 还在),再做剥离(给 extractTwoPos 用)。
-	// 顺序不能反:strip 后 flag 消失,flagVal 就找不到了。
-	if v := flagVal(args, "--concurrency"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			concurrencyArg = n
-		}
-	}
-	if v := flagVal(args, "--chunk-size"); v != "" {
-		if n, err := parseSize(v); err == nil && n > 0 {
-			// R3:上限 128MB,防 OOM(流式上传后内存占用小,但仍需限制单片大小)
-			if n > 128*1024*1024 {
-				return args, fmt.Errorf("--chunk-size 超过上限 128M: %s", v)
-			}
-			chunkSizeArg = n
-		}
-	}
-	if v := flagVal(args, "--chunk-retry"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			chunkMaxRetryArg = n
-		}
-	}
-	args = stripValueFlags(args, "--concurrency", "--chunk-size", "--chunk-retry")
-	return args, nil
 }
 
 // === 进度跟踪(上传/下载共用,P0-#2 修复 ContentLength=-1 降级)===
@@ -1782,10 +1814,10 @@ func (pr *progressReader) maybePrint() {
 	pr.lastTime = now
 	if pr.total > 0 {
 		pct := pr.read * 100 / pr.total
-		fmt.Printf("\r%s: %d%% (%s / %s)   ", pr.label, pct, formatSize(pr.read), formatSize(pr.total))
+		textf("\r%s: %d%% (%s / %s)   ", pr.label, pct, formatSize(pr.read), formatSize(pr.total))
 	} else {
 		// 降级:仅显示已读字节 + 估算速率
-		fmt.Printf("\r%s: %s   ", pr.label, formatSize(pr.read))
+		textf("\r%s: %s   ", pr.label, formatSize(pr.read))
 	}
 }
 
@@ -1819,7 +1851,7 @@ func (pw *progressWriter) maybePrint() {
 	pw.lastTime = now
 	if pw.total > 0 {
 		pct := pw.written * 100 / pw.total
-		fmt.Printf("\r%s: %d%% (%s / %s)   ", pw.label, pct, formatSize(pw.written), formatSize(pw.total))
+		textf("\r%s: %d%% (%s / %s)   ", pw.label, pct, formatSize(pw.written), formatSize(pw.total))
 	} else {
 		// P0-#2:ContentLength=-1 降级显示 已写字节数 + 速率
 		elapsed := now.Sub(pw.start)
@@ -1827,21 +1859,24 @@ func (pw *progressWriter) maybePrint() {
 		if elapsed > 0 {
 			rate = int64(float64(pw.written) / elapsed.Seconds())
 		}
-		fmt.Printf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
+		textf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
 	}
 }
 
-// finish 在所有数据写完后强制刷新一次最终状态。
+// finish 在所有数据写完后强制刷新一次最终状态(与 maybePrint 一样尊重 syncQuiet)。
 func (pw *progressWriter) finish() {
+	if syncQuiet.Load() {
+		return
+	}
 	if pw.total > 0 {
-		fmt.Printf("\r%s: 100%% (%s / %s)   ", pw.label, formatSize(pw.written), formatSize(pw.total))
+		textf("\r%s: 100%% (%s / %s)   ", pw.label, formatSize(pw.written), formatSize(pw.total))
 	} else {
 		elapsed := time.Since(pw.start)
 		rate := int64(0)
 		if elapsed > 0 {
 			rate = int64(float64(pw.written) / elapsed.Seconds())
 		}
-		fmt.Printf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
+		textf("\r%s: %s (%s/s)   ", pw.label, formatSize(pw.written), formatSize(rate))
 	}
 }
 
@@ -1915,7 +1950,7 @@ func readLine() (string, error) {
 }
 
 func printUsage() {
-	fmt.Print(`reins ` + version + ` —— 企业级零信任远程访问平台 CLI
+	textp(`reins ` + version + ` —— 企业级零信任远程访问平台 CLI
 
 用法:
   reins [全局 flags] <command> [args]
@@ -1950,7 +1985,7 @@ func printUsage() {
   task run -a <agent> -c <cmd>   下发命令并等待结果
   task stream -a <agent> -c <cmd> 流式执行(SSE 实时 stdout)
   exec -a <a1,a2> -c <cmd>       多 Agent 并行执行
-  deploy batch <pb.json> --tag <t> 多 Agent 并行部署
+  exec --tag <k=v> -c <cmd>      按标签选目标(批量部署:对每个 Agent 各跑一次 deploy run)
   workflow run <wf.json>         多步编排(条件+变量提取+on_failure)
   shell open -a <agent>          交互式终端(录屏归档)
   rules read -a <agent> [-p dir] 加载被部署项目的 .reins/rules.md 规则
@@ -1970,7 +2005,10 @@ func printUsage() {
   deploy run <playbook.json>     多步编排(upload→exec→verify)
   deploy validate <playbook>     校验 playbook
   tunnel -L <port>:<h>:<p> -a <a> 端口转发(SSH -L 体验)
-  update push -a <agent> --ver <v> Agent 自更新(rename+copy+重启)
+  update upload -f <agent.exe>  上传更新包到 Relay 版本仓库
+  update list                    列出版本仓库里的版本
+  update push -a <agent> --version <v>  Agent 自更新(rename+copy+重启)
+                                 (-f <文件> 直接推本地文件;rollback 尚未实现)
 
 ══════════════════════════════════════════════
  主从救援 (Master-Slave Rescue)
@@ -1988,14 +2026,15 @@ func printUsage() {
   find name -a <agent> <pattern> 按文件名查找
   find grep -a <agent> <pattern> 文件内容搜索
   logs tail -a <agent> <file>    实时 tail 远端日志
+  logs read/list/search -a <a>   读 / 列 / 搜远端日志
 
 ══════════════════════════════════════════════
  监控 (Monitoring)
 ══════════════════════════════════════════════
   monitor top -a <agent>         全维度资源监控(glances TUI)
   monitor cpu/disk/net/gpu       单维度监控
-  snapshot take -a <agent>       系统状态快照
-  snapshot diff <s1.json> <s2>   快照差异对比
+  snapshot take -a <agent>       系统状态快照(存到本地)
+  snapshot list/diff             已保存快照的列表与差异
   events                        实时事件流(agent上线/任务结果/策略拦截)
   task stream -a <agent> -c <cmd> 流式任务(SSE 实时 stdout,非轮询)
   health-check [--tag] [--schedule] 健康巡检(一次性/定时 cron)
@@ -2009,10 +2048,10 @@ func printUsage() {
 ══════════════════════════════════════════════
   agent list [tag]               列出 Agent(tag 过滤)
   agent revoke/enroll-token      Agent 证书管理
-  service list/start/stop -a <a> Windows 服务管理
+  service list/start/stop -a <a> 服务管理(Windows / systemd)
   proc list/kill -a <agent>      进程管理
   power shutdown/restart -a <a>  电源操作(需标签授权)
-  watch add -a <agent> --svc <n> 进程守护(自动重启)
+  watch add -a <agent> --svc <n> 进程守护(不在运行就拉起)
   cron list/add/delete           定时任务
 
 ══════════════════════════════════════════════

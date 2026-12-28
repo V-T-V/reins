@@ -147,3 +147,10 @@ release:
   draft: true
   prerelease: auto
   name_template: "reins {{ .Version }}"
+  # reins-mcp 的 MCPB 安装包(.mcpb)及其两份随附文件,由 release.yml 在 goreleaser 之前用
+  # scripts/build-mcpb.sh 构建。extra_files 不进 goreleaser 自己的 checksums.txt,
+  # 所以它们的哈希单独放在 .sha256 文件里。
+  extra_files:
+    - glob: build/mcpb/reins-mcp-*.mcpb
+    - glob: build/mcpb/reins-mcp-*.sha256
+    - glob: build/mcpb/reins-mcp-*.server.json

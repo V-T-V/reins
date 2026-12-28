@@ -91,7 +91,8 @@ func TestSelectBestAgentLoadBalance(t *testing.T) {
 		t.Fatalf("load balance: want idle (inflight 0), got %s (busy inflight=%d)",
 			got, r.agents.InFlight("busy"))
 	}
-	// 两个都空闲时,任意一个都是合法结果(排序稳定性依赖 Snapshot 顺序,不锚定)。
+	// 两个都空闲时同分:取 ID 最小的那台(第五轮第三十三批——候选快照排了序;此前等于随机挑一台)。
+	// 这里只查「是这两台之一」,「一定是最小的」由 TestSelectBestAgentTieGoesToLowestID 锚定。
 	r.agents.DecInFlight("busy")
 	r.agents.DecInFlight("busy")
 	r.agents.DecInFlight("busy")

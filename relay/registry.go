@@ -1,6 +1,8 @@
 package main
 
 import (
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +63,9 @@ func (r *Registry) Register(info proto.Register, conn *wsConn) (wasOnline bool) 
 	if conn != nil {
 		tenant = conn.tenant
 	}
+	// 第五轮第三十三批:能力清单排好序再存(新切片,不动调用方的)。Agent 报上来的先后是它那边 map 的遍历序,
+	// 每次连接都不一样——GET /api/agents 的 capabilities 跟着变,`agent list` 的 CAPS 一列每次都在跳。
+	info.Capabilities = sortedCapabilities(info.Capabilities)
 	r.agents[info.AgentID] = &agentEntry{
 		info:         info,
 		conn:         conn,
@@ -101,6 +106,17 @@ func (r *Registry) Unregister(agentID string, conn *wsConn) bool {
 	e.dataConns = nil // Phase2:主连接断开,数据面一并作废
 	e.dataMu.Unlock()
 	return true
+}
+
+// Hostname Agent 注册上来的主机名;不在线返回空串(2026-12-27 第五轮第四十三批:离线通知里要带它——
+// 得在 Unregister 之前取,注销之后注册表里就没有了)。
+func (r *Registry) Hostname(agentID string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if e, ok := r.agents[agentID]; ok {
+		return e.info.Hostname
+	}
+	return ""
 }
 
 // --- Phase2 数据面连接池 ---
@@ -228,7 +244,21 @@ func (r *Registry) Conn(agentID string) *wsConn {
 	return nil
 }
 
+// sortedCapabilities 返回按名字升序的副本(nil 原样返回)。
+func sortedCapabilities(caps []string) []string {
+	if caps == nil {
+		return nil
+	}
+	out := slices.Clone(caps)
+	slices.Sort(out)
+	return out
+}
+
+// byAgentID 按 Agent ID 升序比两条注册信息。
+func byAgentID(a, b proto.Register) int { return strings.Compare(a.AgentID, b.AgentID) }
+
 // Snapshot 返回所有在线 Agent 的注册信息快照（供控制台列表展示）。
+// 顺序:Agent ID 升序(第五轮第三十三批——此前是 map 的遍历序,每次调用都不一样)。
 func (r *Registry) Snapshot() []proto.Register {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -236,11 +266,12 @@ func (r *Registry) Snapshot() []proto.Register {
 	for _, e := range r.agents {
 		out = append(out, e.info)
 	}
+	slices.SortFunc(out, byAgentID)
 	return out
 }
 
 // SnapshotForTenant 返回指定租户可见的 Agent 快照(2026 租户加固)。
-// tenant 为空 = admin 视角,返回全量;否则只返回归属相同的 Agent。
+// tenant 为空 = admin 视角,返回全量;否则只返回归属相同的 Agent。顺序:Agent ID 升序。
 func (r *Registry) SnapshotForTenant(tenant string) []proto.Register {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -250,6 +281,7 @@ func (r *Registry) SnapshotForTenant(tenant string) []proto.Register {
 			out = append(out, e.info)
 		}
 	}
+	slices.SortFunc(out, byAgentID)
 	return out
 }
 
@@ -286,7 +318,7 @@ func (r *Registry) XferAddrsOf(agentID string) []string {
 }
 
 // FindByTag 返回带指定标签的在线 Agent ID 列表(C10 批量下发用)。
-// tag 格式 "key=value",匹配 Agent 的 Tags。
+// tag 格式 "key=value",匹配 Agent 的 Tags。顺序:Agent ID 升序(批量 / 编排的目标清单跟着它)。
 func (r *Registry) FindByTag(tag string) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -299,12 +331,13 @@ func (r *Registry) FindByTag(tag string) []string {
 			}
 		}
 	}
+	slices.Sort(out)
 	return out
 }
 
 // FindByTagForTenant 返回指定租户可见、且带指定标签的在线 Agent 列表(2026 租户加固)。
 // tenant 为空 = admin 视角不设限;否则结果只含归属相同的 Agent——
-// 批量/DAG 目标解析的租户收口点。
+// 批量/DAG 目标解析的租户收口点。顺序:Agent ID 升序。
 func (r *Registry) FindByTagForTenant(tag, tenant string) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -320,6 +353,7 @@ func (r *Registry) FindByTagForTenant(tag, tenant string) []string {
 			}
 		}
 	}
+	slices.Sort(out)
 	return out
 }
 

@@ -180,14 +180,29 @@ func TestDispatchWithRetryTrackedInjectedProgress(t *testing.T) {
 		t.Fatalf("分发中应能从注入的 progress 读到实时状态: %+v", snap)
 	}
 	br := <-done
-	if len(br.Targets) != 2 || br.SuccessRate() != 1 {
+	if len(br.Targets) != 2 {
 		t.Fatalf("聚合结果不符: %+v", br)
 	}
-	if !progress.IsDone() {
-		t.Fatal("完成后 IsDone 应为 true")
+	// 投递结束 ≠ 执行完(2026-12-26 起,第五轮第三十一批):两个目标都交出去了,停在 executing——
+	// 没有执行结果之前不算成功,批次也没完。此前这里断言的是 SuccessRate()==1、IsDone()==true(按投递计成败)。
+	snap = progress.Snapshot()
+	if snap.Dispatched != 2 || snap.Executing != 2 || snap.Succeeded != 0 || progress.IsDone() {
+		t.Fatalf("投递结束:应在跑 2 / 成功 0 / 没完,实际 %+v", snap)
+	}
+	if br.SuccessRate() != 0 {
+		t.Fatalf("没有执行结果之前聚合结果不该有成功,实际 %f", br.SuccessRate())
+	}
+	for _, tg := range br.Targets {
+		if !tg.Delivered || tg.Success {
+			t.Fatalf("投递成功只算 Delivered,成败等执行结果: %+v", tg)
+		}
+		progress.markExecuted(tg.AgentID, tg.TaskID, true, "")
+	}
+	if snap = progress.Snapshot(); snap.Succeeded != 2 || snap.Executing != 0 || !progress.IsDone() {
+		t.Fatalf("执行结果都到了:应成功 2、没有在跑的、已完,实际 %+v", snap)
 	}
 	if calls.Load() != 2 {
-		t.Fatalf("无失败不应重试,实际投递 %d 次", calls.Load())
+		t.Fatalf("无投递失败不应重试,实际投递 %d 次", calls.Load())
 	}
 }
 
