@@ -1432,8 +1432,12 @@ func (r *Relay) handleAddCron(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var rule CronRule
-	raw, err := io.ReadAll(io.LimitReader(req.Body, cronBodyLimit+1))
+	raw, err := io.ReadAll(io.LimitReader(withIdleTimeout(w, req), cronBodyLimit+1))
 	if err != nil {
+		if bodyTimedOut(err) {
+			writeBodyTimeout(w, "/api/crons")
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("请求体读取失败: %w", err)))
 		return
 	}
@@ -1965,10 +1969,14 @@ func (r *Relay) handleTransferUpload(w http.ResponseWriter, req *http.Request) {
 // 只看到「网络错误」,读不到这里给的状态码和原因(真机:300 KB 的文件、目标目录不存在,Chromium 里是
 // net::ERR_CONNECTION_RESET;curl 拿得到 500 的 JSON)。错误应答还在缓冲里,读完了才发出去:客户端先发完、再读到它。
 // 预算用完(字节数 / 时间)或客户端断开就停:这一段只为对方读得到应答,不值得无限等。
+//
+// 时间预算到了之后读超时不清掉(2026-12-28 第五轮第四十五批):处理函数返回之后 net/http 还会替它把剩下的请求体读掉
+// (不足 256 KiB 的那部分,同样没有自己的超时)——读超时还在,它一读就超时、把连接关掉,应答才发得出去。
+// 此前这里清回 0:请求体发一半停住的客户端(凭据不对的上传)连 401 都一直收不到(时间预算等于没有)。
+// 读完了(EOF)的时候 net/http 自己会清掉读超时,连接照常复用。
 func drainUploadBody(w http.ResponseWriter, body *uploadBodyProbe, maxBytes int64, timeout time.Duration) {
 	if timeout > 0 {
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
-		defer func() { _ = http.NewResponseController(w).SetReadDeadline(time.Time{}) }()
 	}
 	buf := Get256K()
 	defer Put256K(buf)
