@@ -152,3 +152,61 @@ func TestSyncBatchTasksBelongToTheSubmittingTenant(t *testing.T) {
 		}
 	}
 }
+
+// TestCancellingATaskThatAlreadyFinishedIsNotCountedAsCancelled 结果抢在取消前面的任务:取消不改状态、不动在途,
+// 也不记「已取消」。(接口此时照旧回 202——响应里怎么如实说任务已经完成,是 PR 3 的事;这里只钉指标。)
+func TestCancellingATaskThatAlreadyFinishedIsNotCountedAsCancelled(t *testing.T) {
+	r, srv, s := newBacklogRelay(t)
+	a := lcOnline(t, srv, r, "cx-done", func(string) {})
+	submitBacklogTask(t, r, s, "cx-done", "cx-finished")
+	waitInFlight(t, r, "cx-done", 1, "下发之后")
+	a.result("cx-finished")
+	waitBacklog(t, "任务没有完成", 3*time.Second, func() bool { st, _ := taskStatus(s, "cx-finished"); return st == StatusCompleted })
+	waitInFlight(t, r, "cx-done", 0, "完成之后")
+
+	before := lcMetric("tasks_cancelled")
+	if code, body := lcPost(srv, "/api/tasks/cancel", `{"task_id":"cx-finished"}`); code != http.StatusAccepted {
+		t.Fatalf("取消应被受理:状态码 %d(%s)", code, body)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	if got := lcMetric("tasks_cancelled") - before; got != 0 {
+		t.Errorf("任务早已完成,这次取消没改成,不该记「已取消」:记了 %d 次", got)
+	}
+	if st, _ := taskStatus(s, "cx-finished"); st != StatusCompleted {
+		t.Errorf("完成之后到达的取消不该改动任务:实际 %s", st)
+	}
+	if got := r.agents.InFlight("cx-done"); got != 0 {
+		t.Errorf("完成之后到达的取消不该再动在途:应为 0,实际 %d", got)
+	}
+}
+
+// TestReapingAStaleDispatchedTaskFreesTheInFlightSlot 没 ACK 就没下文的在途任务超时被回收:在途要减回去。
+// 「认领之后超时」的那条有用例;没 ACK 的这条此前没人盯着在途——回收后通常会立刻补投(+1),减的那一下被盖住,
+// 所以这里的任务属于别的租户、过不了这条连接的中央闸:回收之后不会补投,在途的变化才看得出来。
+func TestReapingAStaleDispatchedTaskFreesTheInFlightSlot(t *testing.T) {
+	r, srv, s := newBacklogRelay(t)
+	lcOnline(t, srv, r, "rp-gated", func(string) {})
+	old := time.Now().Add(-10 * time.Minute).UnixMilli()
+	task := proto.TaskRequest{TaskID: "rp-stale-dispatched", Type: proto.TaskPowerShell, AgentID: "rp-gated", Timeout: 30}
+	if err := s.SaveTask(StoredTask{Request: task, Status: StatusDispatched, Attempt: 1, CreatedAt: old, UpdatedAt: old, Tenant: "acme"}); err != nil {
+		t.Fatalf("存一条没 ACK 的超时任务: %v", err)
+	}
+	r.agents.IncInFlight("rp-gated") // 投递时记上的在途
+	if got := r.agents.InFlight("rp-gated"); got != 1 {
+		t.Fatalf("回收之前在途应为 1,实际 %d", got)
+	}
+
+	before := lcMetric("tasks_reaped")
+	r.reapStaleTasks()
+
+	if st, _ := taskStatus(s, task.TaskID); st != StatusPending {
+		t.Errorf("超时的 dispatched 应回退:实际 %s", st)
+	}
+	if got := lcMetric("tasks_reaped") - before; got != 1 {
+		t.Errorf("应记 1 次 reaped,实际 %d 次", got)
+	}
+	if got := r.agents.InFlight("rp-gated"); got != 0 {
+		t.Errorf("没 ACK 的在途任务被回收,在途应减回去(任务过不了中央闸,不会补投):应为 0,实际 %d", got)
+	}
+}
