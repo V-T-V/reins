@@ -18,7 +18,7 @@ func (r *Relay) dispatchTask(conn *wsConn, task proto.TaskRequest) error {
 
 // dispatchPendingTasks 在 Agent 上线时调用:找出该 Agent 的 pending 任务并全部投递。
 // 上线这一次不受凭据限制(修前只有这一条补投途径);超出的会被 Agent 拒收,之后由 backlog 调度——
-// 见 backlog.go。
+// 见 task_backlog.go。
 func (r *Relay) dispatchPendingTasks(agentID string) {
 	if r.store == nil {
 		return

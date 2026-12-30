@@ -42,7 +42,7 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 			// (直接下发/离线补投/reaper 重投/batch 重试/DAG/cron)的唯一咽喉——
 			// 即使某条路径的目标解析有疏漏,任务也出不了本租户。admin 域任务不受限。
 			// 必须在 CAS 之前:被拒的投递不改任务状态(留在 pending)。
-			// 判据在 taskPassesGate(backlog.go):补投挑任务用的是同一条。
+			// 判据在 taskPassesGate(task_dispatcher.go):补投挑任务用的是同一条。
 			if !taskPassesGate(*existing, conn) {
 				connTenant := ""
 				if conn != nil {
