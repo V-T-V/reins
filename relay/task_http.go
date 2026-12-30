@@ -188,7 +188,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 		if r.store != nil {
 			// 新建:ID 已存在时不覆盖(uniqueNano + 随机后缀之后实际上撞不了)。建不出来就不投、不记提交、不写审计——
 			// 此前 SaveTask 的错误被丢掉:任务照样往下投,审计里也记一笔「已提交」。
-			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: time.Now().UnixMilli(), Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "batch"}); err != nil {
 				log.Printf("[task] 批量任务落盘失败,跳过 %s: %v", aid, err)
 				continue
 			}
@@ -317,17 +317,11 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 
 	// 更新持久化状态（D5：状态机校验，终态不可变更）
 	if r.store != nil {
-		// 还在途的任务（dispatched / acknowledged）取消之后就不在途了——在途计数要跟着减,
-		// 但只在这次取消真的改成了状态时才减:结果抢在前面把它变成终态的话,那一头已经减过。
-		wasInFlight := false
-		if t, _ := r.store.GetTask(body.TaskID); t != nil {
-			wasInFlight = inFlightStatus(t.Status)
-		}
-		if err := r.store.UpdateTaskStatus(body.TaskID, StatusCancelled); err == nil {
+		// 还在途的任务（dispatched / acknowledged）取消之后就不在途了——在途计数跟着 Transition 减:
+		// 只在这次取消真的改成了状态时才减,结果抢在前面把它变成终态的话,那一头已经减过。
+		if tr, err := r.lifecycle().Cancel(body.TaskID); err == nil {
 			metrics.Inc("cancelled") // D7
-			if wasInFlight {
-				r.agents.DecInFlight(agentID)
-			}
+			r.applyInFlight(tr)
 		}
 		// Agent 停掉这条任务后会空出一个位置:留给被拒的任务(位置还没真的空出来也只是被再拒一次)
 		r.backlog.slotFreed(agentID)
@@ -353,8 +347,8 @@ func (r *Relay) cancelQueuedTask(id Identity, taskID, agentID, taskType, reason 
 	if r.store == nil {
 		return false
 	}
-	done, err := r.store.CancelIfPending(taskID)
-	if err != nil || !done {
+	tr, err := r.lifecycle().CancelQueued(taskID)
+	if err != nil || !tr.Changed {
 		return false
 	}
 	metrics.Inc("cancelled")

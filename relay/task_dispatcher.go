@@ -67,13 +67,10 @@ func taskPassesGate(t StoredTask, conn *wsConn) bool {
 	return t.Tenant == "" || (conn != nil && conn.tenant == t.Tenant)
 }
 
-// undoDispatch 帧没写出去:这次投递不算——状态回 pending,在途减回去(在途是在写帧之前加的)。
+// undoDispatch 帧没写出去:这次投递不算。回退与在途都按生命周期模块的结果来——只回退还在 dispatched 的任务
+// (在途是在写帧之前加的,跟着减回去);任务已被 Agent 认领 / 已出结果 / 已被别的路径回退的什么都不动。
 func (r *Relay) undoDispatch(task proto.TaskRequest) {
-	if r.store == nil {
-		return
-	}
-	r.store.UpdateTaskStatus(task.TaskID, StatusPending)
-	r.agents.DecInFlight(task.AgentID)
+	r.applyInFlight(r.lifecycle().RollbackDispatch(task))
 }
 
 // pumpPending 给被拒的 Agent 补投 pending 的任务:有凭据才投,一个凭据投一个。

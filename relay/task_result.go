@@ -24,31 +24,24 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 		r.rejectForeignTaskFrame(agentID, "task_result", res.TaskID)
 		return
 	}
-	resultTenant := ""    // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
-	leftInFlight := false // 这条结果让一个在途任务离场了(在途计数要减)
+	resultTenant := "" // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
+	var finished Transition
 	if r.store != nil {
-		if t, _ := r.store.GetTask(res.TaskID); t != nil {
-			resultTenant = t.Tenant
-			leftInFlight = inFlightStatus(t.Status)
-		}
-	}
-	if r.store != nil {
-		_ = r.store.SaveResult(res.TaskID, res)
-		// D5：用状态机校验更新（终态不可变更，防 cancel/result 竞态）
-		newStatus := StatusFailed
+		// D5:状态机校验(终态不可变更,防 cancel/result 竞态)。转换与在途都按生命周期模块的结果来
+		// (task_lifecycle.go):只有这次转换真的成了才减在途——任务已被取消 / 已被 reaper 回退的到这里
+		// 已是别的状态,那条路径已经减过——两边都减会把在途算少。
 		if res.Success {
-			newStatus = StatusCompleted
+			finished, _ = r.lifecycle().Complete(agentID, res.TaskID, res)
+		} else {
+			finished, _ = r.lifecycle().Fail(agentID, res.TaskID, res)
 		}
-		// 只有这次转换真的成了才减在途:任务已被取消 / 已被 reaper 回退的到这里已是别的状态,
-		// 那条路径已经减过——两边都减会把在途算少
-		if err := r.store.UpdateTaskStatus(res.TaskID, newStatus); err == nil {
+		resultTenant = finished.Tenant
+		if finished.Changed {
 			if res.Success {
 				metrics.Inc("completed") // D7
 			} else {
 				metrics.Inc("failed")
 			}
-		} else {
-			leftInFlight = false
 		}
 	}
 	// C9 审计：记录任务结果
@@ -77,9 +70,7 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 	// 这一个不在途了(在途计数只在任务离开 dispatched / acknowledged 时减:已取消 / 已被 reaper
 	// 回退的到这里已经减过——修前完成的任务永远算在途,SelectBestAgent 的评分被历史累计带偏)。
 	// 空出来的位置留给被拒的任务:Agent 池满时退回 pending 的任务靠这个信号补投。
-	if leftInFlight {
-		r.agents.DecInFlight(agentID)
-	}
+	r.applyInFlight(finished)
 	r.backlog.slotFreed(agentID)
 	r.pumpIfRefused(agentID)
 }

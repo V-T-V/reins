@@ -26,7 +26,6 @@ func (r *Relay) recoverInFlightTasks() {
 		log.Printf("[task] 发现 %d 个未 ACK 的 dispatched 任务待恢复", len(dispatched))
 	}
 	for _, t := range dispatched {
-		t.Status = StatusPending
-		_ = r.store.SaveTask(t)
+		_ = r.lifecycle().Recover(t)
 	}
 }
