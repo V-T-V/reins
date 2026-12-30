@@ -23,6 +23,12 @@ func TestRollbackDispatchOnlyUndoesATaskThatIsStillDispatched(t *testing.T) {
 		if st, attempt, upd := stateOf(t, s, "r1"); st != StatusPending || attempt != 1 || upd < mark {
 			t.Errorf("%s: 回退之后应是 pending、次数不退(1)、更新时间刷新到现在(与别的回退同口径):实际 %s / %d 次 / 更新时间差 %d 毫秒", name, st, attempt, mark-upd)
 		}
+		if got, _ := s.ListTasksByStatus(StatusDispatched); len(got) != 0 {
+			t.Errorf("%s: 回退之后 dispatched 的状态索引里不该还有它:实际 %d 条", name, len(got))
+		}
+		if got, _ := s.ListTasksByStatus(StatusPending); len(got) != 1 || got[0].Request.TaskID != "r1" {
+			t.Errorf("%s: 回退之后应能在 pending 的状态索引里找到它(补投按索引挑任务):实际 %+v", name, got)
+		}
 
 		// 没投递过的 / 已被 Agent 认领的 / 已出结果的:不动
 		putTask(t, s, "r2", StatusPending, 0)

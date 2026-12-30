@@ -147,6 +147,11 @@ var lcWantTransitions = []string{
 	"z-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=1",
 	"z-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=2",
 	"z-ack: changed=true dispatched→acknowledged attempt=1 delta=+0 tenant=\"acme\" err=- inflight=2",
+	// lp-q:回收之后才轮到取消(取消帧写出去要等 Agent 那头的这一步,这中间任务可能已经离场):不在途的不动计数
+	"q-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=2",
+	"q-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3",
+	"q-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=2",
+	"q-cancel: changed=true pending→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=2",
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
@@ -255,6 +260,15 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step("z-create", tr, err)
 	acquire("z-acquire", "lp-z")
 	ack("z-ack", "lp-z")
+
+	// lp-q:回收之后才轮到取消
+	tr, err = lc.Create(sub("lp-q"))
+	step("q-create", tr, err)
+	acquire("q-acquire", "lp-q")
+	tr, err = lc.Reap(*lcGet(t, r, "lp-q"))
+	step("q-reap", tr, err)
+	tr, err = lc.Cancel("lp-q")
+	step("q-cancel", tr, err)
 	return lines
 }
 
