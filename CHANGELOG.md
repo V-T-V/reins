@@ -2,6 +2,46 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-30 Relay 生命周期模块 + 存储契约（1472 → 1491；架构优化 PR 2 / 7）
+
+Relay 架构优化的第二步。方案要求「Lifecycle 独占持久化状态转换、存储原子操作对 bbolt 与内存同一契约」——这一批落到两处：新增 `relay/task_lifecycle.go`，持久化的任务状态只在这个文件里改，每次转换回一个 `Transition`（转换前后的状态 / 这次有没有真的改了存储 / 转换后的投递次数 / 在途计数该加多少），在途计数的增减只按这个数来；存储层补上「投递回退」这个原子操作，两个实现同一契约。
+
+### 改了什么
+
+- **生命周期模块**（`relay/task_lifecycle.go`）：Create / AcquireDispatch / RollbackDispatch / Acknowledge / Reject / Reap / Complete / Fail / Cancel / CancelQueued / Recover。接进来的路径：投递、写失败回退、ACK、拒收、超时回收、结果、取消（排队作废与在途取消）、启动恢复、Relay 自己判失败的两处（任务体过大 / 投递次数用尽）、建记录（单发与同步批量两个入口，带 `Submission{Request, Tenant, Operator, Source}`）。
+- **模块不重复读**：调用方在校验归属 / 投递前检查时已经读到的记录直接交给模块——任务记录里带着整段脚本，bbolt 每读一次就是一次整条 JSON 解码。模块自己读的只有三处，都是非它不可的：占坑失败时（分清「在路上」与「终态」）、写失败回退与取消时（分清「没有记录」与「还在不在途」）、回收时（reaper 手里是列任务时的快照）。`task_ownership.go` 新增 `ownedTask`：校验归属的同时把记录交出去。
+- **存储层**：`TaskStore` 接口新增 `RollbackDispatch`（bbolt / 内存各一份）——投递没成时的回退只把**还在 dispatched** 的任务退回 pending，投递次数不退、更新时间刷新；任务已被认领 / 已出结果 / 已被别的路径回退或取消的什么都不改、返回 false。内存版三处更新时间处理改成与 bbolt 一致。
+
+### 修掉的（先红后绿）
+
+- **已被 Agent 认领的任务被写失败拖回 pending**：帧其实到了、Relay 这头才拿到写失败（写超时 / 连接恰好在收尾时断），回退走的 `UpdateTaskStatus` 只挡终态 → 任务从 acknowledged 拖回 pending → 再投一次、重复执行。现在只认还在 dispatched 的。`TestAWriteFailureReportedAfterTheAgentAckedDoesNotSendTheTaskAgain`
+- **结果先到、写失败后到，在途被减两次**：结果那次已经把在途减过，回退又减一次 → 别的任务在途被算少。现在回退没改状态时在途也不动。`TestAWriteFailureReportedAfterTheTaskFinishedCountsTheInFlightSlotOnce`
+- **回收拿旧快照时多减一次在途**：reaper 列任务与动手之间任务被拒收退回了 pending，`ReapToPending` 对它照样「成功」（pending 不是终态，只刷新时间），回退成功就在途 −1 → 另一条还在途的任务被算少、Agent 能接的任务数被压低。现在回收按任务**当下**的状态定在途增减。`TestReapingWithAStaleSnapshotDoesNotCountTheTaskAsInFlight`——修前在 bbolt 与内存两种存储上另一条的在途都是 0，现在 1。
+- **内存版更新时间三处与 bbolt 不一致**（修前内存版回收过的任务下一轮立刻又超时）：`UpdateTaskStatus` 回退到 pending 时把更新时间清成 0（注释写「caller sets」，没有 caller 设）、`ReapToPending` 不动、`SaveTask` 不带更新时间时留着 0。`TestBothStoresRefreshUpdatedAtTheSameWay`——修前在内存版上三处全红。
+
+### 在途增减表
+
+`TestLifecycleTransitionsMatchTheTableOnBothStores`（`relay/task_lifecycle_delta_test.go`）：42 行，每行一次调用——改没改 / 前后状态 / 次数 / 在途增减 / 租户 / 报错 / 这一步之后注册表里的在途计数——bbolt 与内存两种存储上逐行等于表；每一步之后注册表里的在途计数 = 存储里在途（dispatched / acknowledged）的任务条数。改状态机（或者只是改了增减）先改表。
+
+### 没改的
+
+- 对外 REST API、Agent 协议、部署方式、持久化格式都没动；既有的方法名一个没改。
+- 「建记录」目前只有单发与同步批量两个入口从 Create 走；其余会产生任务的入口（异步批量 / power / DAG / cron / 脚本库 / 流式 / 自更新）还是直接调 `store.CreateTask`，DAG 投递失败时也还是直接改 failed——PR 6。
+- 「落结果 + 改状态」仍是两步、取消仍是一次读一次写（取消 / 重复结果 / 存储失败时对外效果怎么取舍）；不经持久化的调用方在帧写出去之后补记录的那一句 `SaveTask` 还在外面——PR 3。
+
+### 验证
+
+- 新增 16 + 3 条测试（relay 551 → 567，taskstore 34 → 37）；全仓 1472 → 1491。其中 7 条（`relay/task_lifecycle_wiring_test.go`）是变异体试出缺口之后补的接线守卫：外来 ACK / NACK 的审计、开着持久化时合法的进度帧（广播 + 负载）、结果审计记在任务的租户名下、单发与同步批量建出的记录带租户与提交者、结果抢在取消前面不记「已取消」、没 ACK 的超时任务回收后在途减回去。
+- **变异体进清单 56 个:54 个被杀、2 个等价**（relay 44 个——30 个只拿本 PR 新补的 16 条跑就被杀(落在生命周期模块里的 17 个:在途增减表杀 9 个、写失败回退的用例杀 5 个、回收旧快照 / 启动恢复的用例各杀 1 个,排队作废那个由既有用例杀),12 个由任务相关的既有用例杀掉,2 个等价(D04:占坑时把记录当成没有,被改掉的只有 Transition 里那个调用方不读的次数与租户;K01:ACK 到了终态任务也记指标——转换没成时存储一定报错,走不到那一句)。taskstore 12 个全部被杀(B01 ~ B07 / M01 ~ M07:回退只认 dispatched、刷新更新时间、不动状态索引、不退次数)。★第一轮有 6 个变异体自己没编译过(删掉一句之后变量没人用了),「BAD」不算被杀,修好重排;★活到最后一层的 10 个里逐个读代码:2 个等价,8 个代码没错、是没有用例盯着那条接线——补了 7 条接线守卫(`task_lifecycle_wiring_test.go`:外来 ACK / NACK 的审计、开着持久化时合法的进度帧、结果审计的租户、单发与同步批量的租户 / 提交者、结果抢在取消前面不记「已取消」、没 ACK 的超时任务回收后在途减回去)之后才被杀）。
+- **基准**（改前 = PR 1 末 `7dcede9`，改后 = 这一批；各 6 轮取中位）：带存储时每次结果少一遍记录解码——改前结果路径读两遍（归属校验一遍、取状态一遍），现在一遍。脚本 1 MiB 的任务 B/op 8.29 MB → 7.25 MB（−12.6%）、allocs/op 298.5 → 278；脚本 512 字节的任务 allocs/op 251 → 230、B/op 37.8 KB → 36.2 KB。没开持久化的 `BenchmarkTaskResultPipeline` 分配逐字节相同（3018 B / 19 allocs）。**ns/op 这一轮不结论**：带存储的那两个被落盘等待主导（38 ~ 89 ms/次，同一条基准各轮之间的起伏比差异大），没带存储的那个交错各跑 8 轮落在 63 ~ 215 µs（空闲时同一基准 25 ~ 38 µs）——量的时候机器上有别的程序在跑。
+- 门禁：`gofmt`、`go build`（默认与 `-tags browse`）、`go vet`（Windows + 交叉 linux）、golangci-lint（CI 同版本）、Windows 全量 1475 PASS + 4 SKIP；本机另跑了一遍 relay 包的 `-race`（0 条数据竞争报告;唯一没过的是一条既有用例(超大载荷·流式)在竞态检测下超过了测试自己的客户端超时(6 秒)——同一条用例在基线 c41ada3 与 main(9cd4df4)上同样失败(PR 1 的门禁里对照过),与这一批无关）。Linux 原生测试与竞态检测以 PR 的 CI 为准。
+
+### 如实边界
+
+- 三处时序修复各有红测，但触发它们的时序（写失败的回报晚于 ACK / 结果；reaper 列完任务之后任务才被拒收）在真机上多罕见没有量。
+- `NackToPending`（bbolt）在 `Batch` 闭包里记「改没改」（`moved = true`），与 `CancelIfPending` 在 2026-12-27 修掉的写法是同一类隐患：同一批里别的调用报错时闭包会被重跑，第一次里记下的「成功」可能是假的。要它真出错还得在闭包的两次运行之间有别的写入改了任务的状态——没有做出确定性的红测，这一批没动，记给 PR 3（那里要动结果提交的原子性）。
+- 三个已知但没改的行为（各有用例钉着现状）：已经投出去、Agent 离线了的任务取消回 404；回收之后才到的结果照常记成完成、在途不动；取消到达时任务已经完成，接口仍回 202「已取消」（指标不记）——最后这条留 PR 3。
+
 ## [未发布] — 2026-12-30 Relay 任务文件拆分 + 基线行为测试（1448 → 1472；架构优化 PR 1 / 7）
 
 Relay 架构优化（把任务的生命周期 / 调度 / 结果处理拆成三个核心模块）的第一步。顺序：先建立可信赖的任务生命周期与原子存储基础（PR 1～3），再拆调度及结果处理（PR 4～7）。
