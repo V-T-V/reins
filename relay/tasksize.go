@@ -75,10 +75,11 @@ func (r *Relay) failOversizedTask(task proto.TaskRequest, size int) {
 	if r.store == nil {
 		return
 	}
-	if cur, _ := r.store.GetTask(task.TaskID); cur == nil || taskTerminal(cur.Status) {
+	cur, _ := r.store.GetTask(task.TaskID) // 转换接着用这份记录,不再读
+	if cur == nil || taskTerminal(cur.Status) {
 		return
 	}
-	r.applyInFlight(r.mustFail(task.AgentID, task.TaskID, proto.TaskResult{
+	r.applyInFlight(r.mustFail(task.AgentID, cur, proto.TaskResult{
 		TaskID: task.TaskID, Success: false,
 		Error: fmt.Sprintf("任务体过大(%d 字节),上限 %d MiB:没有投递——这一帧发出去 Agent 会断开连接", size, maxTaskPayloadBytes>>20),
 	}))

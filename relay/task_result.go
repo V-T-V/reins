@@ -20,9 +20,14 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 	}
 	// 结果必须属于本连接注册的 Agent:此前按载荷里的 task_id 直接落盘、改状态——任何一条
 	// Agent 连接(租户 operator 自己就能起一条)都能给别家任务回伪造结果,连已完成任务的输出也能覆盖。
-	if !r.taskBelongsTo(agentID, res.TaskID) {
-		r.rejectForeignTaskFrame(agentID, "task_result", res.TaskID)
-		return
+	// 归属校验;开着持久化时顺手拿到记录,转换接着用(没开持久化无从校验,照旧放行,记录留空)
+	var cur *StoredTask
+	if r.store != nil {
+		cur = r.ownedTask(agentID, res.TaskID)
+		if cur == nil {
+			r.rejectForeignTaskFrame(agentID, "task_result", res.TaskID)
+			return
+		}
 	}
 	resultTenant := "" // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
 	var finished Transition
@@ -31,9 +36,9 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 		// (task_lifecycle.go):只有这次转换真的成了才减在途——任务已被取消 / 已被 reaper 回退的到这里
 		// 已是别的状态,那条路径已经减过——两边都减会把在途算少。
 		if res.Success {
-			finished, _ = r.lifecycle().Complete(agentID, res.TaskID, res)
+			finished, _ = r.lifecycle().Complete(agentID, cur, res)
 		} else {
-			finished, _ = r.lifecycle().Fail(agentID, res.TaskID, res)
+			finished, _ = r.lifecycle().Fail(agentID, cur, res)
 		}
 		resultTenant = finished.Tenant
 		if finished.Changed {

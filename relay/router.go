@@ -789,7 +789,7 @@ func (r *Relay) cancelQueuedCronTasks(ruleID, operator string) int {
 		if t.Submitted != by {
 			continue
 		}
-		tr, err := r.lifecycle().CancelQueued(t.Request.TaskID)
+		tr, err := r.lifecycle().CancelQueued(&t)
 		if err != nil {
 			log.Printf("[cron] 作废规则 %s 的排队任务 %s 失败: %v", ruleID, t.Request.TaskID, err)
 			continue

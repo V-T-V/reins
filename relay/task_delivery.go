@@ -62,7 +62,7 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 			// E2/W1:maxAttempts 兜底,防 poison task 无限重投
 			if existing.Attempt >= MaxTaskAttempts {
 				log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
-				r.applyInFlight(r.mustFail(task.AgentID, task.TaskID, proto.TaskResult{
+				r.applyInFlight(r.mustFail(task.AgentID, existing, proto.TaskResult{
 					TaskID: task.TaskID, Success: false,
 					Error: fmt.Sprintf("达到最大投递次数 %d", MaxTaskAttempts),
 				}))
@@ -76,7 +76,7 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 		// P0-C3:占坑——只允许 pending→dispatched,防止并发重复投递;在途 +1 在帧写出去**之前**
 		// (Agent 拒收 / 回结果可以快到赶在写帧的收尾之前——先减后加的话,减的那一下被钳在 0)。
 		// 已 dispatched/acknowledged/终态的任务跳过。两件事都在生命周期模块里做(task_lifecycle.go)。
-		acquired, err := r.lifecycle().AcquireDispatch(task)
+		acquired, err := r.lifecycle().AcquireDispatch(existing, task)
 		if err != nil {
 			// 别的路径(空位补投 / reaper 重投 / 重连补投)刚好先把这条任务投出去了:它已经在路上,
 			// 当作投递成功。报错的话 POST /api/tasks 会回 502「转发任务失败」——任务其实在跑。
