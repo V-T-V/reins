@@ -177,7 +177,7 @@ func TestMarkAcknowledgedReportsThePreviousStatus(t *testing.T) {
 // TestBothStoresCommitTheSameWay 同一串操作,两个实现每一步的结果(转换前的状态 / 改没改 / 结果存没存 / 有没有报错)必须一样。
 func TestBothStoresCommitTheSameWay(t *testing.T) {
 	run := func(t *testing.T, s TaskStore) []string {
-		var log []string
+		log := make([]string, 0, 14) // 下面正好 14 步
 		put := func(id, status string, attempt int) {
 			putTask(t, s, id, status, attempt)
 		}
