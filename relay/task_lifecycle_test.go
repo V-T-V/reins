@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -248,6 +249,13 @@ func TestDuplicateNackRollsTheDeliveryBackOnce(t *testing.T) {
 	}
 }
 
+// lcWaitReceived 等假 Agent 至少收到 n 次:它的读循环是另一个 goroutine,Relay 这头写完帧那边不会立刻记下——
+// 断言「收到几次」之前要先等,否则偶尔读到旧值(2026-12-30:回收后重投那条在门禁里就这么红过一次)。
+func lcWaitReceived(t *testing.T, a *backlogAgent, taskID string, n int, what string) {
+	t.Helper()
+	waitBacklog(t, what+" Agent 还没有收到 "+strconv.Itoa(n)+" 次", 3*time.Second, func() bool { return a.received(taskID) >= n })
+}
+
 // lcBackoff 某 Agent 下一次探测要等多久(被拒状态下的退避;表有自己的锁)。
 func lcBackoff(r *Relay, agentID string) time.Duration {
 	r.backlog.mu.Lock()
@@ -353,6 +361,7 @@ func TestDeliveryOfATaskThatWasNeverStoredRecordsItAsDispatched(t *testing.T) {
 		t.Errorf("补的记录应记 1 次投递,实际 %d 次", attempt)
 	}
 	waitInFlight(t, r, "lc-unstored", 1, "投递之后")
+	lcWaitReceived(t, a, task.TaskID, 1, "投递之后")
 	if n := a.received(task.TaskID); n != 1 {
 		t.Errorf("Agent 应收到 1 次,实际 %d 次", n)
 	}
@@ -407,6 +416,7 @@ func TestStaleAcknowledgedTaskIsReapedAndRedispatched(t *testing.T) {
 		t.Errorf("超时的 acknowledged 应回退并重投:应为 dispatched / 2 次,实际 %s / %d 次", st, attempt)
 	}
 	waitInFlight(t, r, "lc-stale", 1, "回收并重投之后")
+	lcWaitReceived(t, a, "lc-ack-stale", 2, "重投之后")
 	if n := a.received("lc-ack-stale"); n != 2 {
 		t.Errorf("重投之后 Agent 应收到 2 次(首次 + 重投),实际 %d 次", n)
 	}
@@ -517,6 +527,7 @@ func TestPostTaskSameIDFromAHundredConcurrentSubmitsCreatesOneTask(t *testing.T)
 	if st, attempt := taskStatus(s, "lc-same"); st != StatusDispatched || attempt != 1 {
 		t.Errorf("存储里应只有这一条、投过 1 次:实际 %s / %d 次", st, attempt)
 	}
+	lcWaitReceived(t, a, "lc-same", 1, "并发提交之后")
 	if got := a.received("lc-same"); got != 1 {
 		t.Errorf("Agent 应只收到 1 次,实际 %d 次", got)
 	}
