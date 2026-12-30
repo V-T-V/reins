@@ -107,8 +107,9 @@ var lcWantTransitions = []string{
 	// 帧没写出去:退回 pending,次数不退,−1
 	"rollback: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
 	"re-acquire: changed=true pending→dispatched attempt=2 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
-	// ACK:在途不变;认领之后写失败也不拖回去
+	// ACK:在途不变;认领之后写失败也不拖回去;重复的 ACK 不动
 	"ack: changed=true dispatched→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
+	"ack-again: changed=false acknowledged→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
 	"rollback-acknowledged: changed=false acknowledged→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
 	// 拒收:退回这次记的次数,−1;重复的拒收不动
 	"nack: changed=true acknowledged→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
@@ -204,6 +205,7 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step("rollback", lc.RollbackDispatch(sub("lp-t").Request), nil)
 	acquire("re-acquire", "lp-t")
 	ack("ack", "lp-t")
+	ack("ack-again", "lp-t")
 	step("rollback-acknowledged", lc.RollbackDispatch(sub("lp-t").Request), nil)
 	tr, err = lc.Reject(agent, lcGet(t, r, "lp-t"))
 	step("nack", tr, err)

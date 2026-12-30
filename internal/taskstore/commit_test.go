@@ -99,7 +99,7 @@ func TestRecordResultCommitsResultAndStatusTogether(t *testing.T) {
 func TestCancelTaskCancelsAnythingThatIsNotTerminal(t *testing.T) {
 	eachStore(t, func(t *testing.T, s TaskStore, name string) {
 		putTask(t, s, "k1", StatusPending, 0)
-		putTask(t, s, "k2", StatusDispatched, 1)
+		k2 := putTask(t, s, "k2", StatusDispatched, 1)
 		putTask(t, s, "k3", StatusAcknowledged, 1)
 		putTask(t, s, "k4", StatusCompleted, 1)
 		putTask(t, s, "k5", StatusCancelled, 1)
@@ -117,8 +117,18 @@ func TestCancelTaskCancelsAnythingThatIsNotTerminal(t *testing.T) {
 				t.Errorf("%s: 取消之后 %s 应是 %s:实际 %s", name, id, st, got)
 			}
 		}
+		// 状态索引跟着改:cancelled 里有它们,原来那几个状态里不再有
 		if got, _ := s.ListTasksByStatus(StatusCancelled); len(got) != 4 {
 			t.Errorf("%s: 状态索引里 cancelled 应有 4 条:实际 %d", name, len(got))
+		}
+		for _, st := range []string{StatusPending, StatusDispatched, StatusAcknowledged} {
+			if got, _ := s.ListTasksByStatus(st); len(got) != 0 {
+				t.Errorf("%s: 取消之后状态索引里 %s 不该还有它们:实际 %+v", name, st, got)
+			}
+		}
+		// 更新时间与另两条取消路径同口径:不刷新
+		if _, _, got := stateOf(t, s, "k2"); got != k2.UpdatedAt {
+			t.Errorf("%s: 取消不该刷新更新时间:%d(原 %d)", name, got, k2.UpdatedAt)
 		}
 		if prev, changed, err := s.CancelTask("nope"); err == nil || changed || prev != "" {
 			t.Errorf("%s: 取消不存在的任务应报错:实际 %q / %v / %v", name, prev, changed, err)
@@ -136,6 +146,16 @@ func TestMarkAcknowledgedReportsThePreviousStatus(t *testing.T) {
 		}
 		if got := prevOf(s.MarkAcknowledged("a1")); got != "acknowledged:false:nil" {
 			t.Errorf("%s: 重复的认领应什么都不改(acknowledged:false:nil),实际 %s", name, got)
+		}
+		if st, _, _ := stateOf(t, s, "a1"); st != StatusAcknowledged {
+			t.Errorf("%s: 认领之后应是 acknowledged:实际 %s", name, st)
+		}
+		// 状态索引跟着改
+		if got, _ := s.ListTasksByStatus(StatusAcknowledged); len(got) != 1 || got[0].Request.TaskID != "a1" {
+			t.Errorf("%s: 状态索引里 acknowledged 应只有 a1:实际 %+v", name, got)
+		}
+		if got, _ := s.ListTasksByStatus(StatusDispatched); len(got) != 0 {
+			t.Errorf("%s: 状态索引里 dispatched 不该还有 a1:实际 %+v", name, got)
 		}
 		putTask(t, s, "a2", StatusPending, 1)
 		if got := prevOf(s.MarkAcknowledged("a2")); got != "pending:true:nil" {

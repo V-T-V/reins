@@ -837,6 +837,9 @@ func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	rs := &cancelRacingStore{TaskStore: s, relay: r, taskID: "c1"}
 	r.store = rs
+	readAudit := lcAudit(t, r)
+	events, unsub := rcSubscribe(t, r)
+	defer unsub()
 	a := dialBacklogAgent(t, srv, "rc-agent", func(string) {})
 	waitBacklog(t, "Agent 没注册上", 3*time.Second, func() bool { return r.agents.Conn("rc-agent") != nil })
 
@@ -854,6 +857,18 @@ func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	}
 	if res, _ := s.GetResult("c1"); res == nil {
 		t.Errorf("取消之后才提交的结果留得住:c1 应该有结果")
+	}
+	if !rcHasEvent(rcDrain(events), proto.TypeTaskResult, "c1") {
+		t.Errorf("留下来的结果该照常给控制台看:没有广播 c1 的 task_result")
+	}
+	var said bool
+	for _, e := range readAudit() {
+		if e.Event == "task_result" && e.TaskID == "c1" && strings.Contains(e.Detail, "任务已是 cancelled") && strings.Contains(e.Detail, "已留存") {
+			said = true
+		}
+	}
+	if !said {
+		t.Errorf("结果的审计该写明「任务已是 cancelled、结果已留存」:%+v", readAudit())
 	}
 	a.result("c2")
 	waitInFlight(t, r, "rc-agent", 0, "c2 完成之后")

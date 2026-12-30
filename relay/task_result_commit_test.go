@@ -109,6 +109,7 @@ func rcSendResult(a *backlogAgent, taskID string, success bool, stdout, errMsg s
 // 任务已是终态,不该再告警一次;第一个结果不被覆盖。
 func TestASecondFailedResultDoesNotNotifyAgain(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
+	readAudit := lcAudit(t, r)
 	rec := newB43Recorder(t)
 	setWebhookURLs([]string{rec.baseURL + "/hook"})
 	t.Cleanup(func() { setWebhookURLs(nil) })
@@ -127,6 +128,15 @@ func TestASecondFailedResultDoesNotNotifyAgain(t *testing.T) {
 	}
 	if res, _ := s.GetResult("rc-failed-twice"); res == nil || res.Error != "exit status 1" {
 		t.Errorf("第一个结果不该被第二个覆盖:实际 %+v", res)
+	}
+	said := false
+	for _, e := range readAudit() {
+		if e.Event == "task_result" && e.TaskID == "rc-failed-twice" && strings.Contains(e.Detail, "没有覆盖已存的") {
+			said = true
+		}
+	}
+	if !said {
+		t.Errorf("第二个结果的审计该写明它没有覆盖已存的:%+v", readAudit())
 	}
 }
 
@@ -275,4 +285,70 @@ func TestAnAckThatArrivesAfterTheDeliveryWasRolledBackCountsTheTaskAsInFlight(t 
 
 	waitBacklog(t, "迟到的 ACK 没有把任务变成 acknowledged", 3*time.Second, func() bool { st, _ := taskStatus(s, task.TaskID); return st == StatusAcknowledged })
 	waitInFlight(t, r, "rc-late-ack", 1, "迟到的 ACK 之后")
+}
+
+// cancelRacingResultStore 包一层存储:取消改状态之前,先让这条任务的结果落下去——
+// 「取消帧已经转给 Agent、状态还没改的这中间任务出了结果」这个窗口靠等是排不出来的。
+type cancelRacingResultStore struct {
+	TaskStore
+	relay  *Relay
+	agent  string
+	taskID string
+	armed  atomic.Bool
+}
+
+func (s *cancelRacingResultStore) CancelTask(taskID string) (string, bool, error) {
+	if taskID == s.taskID && s.armed.CompareAndSwap(true, false) {
+		env, err := proto.NewEnvelope(proto.TypeTaskResult, s.agent, "relay", proto.TaskResult{TaskID: taskID, Success: true, Stdout: "done", ExitCode: 0})
+		if err != nil {
+			return "", false, err
+		}
+		s.relay.onTaskResult(s.agent, &env) // 结果走它平时走的那条路
+	}
+	return s.TaskStore.CancelTask(taskID)
+}
+
+// TestAResultThatLandsBeforeTheCancelsStatusWriteIsReportedAsCompleted 取消帧已经转给 Agent、状态还没改的这中间
+// 任务出了结果:响应与审计照实说「已是 completed」,不记「已取消」,在途只由结果那一头减一次。
+func TestAResultThatLandsBeforeTheCancelsStatusWriteIsReportedAsCompleted(t *testing.T) {
+	const agent, taskID = "rc-result-first", "rc-done-before-cancel"
+	r, srv, s := newBacklogRelay(t)
+	d := &cancelRacingResultStore{TaskStore: s, relay: r, agent: agent, taskID: taskID}
+	r.store = d
+	readAudit := lcAudit(t, r)
+	lcOnline(t, srv, r, agent, func(string) {})
+	submitBacklogTask(t, r, s, agent, taskID)
+	waitInFlight(t, r, agent, 1, "下发之后")
+	d.armed.Store(true)
+	before := lcMetric("tasks_cancelled")
+
+	code, body := lcPost(srv, "/api/tasks/cancel", `{"task_id":"`+taskID+`"}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("取消请求应被受理:状态码 %d(%s)", code, body)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("响应不是 JSON:%s", body)
+	}
+	if got["status"] != StatusCompleted {
+		t.Errorf("结果抢在前面落了下去,取消的响应该说实情:应为 completed,实际 %v", got["status"])
+	}
+	if n := lcMetric("tasks_cancelled") - before; n != 0 {
+		t.Errorf("任务是被结果结束的,不该记「已取消」:记了 %d 次", n)
+	}
+	if n := r.agents.InFlight(agent); n != 0 {
+		t.Errorf("在途只该减一次(结果那一头减的):应为 0,实际 %d", n)
+	}
+	if st, _ := taskStatus(s, taskID); st != StatusCompleted {
+		t.Errorf("任务应保持 completed:实际 %s", st)
+	}
+	said := false
+	for _, e := range readAudit() {
+		if e.Event == "task_cancelled" && e.TaskID == taskID && strings.Contains(e.Detail, "任务已是 completed") {
+			said = true
+		}
+	}
+	if !said {
+		t.Errorf("取消的审计该写明任务已是 completed:%+v", readAudit())
+	}
 }
