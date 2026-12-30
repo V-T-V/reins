@@ -21,8 +21,8 @@ import (
 //
 // 拆分任务文件、把状态转换收拢到一处之前,先把现在成立的行为钉住:每一条用的都是现有入口
 // (真 WS 连接上的假 Agent + bbolt 存储的 Relay),不引入新接缝;之后每一步重构都以「这些用例不变」为准。
-// 只补现有测试没走到的分支——解不开的结果帧、不知道的任务、重复的拒收、结束后才到的 ACK / NACK、
-// 信封构造失败、不经存储的投递、离线时不补投、超时的 acknowledged 回收后重投、POST 的入参校验与策略拦截、
+// 只补现有测试没走到的分支——解不开的结果帧、不知道的任务、失败的结果与它的告警、回退之后才到的结果、重复的拒收、
+// 结束后才到的 ACK / NACK、信封构造失败、不经存储的投递、离线时不补投、超时的 acknowledged 回收后重投、POST 的入参校验与策略拦截、
 // 同一个 ID 一百路并发、取消的两个拒绝分支。
 
 // lcOnline 拨一个假 Agent 并等它在 Relay 这边注册上。
@@ -131,6 +131,83 @@ func TestTaskResultForAnUnknownTaskIsRejectedAndAudited(t *testing.T) {
 	}
 	if st, _ := taskStatus(s, "lc-no-such-task"); st != "<不存在>" {
 		t.Errorf("未知任务不该因为一条结果帧被建出来:状态 %s", st)
+	}
+}
+
+// TestFailedResultMarksTheTaskFailedAndNotifiesOnce 失败的结果:状态 failed、结果连错误信息一起落盘、
+// 审计 task_result 一次、失败告警排一次 webhook(带 task_id 与退出码)、在途减掉——都只做一次。
+func TestFailedResultMarksTheTaskFailedAndNotifiesOnce(t *testing.T) {
+	r, srv, s := newBacklogRelay(t)
+	readAudit := lcAudit(t, r)
+	rec := newB43Recorder(t)
+	setWebhookURLs([]string{rec.baseURL + "/hook"})
+	t.Cleanup(func() { setWebhookURLs(nil) })
+	a := lcOnline(t, srv, r, "lc-failed", func(string) {})
+	before := lcMetric("tasks_failed")
+	submitBacklogTask(t, r, s, "lc-failed", "lc-fails")
+
+	a.send(proto.TypeTaskResult, proto.TaskResult{TaskID: "lc-fails", Success: false, Error: "exit status 1", ExitCode: 1, Stderr: "boom\n"})
+	waitBacklog(t, "失败的结果没有把任务变成 failed", 3*time.Second, func() bool {
+		st, _ := taskStatus(s, "lc-fails")
+		return st == StatusFailed
+	})
+	waitInFlight(t, r, "lc-failed", 0, "失败的结果之后")
+	res, _ := s.GetResult("lc-fails")
+	if res == nil || res.Success || res.Error != "exit status 1" || res.ExitCode != 1 {
+		t.Errorf("失败的结果应连错误信息一起落盘: %+v", res)
+	}
+	if got := lcMetric("tasks_failed") - before; got != 1 {
+		t.Errorf("应记 1 次失败,实际 %d 次", got)
+	}
+	waitBacklog(t, "失败告警没有送到 webhook", 3*time.Second, func() bool { return len(rec.byPath("/hook")) == 1 })
+	waitBacklog(t, "结果审计没有落盘", 3*time.Second, func() bool {
+		return lcAuditCount(readAudit(), "task_result", "lc-fails") == 1
+	})
+	time.Sleep(300 * time.Millisecond) // 再等一会儿:不该有第二条
+	hits := rec.byPath("/hook")
+	if len(hits) != 1 {
+		t.Fatalf("失败告警应只发一条,实际 %d 条", len(hits))
+	}
+	data, _ := hits[0]["data"].(map[string]any)
+	if hits[0]["event"] != "task_failed" || data["task_id"] != "lc-fails" || data["exit_code"] != float64(1) {
+		t.Errorf("失败告警的事件 / 任务 / 退出码不对: %+v", hits[0])
+	}
+	if n := lcAuditCount(readAudit(), "task_result", "lc-fails"); n != 1 {
+		t.Errorf("结果审计应只记一条,实际 %d 条", n)
+	}
+}
+
+// TestAResultThatArrivesAfterTheTaskWasReapedIsStillRecorded 任务被回退 pending(reaper 超时回收)之后,Agent 把它
+// 其实已经跑完的结果补回来了:现状是照常记成终态(completed)、结果落盘,在途不动(回退的时候已经减过)——
+// 别的任务的在途不被这条迟到的结果带走。「回退之后才到的结果」怎么定策略是后面的事,这里先把现状钉住。
+func TestAResultThatArrivesAfterTheTaskWasReapedIsStillRecorded(t *testing.T) {
+	r, srv, s := newBacklogRelay(t)
+	a := lcOnline(t, srv, r, "lc-late", func(string) {})
+	submitBacklogTask(t, r, s, "lc-late", "lc-still-running") // 另一条,一直在途
+	reaped := submitBacklogTask(t, r, s, "lc-late", "lc-reaped")
+	waitInFlight(t, r, "lc-late", 2, "两条都下发之后")
+
+	// reaper 回收时的那两步:回退 pending、在途减掉(补投交给 reaper 的重投,这里不触发)
+	if err := s.ReapToPending(reaped.TaskID); err != nil {
+		t.Fatalf("回退 %s: %v", reaped.TaskID, err)
+	}
+	r.agents.DecInFlight("lc-late")
+	waitInFlight(t, r, "lc-late", 1, "回退之后")
+
+	a.result(reaped.TaskID) // 迟到的结果
+	waitBacklog(t, "迟到的结果没有落成终态", 3*time.Second, func() bool {
+		st, _ := taskStatus(s, reaped.TaskID)
+		return st == StatusCompleted
+	})
+	if res, _ := s.GetResult(reaped.TaskID); res == nil || !res.Success {
+		t.Errorf("迟到的结果应照常落盘: %+v", res)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := r.agents.InFlight("lc-late"); got != 1 {
+		t.Errorf("迟到的结果不该带走别的任务在途:应为 1,实际 %d", got)
+	}
+	if st, _ := taskStatus(s, "lc-still-running"); st != StatusDispatched {
+		t.Errorf("另一条任务不该受影响:实际 %s", st)
 	}
 }
 
