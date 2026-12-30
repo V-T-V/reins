@@ -1,9 +1,11 @@
 package main
 
-// task_result 回流(onTaskResult):落盘、改状态、审计、批次进度、webhook、广播、释放在途。
+// task_result 回流(onTaskResult):原子提交(落结果 + 改状态)、审计、批次进度、webhook、广播、释放在途。
+// 对外效果(批次进度 / webhook / 指标 / 在途)只在提交真的落盘之后做;结果留下来了(哪怕任务已是终态)才广播。
 
 import (
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/V-T-V/reins/proto"
@@ -30,17 +32,37 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 		}
 	}
 	resultTenant := "" // 任务的归属租户:让本租户在自己的审计视图里看得到这条结果
+	resultDetail := fmt.Sprintf("success=%v exit=%d duration=%dms", res.Success, res.ExitCode, res.Duration)
 	var finished Transition
+	finished.Changed = true // 没开持久化:没有状态可转,照旧当作「这条任务到此结束」
 	if r.store != nil {
-		// D5:状态机校验(终态不可变更,防 cancel/result 竞态)。转换与在途都按生命周期模块的结果来
-		// (task_lifecycle.go):只有这次转换真的成了才减在途——任务已被取消 / 已被 reaper 回退的到这里
-		// 已是别的状态,那条路径已经减过——两边都减会把在途算少。
+		// 一个写事务里「落结果 + 改状态」(task_lifecycle.go 的 finish)。对外效果只在它真落盘之后做
+		// (2026-12-30 Relay 架构优化 PR 3;修前是两步,写不写得进去都往下走)。
+		var err error
 		if res.Success {
-			finished, _ = r.lifecycle().Complete(agentID, cur, res)
+			finished, err = r.lifecycle().Complete(agentID, cur, res)
 		} else {
-			finished, _ = r.lifecycle().Fail(agentID, cur, res)
+			finished, err = r.lifecycle().Fail(agentID, cur, res)
+		}
+		if err != nil {
+			// 没写进存储:任务没有记成结束——不广播、不记批次、不告警、不动在途。留痕之后由 reaper 按超时回收重投
+			log.Printf("[task] task=%s 的结果没写进存储(没有记成结束,没有通知任何人): %v", res.TaskID, err)
+			if r.audit != nil {
+				r.audit.Log(AuditEntry{Event: "task_result", AgentID: agentID, TaskID: res.TaskID, Tenant: cur.Tenant,
+					Detail: "没写进存储: " + err.Error() + "(" + resultDetail + ";任务没有记成结束,没有通知任何人)"})
+			}
+			return
 		}
 		resultTenant = finished.Tenant
+		if !finished.Changed {
+			// 任务已是终态(重复的结果 / 取消之后才回来的):状态不动、不算这次转换。结果留下来了就照常给
+			// 控制台看,别的一概不做——第二个失败结果不再告警一次
+			kept := "没有覆盖已存的"
+			if finished.ResultSaved {
+				kept = "已留存"
+			}
+			resultDetail = fmt.Sprintf("任务已是 %s,不改状态;结果%s;%s", finished.From, kept, resultDetail)
+		}
 		if finished.Changed {
 			if res.Success {
 				metrics.Inc("completed") // D7
@@ -49,29 +71,29 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 			}
 		}
 	}
-	// C9 审计：记录任务结果
+	// C9 审计:每一条到达的结果帧都留痕
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{
-			Event:   "task_result",
+		r.audit.Log(AuditEntry{Event: "task_result", AgentID: agentID, TaskID: res.TaskID, Detail: resultDetail, Tenant: resultTenant})
+	}
+	if finished.Changed {
+		// 异步批次里的任务:把结局记回批次进度(批次按执行结果计数,不按投递;2026-12-26 第五轮第三十一批)
+		r.noteBatchOutcome(res.TaskID, res.Success, taskFailureDetail(res))
+		// F11:webhook 告警(任务失败;带退出码与 stderr 的末尾——第五轮第四十三批)
+		if !res.Success {
+			notifyTaskFailed(agentID, res.TaskID, res)
+		}
+	}
+	if finished.Changed || finished.ResultSaved {
+		r.console.Broadcast(Event{
+			Kind:    proto.TypeTaskResult,
 			AgentID: agentID,
-			TaskID:  res.TaskID,
-			Detail:  fmt.Sprintf("success=%v exit=%d duration=%dms", res.Success, res.ExitCode, res.Duration),
-			Tenant:  resultTenant,
+			Payload: env.Payload,
+			TS:      time.Now().UnixMilli(),
 		})
 	}
-	// 异步批次里的任务:把结局记回批次进度(批次按执行结果计数,不按投递;2026-12-26 第五轮第三十一批)
-	r.noteBatchOutcome(res.TaskID, res.Success, taskFailureDetail(res))
-	// F11:webhook 告警(任务失败;带退出码与 stderr 的末尾——第五轮第四十三批)
-	if !res.Success {
-		notifyTaskFailed(agentID, res.TaskID, res)
+	if !finished.Changed {
+		return
 	}
-	r.console.Broadcast(Event{
-		Kind:    proto.TypeTaskResult,
-		AgentID: agentID,
-		Payload: env.Payload,
-		TS:      time.Now().UnixMilli(),
-	})
-
 	// 这一个不在途了(在途计数只在任务离开 dispatched / acknowledged 时减:已取消 / 已被 reaper
 	// 回退的到这里已经减过——修前完成的任务永远算在途,SelectBestAgent 的评分被历史累计带偏)。
 	// 空出来的位置留给被拒的任务:Agent 池满时退回 pending 的任务靠这个信号补投。

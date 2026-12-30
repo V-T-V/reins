@@ -15,7 +15,7 @@ import (
 
 // onTaskAck 任务 ACK，更新状态。
 //
-// E1/B1 修复：改用 UpdateTaskStatus，经终态锁校验（防 cancel 后被 ACK 改回）
+// E1/B1 修复：改状态经终态锁校验（防 cancel 后被 ACK 改回）——现在是存储的原子操作 MarkAcknowledged。
 func (r *Relay) onTaskAck(agentID string, env *proto.Envelope) {
 	var ack proto.TaskAck
 	if err := env.Decode(&ack); err == nil && r.store != nil {
@@ -24,7 +24,12 @@ func (r *Relay) onTaskAck(agentID string, env *proto.Envelope) {
 			r.rejectForeignTaskFrame(agentID, "task_ack", ack.TaskID)
 			return
 		}
-		if tr, err := r.lifecycle().Acknowledge(agentID, cur); err == nil && tr.Changed {
+		tr, err := r.lifecycle().Acknowledge(agentID, cur)
+		if err != nil {
+			return // 终态(已被取消 / 已出结果)或没写进去:状态没改
+		}
+		r.applyInFlight(tr) // 迟到的 ACK(转换前是 pending):它其实在跑,把回退时减掉的在途补回来
+		if tr.Changed {
 			metrics.Inc("acked") // D7
 		}
 	}

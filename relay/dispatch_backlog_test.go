@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/V-T-V/reins/internal/taskstore"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -808,7 +809,7 @@ func (d *pumpSignalStore) ListTasksByStatus(statuses ...string) ([]StoredTask, e
 	return out, err
 }
 
-// cancelRacingStore 包一层存储:指定任务的「完成」写到一半时,先让一次取消落下去——
+// cancelRacingStore 包一层存储:指定任务的结果提交落下去之前,先让一次取消落下去——
 // 结果与取消同时到达的窗口靠等是排不出来的。
 type cancelRacingStore struct {
 	TaskStore
@@ -817,19 +818,21 @@ type cancelRacingStore struct {
 	armed  atomic.Bool
 }
 
-func (s *cancelRacingStore) UpdateTaskStatus(taskID, newStatus string) error {
-	if taskID == s.taskID && newStatus == StatusCompleted && s.armed.CompareAndSwap(true, false) {
-		// 取消抢在前面落下去:和 Relay 的取消处理做同样的事(还在途的就减在途)
-		if t, _ := s.GetTask(taskID); t != nil && inFlightStatus(t.Status) {
-			s.relay.agents.DecInFlight(t.Request.AgentID)
+// RecordResult 结果与取消的先后在这里排:取消先落(走 Relay 取消处理的同一条路——不在终态就改成
+// cancelled、在途的减在途),结果随后才提交——落在已经是终态的任务上。
+func (s *cancelRacingStore) RecordResult(taskID string, r proto.TaskResult, status string) (taskstore.ResultCommit, error) {
+	if taskID == s.taskID && s.armed.CompareAndSwap(true, false) {
+		if cur, _ := s.GetTask(taskID); cur != nil {
+			if tr, err := s.relay.lifecycle().Cancel(cur); err == nil {
+				s.relay.applyInFlight(tr)
+			}
 		}
-		_ = s.TaskStore.UpdateTaskStatus(taskID, StatusCancelled)
 	}
-	return s.TaskStore.UpdateTaskStatus(taskID, newStatus)
+	return s.TaskStore.RecordResult(taskID, r, status)
 }
 
 // TestBacklogResultRacingCancelCountsTheSlotOnce 结果与取消同时到达:在途只减一次。
-// 取消把状态改成了 cancelled,结果那一头的「完成」写不进去——它不能再减一次在途。
+// 取消先把状态改成了 cancelled;结果那一头的提交落在终态上——状态不动、它不能再减一次在途,输出照留。
 func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	rs := &cancelRacingStore{TaskStore: s, relay: r, taskID: "c1"}
@@ -840,7 +843,7 @@ func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	submitBacklogTask(t, r, s, "rc-agent", "c1")
 	submitBacklogTask(t, r, s, "rc-agent", "c2")
 	rs.armed.Store(true)
-	a.result("c1") // 结果处理读到 c1 还在途;写完成的时候取消先落了下去
+	a.result("c1") // 结果处理读到 c1 还在途;提交结果的时候取消先落了下去
 	waitBacklog(t, "c1 没有被取消", 3*time.Second, func() bool {
 		st, _ := taskStatus(s, "c1")
 		return st == StatusCancelled
@@ -848,6 +851,9 @@ func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // 结果那一头的收尾跑完
 	if got := r.agents.InFlight("rc-agent"); got != 1 {
 		t.Fatalf("取消已经减过一次在途,结果那一头不该再减:应为 1(c2 还在跑),实际 %d", got)
+	}
+	if res, _ := s.GetResult("c1"); res == nil {
+		t.Errorf("取消之后才提交的结果留得住:c1 应该有结果")
 	}
 	a.result("c2")
 	waitInFlight(t, r, "rc-agent", 0, "c2 完成之后")
