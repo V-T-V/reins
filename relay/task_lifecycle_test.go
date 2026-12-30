@@ -135,7 +135,7 @@ func TestTaskResultForAnUnknownTaskIsRejectedAndAudited(t *testing.T) {
 }
 
 // TestDuplicateNackRollsTheDeliveryBackOnce 同一条任务连收两帧拒收:只退一次——状态 pending、次数退回 0、
-// 在途退回 0(不重复退、不减成负数带偏别的任务)。被拒之后的补投靠探测,这里换成不真正起定时器的探测。
+// 在途退回 0,也不按第二次「池满」处理(退避不翻倍)。被拒之后的补投靠探测,这里换成不真正起定时器的探测。
 func TestDuplicateNackRollsTheDeliveryBackOnce(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	a := lcOnline(t, srv, r, "lc-nack", func(string) {})
@@ -149,6 +149,10 @@ func TestDuplicateNackRollsTheDeliveryBackOnce(t *testing.T) {
 		return st == StatusPending
 	})
 	waitInFlight(t, r, "lc-nack", 0, "第一帧拒收之后")
+	time.Sleep(200 * time.Millisecond) // 「池满」的退避是在减在途之后记的,等这一帧的处理走完
+	if got := lcBackoff(r, "lc-nack"); got != backlogFirstRetry {
+		t.Fatalf("前置:第一帧拒收之后退避应是 %v,实际 %v", backlogFirstRetry, got)
+	}
 
 	a.nackFull("lc-nack-twice") // 迟到的第二帧
 	time.Sleep(300 * time.Millisecond)
@@ -162,6 +166,19 @@ func TestDuplicateNackRollsTheDeliveryBackOnce(t *testing.T) {
 	if n := a.received("lc-nack-twice"); n != 1 {
 		t.Errorf("被拒的任务不该因为重复的拒收被再投:收到 %d 次", n)
 	}
+	if got := lcBackoff(r, "lc-nack"); got != backlogFirstRetry {
+		t.Errorf("重复的拒收不该再按一次池满处理(退避翻倍):应仍是 %v,实际 %v", backlogFirstRetry, got)
+	}
+}
+
+// lcBackoff 某 Agent 下一次探测要等多久(被拒状态下的退避;表有自己的锁)。
+func lcBackoff(r *Relay, agentID string) time.Duration {
+	r.backlog.mu.Lock()
+	defer r.backlog.mu.Unlock()
+	if a, ok := r.backlog.agents[agentID]; ok {
+		return a.backoff
+	}
+	return 0
 }
 
 // TestNackForATaskThatAlreadyFinishedChangesNothing 任务已经完成之后才到的拒收帧:什么都不改
