@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/V-T-V/reins/internal/httpbody"
 )
 
 // b45ShortIdle 把空闲超时调到 d,用完还原。
@@ -64,14 +66,14 @@ func TestCappedReaderStopsAtTheCap(t *testing.T) {
 func TestDrainBoundLeavesAHijackedConnectionAlone(t *testing.T) {
 	b45ShortIdle(t, 200*time.Millisecond)
 	hijacked := make(chan net.Conn, 1)
-	srv := httptest.NewServer(drainBound{http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := httptest.NewServer(httpbody.BoundDrain(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			t.Errorf("接管连接: %v", err)
 			return
 		}
 		hijacked <- conn // 交给下面的协程用;处理函数立刻返回(请求体没读)
-	})})
+	}), bodyIdleTimeout))
 	defer srv.Close()
 
 	client, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 5*time.Second)

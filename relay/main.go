@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/V-T-V/reins/internal/ca"
+	"github.com/V-T-V/reins/internal/httpbody"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -202,8 +203,8 @@ func main() {
 	slog.Info("Relay 已关闭")
 }
 
-// newHTTPHandler 组装 Relay 对外的 HTTP 入口:路由表 + Agent 的反向连接 + 内嵌 Web 控制台,最外面套 drainBound
-// (没读完请求体就应答的请求,net/http 替它读掉剩下那一段的那一步也要有读超时——见 drainBound)。
+// newHTTPHandler 组装 Relay 对外的 HTTP 入口:路由表 + Agent 的反向连接 + 内嵌 Web 控制台,最外面套 httpbody.BoundDrain
+// (没读完请求体就应答的请求,net/http 替它读掉剩下那一段的那一步也要有读超时)。
 // 测试里起 Relay 的服务器用它,与真机是同一种装配。
 func newHTTPHandler(relay *Relay) http.Handler {
 	mux := http.NewServeMux()
@@ -211,7 +212,7 @@ func newHTTPHandler(relay *Relay) http.Handler {
 	mux.HandleFunc("/agent", relay.handleAgentWS) // Agent 反向连接
 	// P2-S6 清理:移除 /console 死路由(原 handler 立即 Close,无用且增加攻击面)
 	relay.registerWebUI(mux) // N1:内嵌 Web 控制台
-	return drainBound{next: mux}
+	return httpbody.BoundDrain(mux, bodyIdleTimeout)
 }
 
 // gracefulShutdown 优雅停机流程(XL7 神级提升)。

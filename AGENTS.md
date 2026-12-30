@@ -65,7 +65,9 @@ SDK (Go client)                ├ bbolt 持久化                        ├ sc
 reins/
 ├── relay/              # 中继服务器(59 文件)
 │   ├── server.go       # Relay 主体 + serveAgent + xferSession + EventBus
-│   ├── router.go       # REST 路由(42 端点)
+│   ├── router.go       # REST 路由注册、任务和会话处理
+│   ├── transfer_http.go # 中继上传、下载及上传被拒后的限时限量读取
+│   ├── bodylimit.go    # 各类请求的大小上限、错误响应与审计
 │   ├── store.go        # bbolt TaskStore + TaskStore interface + CAS/ReapToPending
 │   ├── memstore.go     # 内存版 TaskStore(mock/测试/轻量部署)
 │   ├── batchdispatch.go # 批量任务分发(一对多/聚合/重试/进度跟踪)[round 8]
@@ -124,6 +126,7 @@ reins/
 ├── proto/              # 协议层(Envelope + 30 消息 + 二进制帧 + tunnel)
 ├── executors/          # 执行器(powershell/script/file/screenshot/browse/guiclick/power/monitor)
 │   └── rulesgate.go    # 项目规则门禁:.reins/rules.md 发现+指纹+Dispatch 校验 [v4.4.0]
+├── internal/httpbody/  # Relay 和 Agent 共用的请求体读取进度、空闲超时和未读请求体保护
 ├── internal/dagflow/   # DAG 编排调度核心(依赖图+并发上限+失败级联,纯逻辑零依赖) [v4.5.0]
 ├── console/            # Web 控制台(反向代理 + 内嵌前端)
 ├── deploy/             # 部署配置(Helm/OpenAPI/systemd)

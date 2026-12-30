@@ -13,7 +13,7 @@
 // 真机上对 6 个入口(JSON / LimitReader 读的三个 / 更新包上传)发请求头 + 一小段请求体然后停住,35 秒内没有应答、连接也没关。
 //
 // 还有一处不归处理函数管:没读请求体就应答的请求,net/http 写应答之前自己会把剩下的请求体读掉(最多 256 KiB),这一步同样没有超时
-// ——带着错的凭据、发一小段就停住的请求,连 401 都要等到客户端动。入口统一套 drainBound,给这一步同一个上限。
+// ——带着错的凭据、发一小段就停住的请求,连 401 都要等到客户端动。入口统一套 httpbody.BoundDrain,给这一步同一个上限。
 
 package main
 
@@ -26,7 +26,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"time"
+
+	"github.com/V-T-V/reins/internal/httpbody"
 )
 
 // 各入口的请求体上限(常量;要做成配置项留给所有者)。
@@ -47,55 +48,12 @@ const (
 )
 
 // bodyIdleTimeout 读请求体时两次读到数据之间最多等多久(常量;要做成配置项留给所有者)。测试里会调短。
-var bodyIdleTimeout = 30 * time.Second
-
-// idleBody 每次读之前把这条连接的读超时往后推 idle——所以这是「两次读到数据之间」的上限,不是整个请求体的上限:
-// 发得慢但一直在发的客户端不会被掐。连接不支持设读超时的时候(测试里的 ResponseRecorder)就不设。
-type idleBody struct {
-	rc   *http.ResponseController
-	body io.ReadCloser
-	idle time.Duration
-	off  bool
-}
-
-func (b *idleBody) Read(p []byte) (int, error) {
-	if !b.off {
-		if err := b.rc.SetReadDeadline(time.Now().Add(b.idle)); err != nil {
-			b.off = true
-		}
-	}
-	return b.body.Read(p)
-}
-
-func (b *idleBody) Close() error { return b.body.Close() }
+var bodyIdleTimeout = httpbody.DefaultIdleTimeout
 
 // withIdleTimeout 把请求体包一层「两次读到数据之间最多等 bodyIdleTimeout」(不换掉 req.Body):
 // 给 io.LimitReader 截着读的入口与流式落盘的入口用。
 func withIdleTimeout(w http.ResponseWriter, req *http.Request) io.Reader {
-	return &idleBody{rc: http.NewResponseController(w), body: req.Body, idle: bodyIdleTimeout}
-}
-
-// drainBound 处理函数没把请求体读完就应答(鉴权失败的 401 / 脚本不存在的 404 / Content-Length 就超了上限的 413……)时,
-// net/http 写应答之前会替它把剩下的请求体读掉——最多 256 KiB,为了下个请求还能用这条连接;剩下的超过 256 KiB 就不读了、直接应答。
-// 这一步没有超时:客户端发了一小段就停住,服务端就一直等在这里,应答写不出去。处理函数返回时请求体还没读完,就把这条连接的
-// 读超时设成 bodyIdleTimeout:到点读不到就算了——应答照写,连接关掉。
-//
-// 请求体读完了(或读出错)的时候不设:那时用不着;net/http 读完请求体之后转去后台等这条连接被客户端关掉(不带超时),再设会搅乱它。
-// 接管了的连接(websocket)也不设——连接已经交给处理函数的那一方了。
-type drainBound struct{ next http.Handler }
-
-func (d drainBound) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	probe := &uploadBodyProbe{ReadCloser: req.Body}
-	req.Body = probe
-	d.next.ServeHTTP(w, req)
-	if probe.eof || probe.stop || req.ContentLength == 0 {
-		return
-	}
-	// 零字节写:连接被接管了的话返回 http.ErrHijacked(标准库文档写明的查法),别的没有副作用
-	if _, err := w.Write(nil); errors.Is(err, http.ErrHijacked) {
-		return
-	}
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyIdleTimeout))
+	return httpbody.NewBody(w, req.Body, bodyIdleTimeout)
 }
 
 // bodyTimedOut 读请求体的错误是不是「等不到下一个字节」(空闲超时到了)。
@@ -116,7 +74,7 @@ func writeBodyTimeout(w http.ResponseWriter, what string) {
 //
 // what 写进日志 / 审计 / 应答里,说明是哪个入口(如 "/api/power")。
 func (r *Relay) readJSONLimited(w http.ResponseWriter, req *http.Request, v any, limit int64, what string) bool {
-	req.Body = http.MaxBytesReader(w, &idleBody{rc: http.NewResponseController(w), body: req.Body, idle: bodyIdleTimeout}, limit)
+	req.Body = http.MaxBytesReader(w, httpbody.NewBody(w, req.Body, bodyIdleTimeout), limit)
 	err := json.NewDecoder(req.Body).Decode(v)
 	if err == nil {
 		return true

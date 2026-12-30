@@ -213,7 +213,7 @@ func newXferHandler(s *xferDirectServer) http.Handler {
 	mux.HandleFunc("POST /xfer/begin", s.handleBegin)
 	mux.HandleFunc("POST /xfer/data", s.handleData)
 	mux.HandleFunc("POST /xfer/fetch", s.handleFetch)
-	return drainBound{next: mux}
+	return drainBound(mux)
 }
 
 // startXferDirect 启动直连监听(进程级,不随 WS 连接起伏)。
@@ -439,7 +439,7 @@ func (s *xferDirectServer) handleData(w http.ResponseWriter, r *http.Request) {
 	// 读 body 喂传输引擎(写文件 + 增量 hash + 终态);两次读到数据之间最多等 bodyIdleTimeout——
 	// 客户端把数据发一半停住的,按「数据流中断」处理(收到的部分留着续传),不再陪着等
 	// (修前这里没有任何读超时:过了 begin 的客户端可以一直占着处理协程、连接和传输会话;真机 35 秒没应答)。
-	r.Body = &idleBody{rc: http.NewResponseController(w), body: r.Body, idle: bodyIdleTimeout}
+	r.Body = withIdleTimeout(w, r)
 	buf := Get256K()
 	defer Put256K(buf)
 	for {
