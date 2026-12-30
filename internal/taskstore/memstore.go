@@ -38,6 +38,9 @@ func NewMemoryStore() *MemoryStore {
 func (s *MemoryStore) SaveTask(t StoredTask) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = time.Now().UnixMilli() // 与 Store 同口径:没带更新时间就填现在
+	}
 	cp := t
 	s.tasks[t.Request.TaskID] = &cp
 	return nil
@@ -77,8 +80,10 @@ func (s *MemoryStore) UpdateTaskStatus(taskID, newStatus string) error {
 		return fmt.Errorf("非法状态转换 %s→%s", t.Status, newStatus)
 	}
 	t.Status = newStatus
+	// 与 Store 同口径:没带过更新时间、或者这次是回退到 pending,就刷新成现在——回收 / 回退过的任务靠这个
+	// 才不会下一轮立刻又超时。(2026-12-30 修:此前这里清成 0。)
 	if t.UpdatedAt == 0 || newStatus == StatusPending {
-		t.UpdatedAt = 0 // caller sets
+		t.UpdatedAt = time.Now().UnixMilli()
 	}
 	return nil
 }
@@ -248,7 +253,25 @@ func (s *MemoryStore) ReapToPending(taskID string) error {
 		return fmt.Errorf("任务 %s 终态 %s,拒绝回退", taskID, t.Status)
 	}
 	t.Status = StatusPending
+	t.UpdatedAt = time.Now().UnixMilli() // 与 Store 同口径:刷新,下一轮不会立刻又回收(2026-12-30 修:此前不动)
 	return nil
+}
+
+// RollbackDispatch 与 Store 同语义:只把还在 dispatched 的退回 pending(次数不退、更新时间刷新),返回 true;
+// 其余状态不动、返回 false;不存在返回 error。
+func (s *MemoryStore) RollbackDispatch(taskID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return false, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	if t.Status != StatusDispatched {
+		return false, nil
+	}
+	t.Status = StatusPending
+	t.UpdatedAt = time.Now().UnixMilli()
+	return true, nil
 }
 
 // NackToPending 与 Store 同语义:非终态 → pending 并退回这次记的 Attempt;已是 pending 的不改。
