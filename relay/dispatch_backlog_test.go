@@ -725,13 +725,22 @@ func TestBacklogProbeRetriesExactlyOneTask(t *testing.T) {
 		submitBacklogTask(t, r, s, "probe-agent", id)
 	}
 	waitBacklog(t, "三个任务没有都被拒", 3*time.Second, func() bool { return countStatus(s, StatusPending) == 3 })
+	// 回到 pending 与「登记被拒、武装探测」是同一段处理里前后两步,要等后者:第三次连续被拒的退避是 4 秒。
+	// 不等的话,探测给的凭据会被还没跑完的那一段 poolFull 清掉(credits 归零),一次都补投不出去。
+	// ★这条用例此前在 -race 下偶发红(「之前 3 次、之后 3 次」——不是慢,是一次都没投出去);2026-12-31 在
+	// PR 2 顶点 d476b96 上同样(30 遍红 2 遍),与被测的改动无关。等退避也顺带让下面读 ft.armed 有了先后关系
+	// (after 是在表锁里调的)。
+	waitBacklog(t, "第三次被拒之后退避没有到 4 秒(被拒登记 / 探测还没武装完)", 3*time.Second, func() bool { return lcBackoff(r, "probe-agent") == 4*time.Second })
 	if len(ft.armed) == 0 {
 		t.Fatal("被拒之后应武装探测")
 	}
 	before := a.received("t1") + a.received("t2") + a.received("t3")
 	ft.fireLast()
+	// 探测的那一次补投:等到它到了再数(received 自己有锁),之后留一段时间看有没有多投的
+	received := func() int { return a.received("t1") + a.received("t2") + a.received("t3") }
+	waitBacklog(t, "探测之后没有补投", 3*time.Second, func() bool { return received()-before >= 1 })
 	time.Sleep(300 * time.Millisecond)
-	after := a.received("t1") + a.received("t2") + a.received("t3")
+	after := received()
 	if after-before != 1 {
 		t.Fatalf("探测一次应恰好补投一个任务(之前共 %d 次,之后 %d 次)", before, after)
 	}
