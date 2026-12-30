@@ -47,6 +47,19 @@ type TaskStore interface {
 	// 什么都不改、返回 false;不存在返回 error。
 	// 两个实现(bbolt / 内存)都必须实现——投递回退不允许只修一份。
 	RollbackDispatch(taskID string) (bool, error)
+	// RecordResult Agent 回结果的原子提交:一个写事务里「落结果 + 改状态」。任务不在终态:落结果、转 status
+	// (completed / failed),Changed=true。已在终态:结果只在它还没有结果时落(取消之后 Agent 才回来的输出留得住),
+	// 已有的不覆盖,状态不动,Changed=false。不存在 / status 不是终态返回 error。
+	// 两个实现(bbolt / 内存)都必须实现——结果提交不允许只修一份(修前 Relay 分两步调 SaveResult + UpdateTaskStatus:
+	// 第二个结果覆盖第一个,两步之间出错时对外效果也照发)。
+	RecordResult(taskID string, r proto.TaskResult, status string) (ResultCommit, error)
+	// CancelTask 原子取消:不在终态的(pending / dispatched / acknowledged)→ cancelled,返回转换前的状态与 true;
+	// 已在终态的不动、返回它的状态与 false;不存在返回 error。两个实现都必须实现。
+	CancelTask(taskID string) (string, bool, error)
+	// MarkAcknowledged 原子认领:→ acknowledged,返回转换前的状态与 true;已是 acknowledged 的不动(false);
+	// 终态返回 error。转换前的状态可能是 pending(帧其实到了、投递却被回退了)——调用方据此把在途补回来。
+	// 两个实现都必须实现。
+	MarkAcknowledged(taskID string) (string, bool, error)
 	// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改。
 	// SaveTask 是无条件覆盖——「先 GetTask 再 SaveTask」两步之间没有互斥,并发的同 ID 提交会全部过查重、
 	// 互相覆盖(2026-12-22 实测:同一个 task_id 并发提交 8 次,8 个都回 202)。凡是「新建」语义的入口都走它。
