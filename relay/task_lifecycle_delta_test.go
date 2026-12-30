@@ -158,12 +158,17 @@ var lcWantTransitions = []string{
 	"la-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3 saved=false",
 	"la-rollback: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=2 saved=false",
 	"la-ack: changed=true pending→acknowledged attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3 saved=false",
+	// lp-ra:回收之后迟到的 ACK——ACK 处理手里是回收之前读到的记录(还是 dispatched),在途按写事务报出来的「pending」补回来
+	"ra-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=3 saved=false",
+	"ra-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=4 saved=false",
+	"ra-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=3 saved=false",
+	"ra-late-ack: changed=true pending→acknowledged attempt=1 delta=+1 tenant=\"acme\" err=- inflight=4 saved=false",
 	// lp-lc:取消之后才到的结果——状态不动(不算这次转换),输出留得住;第二个结果不覆盖
-	"lc-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=3 saved=false",
-	"lc-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=4 saved=false",
-	"lc-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=3 saved=false",
-	"lc-late-result: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=3 saved=true",
-	"lc-late-result-again: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=3 saved=false",
+	"lc-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	"lc-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=5 saved=false",
+	"lc-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=4 saved=false",
+	"lc-late-result: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=true",
+	"lc-late-result-again: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
@@ -289,6 +294,16 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	acquire("la-acquire", "lp-la")
 	step("la-rollback", lc.RollbackDispatch(sub("lp-la").Request), nil)
 	ack("la-ack", "lp-la")
+
+	// lp-ra:回收之后迟到的 ACK(ACK 处理手里是回收之前读到的记录)
+	tr, err = lc.Create(sub("lp-ra"))
+	step("ra-create", tr, err)
+	acquire("ra-acquire", "lp-ra")
+	stale := *lcGet(t, r, "lp-ra") // 回收之前读到的:还是 dispatched
+	tr, err = lc.Reap(stale)
+	step("ra-reap", tr, err)
+	tr, err = lc.Acknowledge(agent, &stale)
+	step("ra-late-ack", tr, err)
 
 	// lp-lc:取消之后才到的结果
 	tr, err = lc.Create(sub("lp-lc"))
