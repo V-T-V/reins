@@ -42,6 +42,9 @@ jobs:
         # job 用 -o 生成。
         run: go build -ldflags "-X main.version=ci" ./...
 
+      - name: Build all components with browser support
+        run: go build -tags browse -ldflags "-X main.version=ci" ./...
+
       - name: Vet
         run: go vet ./...
 
