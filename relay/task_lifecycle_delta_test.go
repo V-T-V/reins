@@ -304,6 +304,52 @@ func TestRestartRecoveryPutsUnacknowledgedTasksBackAndLeavesTheRest(t *testing.T
 	})
 }
 
+// TestReapingWithAStaleSnapshotDoesNotCountTheTaskAsInFlight reaper 拿的是列任务时的快照。列完之后任务被拒收
+// 退回了 pending,回收对它照样「成功」(只刷新时间)——在途不能跟着再减一次:另一条还在途的任务会被算少。
+//
+// 修前(2026-12-30)Reap 不看任务当下的状态,回退成功就 −1。
+func TestReapingWithAStaleSnapshotDoesNotCountTheTaskAsInFlight(t *testing.T) {
+	eachLifecycleStore(t, func(t *testing.T, r *Relay, name string) {
+		lc := r.lifecycle()
+		refused, other := lcCreate(t, r, "lp-stale-a"), lcCreate(t, r, "lp-stale-b")
+		for _, task := range []proto.TaskRequest{refused, other} {
+			tr, err := lc.AcquireDispatch(lcGet(t, r, task.TaskID), task)
+			if err != nil || !tr.Changed {
+				t.Fatalf("%s: 占坑 %s: changed=%v err=%v", name, task.TaskID, tr.Changed, err)
+			}
+			r.applyInFlight(tr)
+		}
+		if got := r.agents.InFlight(lcTableAgent); got != 2 {
+			t.Fatalf("%s: 两条都下发之后在途应为 2,实际 %d", name, got)
+		}
+
+		listed := *lcGet(t, r, refused.TaskID)                          // reaper 列任务时:两条都在途
+		tr, err := lc.Reject(lcTableAgent, lcGet(t, r, refused.TaskID)) // 列完之后、动手之前:一条被拒收
+		if err != nil || !tr.Changed {
+			t.Fatalf("%s: 拒收 %s: changed=%v err=%v", name, refused.TaskID, tr.Changed, err)
+		}
+		r.applyInFlight(tr)
+		if got := r.agents.InFlight(lcTableAgent); got != 1 {
+			t.Fatalf("%s: 拒收之后在途应为 1,实际 %d", name, got)
+		}
+
+		tr, err = lc.Reap(listed) // reaper 拿旧快照回收
+		if err != nil {
+			t.Fatalf("%s: 回收: %v", name, err)
+		}
+		if tr.InFlightDelta != 0 {
+			t.Errorf("%s: 任务已经不在途,回收不该再减在途:InFlightDelta=%+d", name, tr.InFlightDelta)
+		}
+		r.applyInFlight(tr)
+		if got := r.agents.InFlight(lcTableAgent); got != 1 {
+			t.Errorf("%s: 另一条还在途,在途应仍为 1,实际 %d", name, got)
+		}
+		if got := lcStoredInFlight(t, r); got != 1 {
+			t.Errorf("%s: 存储里在途的任务应只有 1 条,实际 %d", name, got)
+		}
+	})
+}
+
 // TestWithoutAStoreTheLifecycleChangesNothing 没开持久化:创建不落盘、其余转换都是空操作(Changed=false、在途不动),
 // 只有占坑照旧放行(Changed=true,但不计次数不计在途)。
 func TestWithoutAStoreTheLifecycleChangesNothing(t *testing.T) {

@@ -217,7 +217,10 @@ func (l taskLifecycle) Reap(listed StoredTask) (Transition, error) {
 	if err := l.r.store.ReapToPending(id); err != nil {
 		return tr, err
 	}
-	tr.To, tr.Changed, tr.InFlightDelta = StatusPending, true, -1
+	tr.To, tr.Changed = StatusPending, true
+	if inFlightStatus(tr.From) {
+		tr.InFlightDelta = -1
+	}
 	return tr, nil
 }
 
