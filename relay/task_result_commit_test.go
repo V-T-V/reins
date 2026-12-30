@@ -84,16 +84,22 @@ func rcDrain(events <-chan Event) []Event {
 
 // rcHasEvent 控制台事件里有没有这一帧(类型 + 结果里的任务号)。
 func rcHasEvent(events []Event, kind, taskID string) bool {
+	return rcCountEvent(events, kind, taskID) > 0
+}
+
+// rcCountEvent 控制台事件里这一帧(类型 + 结果里的任务号)有几条。
+func rcCountEvent(events []Event, kind, taskID string) int {
+	n := 0
 	for _, ev := range events {
 		if ev.Kind != kind {
 			continue
 		}
 		var res proto.TaskResult
 		if err := json.Unmarshal(ev.Payload, &res); err == nil && res.TaskID == taskID {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // rcSendResult 以 Agent 的身份回一条结果。
@@ -144,6 +150,8 @@ func TestASecondFailedResultDoesNotNotifyAgain(t *testing.T) {
 func TestASecondResultDoesNotOverwriteTheFirst(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	a := lcOnline(t, srv, r, "rc-twice", func(string) {})
+	events, unsub := rcSubscribe(t, r)
+	defer unsub()
 	before := lcMetric("tasks_completed")
 	submitBacklogTask(t, r, s, "rc-twice", "rc-done-twice")
 
@@ -157,6 +165,9 @@ func TestASecondResultDoesNotOverwriteTheFirst(t *testing.T) {
 	}
 	if got := lcMetric("tasks_completed") - before; got != 1 {
 		t.Errorf("第二个结果不该再记一次完成:应 +1,实际 +%d", got)
+	}
+	if n := rcCountEvent(rcDrain(events), proto.TypeTaskResult, "rc-done-twice"); n != 1 {
+		t.Errorf("没存下来的第二个结果不该再给控制台播一次:应只有 1 条 task_result,实际 %d 条", n)
 	}
 }
 
