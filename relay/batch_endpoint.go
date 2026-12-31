@@ -241,10 +241,9 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 // 记录——租户在自己的任务列表里查不到,也不受投递中央闸约束,审计里也无主。
 func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto.TaskRequest, tenant, submitted string) (string, error) {
 	_ = ctx
-	now := time.Now().UnixMilli()
 	if r.store != nil {
-		// 新建:每次尝试的 ID 都不同(带尝试序号);ID 已存在时不覆盖
-		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: submitted, Tenant: tenant}); err != nil {
+		// 新建:每次尝试的 ID 都不同(带尝试序号);ID 已存在时不覆盖。创建规则只有一份(生命周期模块的 Create)
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: tenant, Operator: submitted, Source: "batch"}); err != nil {
 			return "", fmt.Errorf("任务落盘失败: %w", err)
 		}
 	}

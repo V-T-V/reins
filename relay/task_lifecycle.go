@@ -29,10 +29,13 @@ package main
 // 分清「在路上」与「终态」)、写失败回退时(分清「没有记录」与「没轮到回退」)、回收时(reaper 手里是列任务时的
 // 快照,在途只按它当下的状态减)。
 //
-// 范围(如实):投递 / 回退 / ACK / 拒收 / 回收 / 结果 / 取消 / 启动恢复 / Relay 自己判失败的两处都从这里走;
-// 「建记录」目前只有单发与同步批量两个入口从 Create 走,其余会产生任务的入口(异步批量 / power / DAG / cron /
-// 脚本库 / 流式 / 自更新)还是直接调 store.CreateTask,DAG 投递失败时也还是直接改 failed——它们在 PR 6 接入。
-// 不经持久化的调用方在帧写出去之后补记录(task_delivery.go 的 SaveTask)也还在外面。
+// 范围:投递 / 回退 / ACK / 拒收 / 回收 / 结果 / 取消 / 启动恢复 / Relay 自己判失败的两处、以及建记录,都从这里走。
+// 所有会产生任务的入口(POST /api/tasks / 流式 / 同步与异步批量 / power / DAG / cron / 脚本库 / 自更新)把请求、
+// 租户、提交者、入口装进 Submission 交给 Create,创建规则只有 createTaskRecord 一份;DAG 投不出去的任务经 FailPending
+// 落成结果(2026-12-31 Relay 架构优化 PR 6)。开着持久化时,Relay 里会写任务记录的只有这个文件——调度器自己拿着
+// 存储,建的也是 createTaskRecord 那一份。
+// 「投递时存储里没有记录」的调用方没有了:开了持久化,Deliver 先拒(task_delivery.go);没开持久化的 Relay 不经过存储。
+// 占坑 / 回退里为「手里没有记录」留的两个分支,生产代码已经到不了,留给清理。
 
 import (
 	"errors"
@@ -111,28 +114,40 @@ func (l taskLifecycle) current(taskID string) *StoredTask {
 
 // Create 新建任务记录:pending、0 次、创建 / 更新时间为现在。同 ID 已存在返回 taskstore.ErrTaskExists、什么都不改。
 // 没开持久化:不落盘,回 Changed=false、err=nil——要不要如实拒绝由调用方定。
+//
+// 所有会产生任务的入口(POST /api/tasks / 流式 / 批量 / DAG / power / cron / 脚本库 / 自更新)都从这里建记录,
+// 创建规则只有 createTaskRecord 这一份(2026-12-31 Relay 架构优化 PR 6;接线守卫:task_producer_wiring_test.go)。
 func (l taskLifecycle) Create(sub Submission) (Transition, error) {
 	tr := Transition{TaskID: sub.Request.TaskID, AgentID: sub.Request.AgentID, Tenant: sub.Tenant, To: StatusPending}
 	if l.r.store == nil {
 		return tr, nil
 	}
+	changed, err := createTaskRecord(l.r.store, sub)
+	tr.Changed = changed
+	return tr, err
+}
+
+// createTaskRecord 创建规则的唯一一份:往存储里建一条 pending、0 次、时间戳为现在的记录,带上提交者与租户;
+// 同 ID 已存在返回 taskstore.ErrTaskExists、什么都不改。调度器自己拿着存储、不经 Relay,也调它。
+func createTaskRecord(st TaskStore, sub Submission) (bool, error) {
 	now := time.Now().UnixMilli()
-	if err := l.r.store.CreateTask(StoredTask{
+	if err := st.CreateTask(StoredTask{
 		Request: sub.Request, Status: StatusPending, CreatedAt: now, UpdatedAt: now,
 		Submitted: sub.Operator, Tenant: sub.Tenant,
 	}); err != nil {
-		return tr, err
+		return false, err
 	}
-	tr.Changed = true
-	return tr, nil
+	return true, nil
 }
 
 // AcquireDispatch 投递前占坑:pending → dispatched、次数 +1、在途 +1(在途要在帧写出去之前加:
 // Agent 拒收 / 回结果可以快到赶在写帧的收尾之前,先减后加的话减的那一下被钳在 0)。
 //
-// cur 是调用方投递前检查(租户闸 / 大小 / 次数)时读到的记录;没有记录(不经持久化的调用方)传 nil。
+// cur 是调用方投递前检查(租户闸 / 大小 / 次数)时读到的记录。开着持久化时 Deliver 先拒「不在存储里」的任务(2026-12-31 PR 6),
+// 所以带存储走到这里的 cur 一定有记录;传 nil 只剩测试与没开持久化两条路。
 //
-//   - 占到了:Changed、To=dispatched、InFlightDelta=+1。存储里没有这条记录也算占到:记录是帧写出去之后才补的;
+//   - 占到了:Changed、To=dispatched、InFlightDelta=+1。存储里没有这条记录(传 nil)也算占到:没有记录可写,只记在途——
+//     这一条原是给「帧写出去之后补记录」的调用方留的,生产代码已到不了;
 //   - 已在路上(dispatched / acknowledged):别的路径抢先投了,Changed=false,回 errTaskAlreadyDispatched——
 //     调用方当作投递成功(报错的话 POST /api/tasks 会回 502,任务其实在跑);
 //   - 终态:Changed=false,带存储的错误;
@@ -153,7 +168,7 @@ func (l taskLifecycle) AcquireDispatch(cur *StoredTask, task proto.TaskRequest) 
 	}
 	tr.To, tr.Changed, tr.InFlightDelta = StatusDispatched, true, 1
 	if cur != nil {
-		tr.Attempt++ // 占坑记的一次;没有记录的调用方,次数是帧写出去之后补记录时才记
+		tr.Attempt++ // 占坑记的一次;没有记录的调用方(传 nil)没有次数可记
 	}
 	return tr, nil
 }
@@ -170,7 +185,8 @@ func (l taskLifecycle) RollbackDispatch(task proto.TaskRequest) Transition {
 	cur := l.current(task.TaskID)
 	tr = snapshot(cur, task.TaskID, task.AgentID)
 	if cur == nil {
-		// 没有记录(不经持久化的调用方):占坑时只记了在途——把它减回去
+		// 手里没有记录:占坑时只记了在途——把它减回去。原是给「帧写出去之后补记录」的调用方留的,
+		// 2026-12-31 PR 6 起 Deliver 先拒不在存储里的任务,生产代码到不了这里
 		tr.To, tr.Changed, tr.InFlightDelta = StatusPending, true, -1
 		return tr
 	}

@@ -542,8 +542,8 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 		Timeout: 120, // 给 base64 解码 + 写文件留时间
 	}
 	if r.store != nil {
-		now := time.Now().UnixMilli()
-		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+		// 创建规则只有一份(生命周期模块的 Create)
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "update"}); err != nil {
 			log.Printf("[update] 更新任务 %s 落盘失败: %v", taskID, err)
 			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
 			return

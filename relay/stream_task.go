@@ -116,14 +116,8 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			writeJSON(w, http.StatusServiceUnavailable, errMap(fmt.Errorf("agent 离线,且持久化未启用,无法缓存任务")))
 			return
 		}
-		now := time.Now().UnixMilli()
-		queued := StoredTask{
-			Request: task, Status: StatusPending, Attempt: 0,
-			CreatedAt: now, UpdatedAt: now,
-			Submitted: id.auditLabel(),
-			Tenant:    id.Tenant,
-		}
-		if err := r.store.CreateTask(queued); err != nil { // 新建不覆盖:与 POST /api/tasks 同
+		// 新建走生命周期模块的 Create(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "stream"}); err != nil {
 			if errors.Is(err, taskstore.ErrTaskExists) {
 				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
 				return
@@ -160,16 +154,16 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if r.store != nil {
-		now := time.Now().UnixMilli()
-		// 新建走 CreateTask(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来
-		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
-			if errors.Is(err, taskstore.ErrTaskExists) {
-				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
-				return
-			}
-			log.Printf("[task] 持久化失败(继续投递): %v", err)
+	// 新建走生命周期模块的 Create(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来。
+	// 落盘失败就不投(2026-12-31 PR 6;修前记一行日志「继续投递」):没有记录的任务收不到结果——这条流会挂到超时
+	if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "stream"}); err != nil {
+		if errors.Is(err, taskstore.ErrTaskExists) {
+			writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
+			return
 		}
+		log.Printf("[task] 任务 %s 落盘失败,不投: %v", task.TaskID, err)
+		writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
+		return
 	}
 	metrics.Inc("submitted")
 	if r.audit != nil {

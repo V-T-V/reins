@@ -147,14 +147,19 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）。新建走生命周期模块的 Create——同 ID 不覆盖
-	// (见上面离线分支的说明)。
+	// (见上面离线分支的说明)。落盘失败就不投(2026-12-31 Relay 架构优化 PR 6;修前记一行日志「继续投递」):
+	// 开了持久化却没有记录的任务发出去,Agent 照常执行,结果帧却过不了归属校验——被当成别家任务的结果丢弃;
+	// 帧写出去之后「补记录」存回去的那条不带租户、不带提交者,成了无主记录,不过投递中央闸。
+	// 批量 / DAG / power / cron / 脚本库 / 自更新本来就是落盘失败就不投。
 	if r.store != nil {
 		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "single"}); err != nil {
 			if errors.Is(err, taskstore.ErrTaskExists) {
 				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
 				return
 			}
-			log.Printf("[task] 持久化失败(继续投递): %v", err)
+			log.Printf("[task] 任务 %s 落盘失败,不投: %v", task.TaskID, err)
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
+			return
 		}
 	}
 

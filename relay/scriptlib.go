@@ -34,7 +34,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -530,8 +529,8 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 		Payload: payload, Timeout: body.Timeout,
 	}
 	if r.store != nil {
-		now := time.Now().UnixMilli()
-		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+		// 创建规则只有一份(生命周期模块的 Create)
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "script"}); err != nil {
 			log.Printf("[task] 脚本库运行 %s 落盘失败: %v", taskID, err)
 			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
 			return

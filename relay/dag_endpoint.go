@@ -297,10 +297,9 @@ func (r *Relay) executeDAGNode(ctx context.Context, td *trackedDAG, sn *dagSubmi
 	for _, aid := range st.Targets {
 		taskID := fmt.Sprintf("dag-%s-%s-%s-%s", td.id, sn.ID, aid, randSuffix(4))
 		task := proto.TaskRequest{TaskID: taskID, Type: sn.Type, AgentID: aid, Payload: sn.Payload, Timeout: sn.Timeout}
-		now := time.Now().UnixMilli()
 		if r.store != nil {
-			// 新建:ID 已存在时不覆盖;落盘失败就不投(此前错误被丢掉,投出去的任务可能没有记录)
-			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: td.owner, Tenant: td.tenant}); err != nil {
+			// 新建:ID 已存在时不覆盖;落盘失败就不投(此前错误被丢掉,投出去的任务可能没有记录)。创建规则只有一份(生命周期模块的 Create)
+			if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: td.tenant, Operator: td.owner, Source: "dag"}); err != nil {
 				log.Printf("[dag] %s/%s 的任务 %s 落盘失败: %v", td.id, sn.ID, taskID, err)
 				failed = append(failed, fmt.Sprintf("%s: 任务落盘失败: %v", aid, err))
 				continue
@@ -308,17 +307,13 @@ func (r *Relay) executeDAGNode(ctx context.Context, td *trackedDAG, sn *dagSubmi
 		}
 		conn := r.agents.Conn(aid)
 		if conn == nil {
-			if r.store != nil {
-				_ = r.store.UpdateTaskStatus(taskID, StatusFailed)
-			}
+			r.failUndeliveredDagTask(task, "agent 离线")
 			failed = append(failed, fmt.Sprintf("%s: agent 离线", aid))
 			continue
 		}
 		metrics.Inc("submitted")
 		if _, err := r.dispatcher().Deliver(conn, task); err != nil {
-			if r.store != nil {
-				_ = r.store.UpdateTaskStatus(taskID, StatusFailed)
-			}
+			r.failUndeliveredDagTask(task, err.Error())
 			failed = append(failed, fmt.Sprintf("%s: %v", aid, err))
 			continue
 		}
@@ -473,4 +468,17 @@ func (r *Relay) gcDAGs() {
 		}
 		return true
 	})
+}
+
+// failUndeliveredDagTask 编排的一个目标没投出去(Agent 离线 / 投递报错):记录才建好、还在排队中——经生命周期模块判失败,
+// 把原因落成结果(2026-12-31 Relay 架构优化 PR 6;修前直接改状态、不留原因)。不记指标,与修前一样。
+// 别的路径抢先把它投出去 / 已终态的(没判成)不动。
+func (r *Relay) failUndeliveredDagTask(task proto.TaskRequest, reason string) {
+	if r.store == nil {
+		return
+	}
+	cur, _ := r.store.GetTask(task.TaskID) // 存储里已经没有这条记录时,FailPending 自己是空操作
+	if _, err := r.lifecycle().FailPending(cur, proto.TaskResult{TaskID: task.TaskID, Success: false, Error: reason}); err != nil {
+		log.Printf("[dag] 任务 %s 没投出去,转 failed 也没写成: %v", task.TaskID, err)
+	}
 }
