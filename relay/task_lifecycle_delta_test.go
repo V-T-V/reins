@@ -177,6 +177,11 @@ var lcWantTransitions = []string{
 	"fs-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
 	"fs-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=5 saved=false",
 	"fs-fail-stale: changed=false dispatched→dispatched attempt=0 delta=+0 tenant=\"acme\" err=- inflight=5 saved=false",
+	// lp-ft:反过来的过时——手里是投递之后的记录(在跑),reaper 已经把它回收回排队中;真判成了,「转换前」同样按写事务报出来的说
+	"ft-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=5 saved=false",
+	"ft-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=6 saved=false",
+	"ft-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=5 saved=false",
+	"ft-fail-stale: changed=true pending→failed attempt=1 delta=+0 tenant=\"acme\" err=- inflight=5 saved=true",
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
@@ -345,6 +350,19 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step("fs-fail-stale", tr, err)
 	if res, _ := r.store.GetResult("lp-fs"); res != nil {
 		t.Errorf("在路上的任务不该被过时的读数判成失败、落结果:实际 %+v", res)
+	}
+	// lp-ft:反过来过时——手里是投递之后的记录(在 Agent 上跑着),reaper 已经把它回收回排队中;真判成了,
+	// 「转换前」是写事务报出来的排队中,不是手里那张过时的 dispatched
+	tr, err = lc.Create(sub("lp-ft"))
+	step("ft-create", tr, err)
+	acquire("ft-acquire", "lp-ft")
+	ftStale := *lcGet(t, r, "lp-ft") // 投递之后读到的:dispatched、1 次
+	tr, err = lc.Reap(*lcGet(t, r, "lp-ft"))
+	step("ft-reap", tr, err)
+	tr, err = lc.FailPending(&ftStale, proto.TaskResult{TaskID: "lp-ft", Success: false})
+	step("ft-fail-stale", tr, err)
+	if res, _ := r.store.GetResult("lp-ft"); res == nil {
+		t.Errorf("回收回排队中的任务该被判成失败、落结果,结果没落")
 	}
 	return lines
 }
