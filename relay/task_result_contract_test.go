@@ -40,6 +40,7 @@ type rcSeen struct {
 	nacked       int64
 	auditResult  int    // 审计 task_result 的条数(这个任务)
 	auditDetail  string // task_result 审计的说明(多条时接起来)
+	auditTenant  string // task_result 记在哪个租户名下
 	auditReject  int    // 审计 task_frame_rejected 的条数(这个任务)
 	rejectTenant string // task_frame_rejected 记在哪个租户名下
 	webhooks     int    // 失败告警 webhook 的条数
@@ -49,13 +50,21 @@ type rcSeen struct {
 }
 
 func (x rcSeen) line() string {
-	return fmt.Sprintf("状态=%s/%d 结果=%t 完成+%d 失败+%d 认领+%d 拒收+%d 审计:结果 %d 丢弃 %d〔租户 %q〕 webhook %d 广播 %d 在途 %d 被拒=%t",
-		x.status, x.attempt, x.saved, x.completed, x.failed, x.acked, x.nacked, x.auditResult, x.auditReject, x.rejectTenant, x.webhooks, x.broadcast, x.inFlight, x.refused)
+	return fmt.Sprintf("状态=%s/%d 结果=%t 完成+%d 失败+%d 认领+%d 拒收+%d 审计:结果 %d〔租户 %q〕丢弃 %d〔租户 %q〕 webhook %d 广播 %d 在途 %d 被拒=%t",
+		x.status, x.attempt, x.saved, x.completed, x.failed, x.acked, x.nacked,
+		x.auditResult, x.auditTenant, x.auditReject, x.rejectTenant, x.webhooks, x.broadcast, x.inFlight, x.refused)
 }
 
-// same 期望里写了的项都要对上(审计说明只按「要有这句」查)。
+// same 期望里写了的项都要对上(审计说明只按「要有这句」查;两个租户是期望里写了才比)。
 func (x rcSeen) same(w rcSeen) bool {
 	x.auditDetail, w.auditDetail = "", ""
+	if w.auditTenant == "" {
+		x.auditTenant = ""
+	}
+	if w.rejectTenant == "" {
+		x.rejectTenant = ""
+	}
+	x.auditTenant, w.auditTenant = "", ""
 	x.rejectTenant, w.rejectTenant = "", ""
 	return x == w
 }
@@ -208,6 +217,7 @@ func rcLook(r *Relay, owner, id, kind string, before rcMetrics, entries []auditR
 		case e.Event == "task_result" && e.TaskID == id:
 			x.auditResult++
 			x.auditDetail += e.Detail + " | "
+			x.auditTenant = e.Tenant
 		case e.Event == "task_frame_rejected" && e.TaskID == id:
 			x.auditReject++
 			x.rejectTenant = e.Tenant
@@ -229,20 +239,22 @@ func TestResultContract(t *testing.T) {
 	rows := []rcRow{
 		// —— task_result ——
 		{name: "成功的结果", scene: rcDispatched, frame: proto.TypeTaskResult, success: true,
-			want: and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.completed, x.auditResult, x.broadcast = 1, 1, 1 })},
+			want: and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.completed, x.auditResult, x.broadcast, x.auditTenant = 1, 1, 1, rcTenant })},
 		{name: "失败的结果:记失败、告警一次", scene: rcDispatched, frame: proto.TypeTaskResult,
-			want: and(want(StatusFailed, 1, true), func(x *rcSeen) { x.failed, x.auditResult, x.webhooks, x.broadcast = 1, 1, 1, 1 })},
+			want: and(want(StatusFailed, 1, true), func(x *rcSeen) {
+				x.failed, x.auditResult, x.webhooks, x.broadcast, x.auditTenant = 1, 1, 1, 1, rcTenant
+			})},
 		{name: "取消之后才到的结果:状态不动,结果留下并照常给控制台看", scene: rcCancelled, frame: proto.TypeTaskResult, success: true,
-			want:     and(want(StatusCancelled, 1, true), func(x *rcSeen) { x.auditResult, x.broadcast = 1, 1 }),
+			want:     and(want(StatusCancelled, 1, true), func(x *rcSeen) { x.auditResult, x.broadcast, x.auditTenant = 1, 1, rcTenant }),
 			auditHas: "不改状态"},
 		{name: "完成之后的第二个结果:不覆盖、不再广播、不再告警", scene: rcCompleted, frame: proto.TypeTaskResult,
-			want:     and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.auditResult = 1 }),
+			want:     and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.auditResult, x.auditTenant = 1, rcTenant }),
 			auditHas: "没有覆盖已存的"},
 		{name: "结果写不进存储:什么都不算,任务留在原状态等回收重投", scene: rcDispatched, frame: proto.TypeTaskResult, success: true, failSave: true,
-			want:     and(want(StatusDispatched, 1, false), func(x *rcSeen) { x.auditResult, x.inFlight = 1, 1 }),
+			want:     and(want(StatusDispatched, 1, false), func(x *rcSeen) { x.auditResult, x.inFlight, x.auditTenant = 1, 1, rcTenant }),
 			auditHas: "没写进存储"},
 		{name: "回收回排队中之后迟到的结果:照常记成终态,在途不动", scene: rcReaped, frame: proto.TypeTaskResult, success: true,
-			want: and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.completed, x.auditResult, x.broadcast = 1, 1, 1 })},
+			want: and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.completed, x.auditResult, x.broadcast, x.auditTenant = 1, 1, 1, rcTenant })},
 		{name: "别的 Agent 的任务的结果:丢弃,审计记到受害任务的租户名下", scene: rcDispatched, owner: rcOther, from: rcOwner, frame: proto.TypeTaskResult, success: true,
 			want: and(want(StatusDispatched, 1, false), func(x *rcSeen) { x.auditReject, x.rejectTenant, x.inFlight = 1, rcTenant, 1 })},
 		{name: "存储里没有的任务的结果:同样丢弃", scene: rcMissing, frame: proto.TypeTaskResult, success: true,
