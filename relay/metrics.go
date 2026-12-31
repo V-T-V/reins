@@ -103,7 +103,9 @@ func (m *Metrics) IncXfer(field string, n int64) {
 	}
 }
 
-// Snapshot 返回指标快照。
+// Snapshot 返回指标快照。两个端点(/api/metrics 的 JSON、/metrics 的 Prometheus 文本)都从这里取数:
+// Inc 能加的每一个计数器都要在这里有一项——漏了的那项 JSON 里没有、Prometheus 那条恒为 0
+// (2026-12-31 Relay 架构优化 PR 5:tasks_acked / tasks_nacked 从 D7 起就漏着;TestEveryCounterIsInTheSnapshot 守着)。
 func (m *Metrics) Snapshot() map[string]any {
 	return map[string]any{
 		"agents_online":          atomic.LoadInt64(&m.AgentsOnline),
@@ -113,6 +115,8 @@ func (m *Metrics) Snapshot() map[string]any {
 		"tasks_failed":           atomic.LoadInt64(&m.TasksFailed),
 		"tasks_blocked":          atomic.LoadInt64(&m.TasksBlocked),
 		"tasks_cancelled":        atomic.LoadInt64(&m.TasksCancelled),
+		"tasks_acked":            atomic.LoadInt64(&m.TasksAcked),
+		"tasks_nacked":           atomic.LoadInt64(&m.TasksNacked),
 		"tasks_reaped":           atomic.LoadInt64(&m.TasksReaped),
 		"events_dropped":         atomic.LoadInt64(&m.EventsDropped),
 		"audit_dropped":          atomic.LoadInt64(&m.AuditDropped),

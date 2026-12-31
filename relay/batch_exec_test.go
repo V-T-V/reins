@@ -19,7 +19,7 @@ import (
 // 在下发完的那一刻就 finished(真机:Start-Sleep 2; exit 3 → 批次报成功 1 / 失败 0)。
 
 // newExecRelay 真 Relay + 路由 + 若干带 tag env=prod 的假 Agent(conn 非空;dispatchWrite 接缝让「把任务帧写进 WS」
-// 恒成功):投递一定成功,任务的执行结果由用例经 onTaskResult 送回来。
+// 恒成功):投递一定成功,任务的执行结果由用例经 results().OnResult 送回来。
 func newExecRelay(t *testing.T, agentIDs ...string) (*Relay, *httptest.Server) {
 	t.Helper()
 	relay := NewRelay(Config{Token: "t"})
@@ -109,7 +109,7 @@ func numOf(snap map[string]any, key string) float64 {
 	return v
 }
 
-// deliverResult Agent 把一条任务的结局送回 Relay(走真实的 onTaskResult)。
+// deliverResult Agent 把一条任务的结局送回 Relay(走真实的 results().OnResult)。
 func deliverResult(relay *Relay, agentID, taskID string, success bool, exitCode int) {
 	res := proto.TaskResult{TaskID: taskID, Success: success, ExitCode: exitCode}
 	if !success {
@@ -119,7 +119,7 @@ func deliverResult(relay *Relay, agentID, taskID string, success bool, exitCode 
 	if err != nil {
 		return
 	}
-	relay.onTaskResult(agentID, &env)
+	relay.results().OnResult(agentID, &env)
 }
 
 // waitBatchDelivered 等到 n 个目标都已把任务帧交给 Agent(executing n),返回那一眼快照——到这时每个目标的任务 ID 才登记上。

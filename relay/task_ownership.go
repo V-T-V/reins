@@ -1,44 +1,45 @@
 package main
 
-// 回流帧的归属校验:task_result / task_ack / task_nack / task_progress 里的 task_id 是不是本连接注册的
-// Agent 的任务;不是的丢弃并审计 task_frame_rejected。
+// 回流帧的归属校验(结果处理模块私有,2026-12-31 Relay 架构优化 PR 5):task_result / task_ack / task_nack / task_progress
+// 里的 task_id 是不是本连接注册的 Agent 的任务;不是的丢弃并审计 task_frame_rejected。
+// 帧只能经模块的入口(taskResultHandler 的 OnResult / OnAck / OnNack / OnProgress)进来,别处不自己判归属。
 
 import (
 	"log"
 )
 
-// taskBelongsTo 回流帧(task_result / ack / nack / progress)里的 task_id 是否属于本连接注册的
-// Agent。持久化未启用时无从校验(单信任域模式),放行;启用时未知任务一律视为不属于——
+// owns 回流帧(task_result / ack / nack / progress)里的 task_id 是否属于本连接注册的 Agent。
+// 持久化未启用时无从校验(单信任域模式),放行;启用时未知任务一律视为不属于——
 // 所有投递路径都先落盘再投递,不存在"没记录却合法在跑"的任务。
-func (r *Relay) taskBelongsTo(agentID, taskID string) bool {
-	return r.store == nil || r.ownedTask(agentID, taskID) != nil
+func (h taskResultHandler) owns(agentID, taskID string) bool {
+	return h.r.store == nil || h.owned(agentID, taskID) != nil
 }
 
-// ownedTask 同 taskBelongsTo,但把校验时读到的记录交给调用方——生命周期模块接着要用它(任务记录里带着
+// owned 同 owns,但把校验时读到的记录交给调用方——生命周期模块接着要用它(任务记录里带着
 // 整段脚本,bbolt 这头每读一次就是一次整条 JSON 解码)。不属于本连接的 Agent、或没开持久化(没有记录)时返回 nil。
-func (r *Relay) ownedTask(agentID, taskID string) *StoredTask {
-	if r.store == nil || agentID == "" || taskID == "" {
+func (h taskResultHandler) owned(agentID, taskID string) *StoredTask {
+	if h.r.store == nil || agentID == "" || taskID == "" {
 		return nil
 	}
-	t, err := r.store.GetTask(taskID)
+	t, err := h.r.store.GetTask(taskID)
 	if err != nil || t == nil || t.Request.AgentID != agentID {
 		return nil
 	}
 	return t
 }
 
-// rejectForeignTaskFrame 丢弃并审计一条"任务不属于本连接 Agent"的回流帧。
+// rejectForeign 丢弃并审计一条"任务不属于本连接 Agent"的回流帧。
 // 审计记到**受害任务**的租户名下:该租户要能在自己的审计视图里看到这次企图。
-func (r *Relay) rejectForeignTaskFrame(agentID, kind, taskID string) {
+func (h taskResultHandler) rejectForeign(agentID, kind, taskID string) {
 	log.Printf("[tenant] 丢弃回流帧 %s:task=%s 不属于 agent %s", kind, taskID, agentID)
-	if r.audit == nil {
+	if h.r.audit == nil {
 		return
 	}
 	victimTenant := ""
-	if r.store != nil {
-		if t, _ := r.store.GetTask(taskID); t != nil {
+	if h.r.store != nil {
+		if t, _ := h.r.store.GetTask(taskID); t != nil {
 			victimTenant = t.Tenant
 		}
 	}
-	r.audit.Log(AuditEntry{Event: "task_frame_rejected", AgentID: agentID, TaskID: taskID, Detail: kind, Tenant: victimTenant})
+	h.r.audit.Log(AuditEntry{Event: "task_frame_rejected", AgentID: agentID, TaskID: taskID, Detail: kind, Tenant: victimTenant})
 }

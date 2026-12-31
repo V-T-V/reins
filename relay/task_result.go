@@ -1,6 +1,11 @@
 package main
 
-// task_result 回流(onTaskResult):原子提交(落结果 + 改状态)、审计、批次进度、webhook、广播、释放在途。
+// 结果处理模块(taskResultHandler,2026-12-31 Relay 架构优化 PR 5):Agent 回来的四种任务帧(task_result / task_ack /
+// task_nack / task_progress)只在这里处理——归属校验(task_ownership.go)、经生命周期模块提交、提交之后的对外效果。
+// 别的文件只调 r.results() 的方法;读回流帧的入口只有 serveAgent 的分发那一处(接线守卫:task_result_wiring_test.go);
+// 每种处境下做什么、不做什么见契约表(task_result_contract_test.go)。
+//
+// OnResult(task_result 回流):原子提交(落结果 + 改状态)、审计、批次进度、webhook、广播、释放在途。
 // 对外效果(批次进度 / webhook / 指标 / 在途)只在提交真的落盘之后做;结果留下来了(哪怕任务已是终态)才广播。
 
 import (
@@ -11,11 +16,18 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
-// onTaskResult 处理一条 task_result 回流:持久化 + 审计 + 广播给控制台。
+// taskResultHandler 结果处理模块:挂在 Relay 上的一组方法,自己不带状态。
+type taskResultHandler struct{ r *Relay }
+
+// results 结果处理模块的入口。
+func (r *Relay) results() taskResultHandler { return taskResultHandler{r} }
+
+// OnResult 处理一条 task_result 回流:持久化 + 审计 + 广播给控制台。
 // 性能轮 2026-11-14 从 serveAgent 抽出(单入口,基准测真实代码不测镜像):
 // 广播载荷改用 env.Payload 原始字节(与 TaskProgress/ShellOutput 同语义),
 // 消除 Decode 后 mustMarshal(res) 的重复序列化——stdout 大时可省一次全量 marshal。
-func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
+func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
+	r := h.r
 	var res proto.TaskResult
 	if err := env.Decode(&res); err != nil {
 		return
@@ -25,9 +37,9 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 	// 归属校验;开着持久化时顺手拿到记录,转换接着用(没开持久化无从校验,照旧放行,记录留空)
 	var cur *StoredTask
 	if r.store != nil {
-		cur = r.ownedTask(agentID, res.TaskID)
+		cur = h.owned(agentID, res.TaskID)
 		if cur == nil {
-			r.rejectForeignTaskFrame(agentID, "task_result", res.TaskID)
+			h.rejectForeign(agentID, "task_result", res.TaskID)
 			return
 		}
 	}

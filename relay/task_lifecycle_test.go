@@ -305,14 +305,22 @@ func TestAckForATaskThatAlreadyFinishedIsIgnored(t *testing.T) {
 	})
 
 	before := lcMetric("tasks_acked")
+	// 前置:活着的任务认领一次,计数要真的动。读快照里不存在的键只会得到 0,「前后差 0」那样的断言恒真——
+	// tasks_acked 在 2026-12-31(PR 5)之前就不在快照里,这条用例的最后一句一直是空过的。
+	submitBacklogTask(t, r, s, "lc-late-ack", "lc-ack-live")
+	a.send(proto.TypeTaskAck, proto.TaskAck{TaskID: "lc-ack-live"})
+	waitBacklog(t, "活着的任务认领之后 tasks_acked 没有涨(这个计数器是不是没进快照?)", 3*time.Second, func() bool {
+		return lcMetric("tasks_acked")-before == 1
+	})
+
 	a.send(proto.TypeTaskAck, proto.TaskAck{TaskID: "lc-ack-after-done"})
 	time.Sleep(300 * time.Millisecond)
 
 	if st, _ := taskStatus(s, "lc-ack-after-done"); st != StatusCompleted {
 		t.Errorf("完成后的 ACK 不该把任务改回 acknowledged:实际 %s", st)
 	}
-	if got := lcMetric("tasks_acked") - before; got != 0 {
-		t.Errorf("被终态挡下的 ACK 不该计数:记了 %d 次", got)
+	if got := lcMetric("tasks_acked") - before; got != 1 {
+		t.Errorf("被终态挡下的 ACK 不该计数:连活任务那一次应是 1 次,实际 %d 次", got)
 	}
 }
 
