@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"time"
 
 	"github.com/V-T-V/reins/internal/taskstore"
 	"github.com/V-T-V/reins/proto"
@@ -114,16 +113,9 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 			writeJSON(w, http.StatusServiceUnavailable, errMap(fmt.Errorf("agent 离线,且持久化未启用,无法缓存任务")))
 			return
 		}
-		now := time.Now().UnixMilli()
-		queued := StoredTask{
-			Request: task, Status: StatusPending, Attempt: 0,
-			CreatedAt: now, UpdatedAt: now,
-			Submitted: id.auditLabel(),
-			Tenant:    id.Tenant,
-		}
-		// 新建走 CreateTask:前面那次查重与这里的写入之间没有互斥,并发的同 ID 提交会全部过查重——
-		// CreateTask 在同一个写事务里「不存在才建」
-		if err := r.store.CreateTask(queued); err != nil {
+		// 新建走生命周期模块的 Create:前面那次查重与这里的写入之间没有互斥,并发的同 ID 提交会全部过查重——
+		// CreateTask 在同一个写事务里「不存在才建」;创建规则(pending / 0 次 / 时间戳 / 提交者与租户)只有那一份
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "single"}); err != nil {
 			if errors.Is(err, taskstore.ErrTaskExists) {
 				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
 				return
@@ -154,20 +146,10 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）。新建走 CreateTask——前面那次查重与这里的写入之间
-	// 没有互斥,并发的同 ID 提交会全部过查重;CreateTask 在同一个写事务里「不存在才建」。
-	now := time.Now().UnixMilli()
-	stored := StoredTask{
-		Request:   task,
-		Status:    StatusPending,
-		Attempt:   0,
-		CreatedAt: now,
-		UpdatedAt: now,
-		Submitted: id.auditLabel(), // 2026 租户加固:启用预留的提交者字段
-		Tenant:    id.Tenant,
-	}
+	// C4 持久化：先存为 pending（即使 Agent 离线也不丢）。新建走生命周期模块的 Create——同 ID 不覆盖
+	// (见上面离线分支的说明)。
 	if r.store != nil {
-		if err := r.store.CreateTask(stored); err != nil {
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "single"}); err != nil {
 			if errors.Is(err, taskstore.ErrTaskExists) {
 				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
 				return

@@ -11,17 +11,20 @@ import (
 // Agent。持久化未启用时无从校验(单信任域模式),放行;启用时未知任务一律视为不属于——
 // 所有投递路径都先落盘再投递,不存在"没记录却合法在跑"的任务。
 func (r *Relay) taskBelongsTo(agentID, taskID string) bool {
-	if r.store == nil {
-		return true
-	}
-	if agentID == "" || taskID == "" {
-		return false
+	return r.store == nil || r.ownedTask(agentID, taskID) != nil
+}
+
+// ownedTask 同 taskBelongsTo,但把校验时读到的记录交给调用方——生命周期模块接着要用它(任务记录里带着
+// 整段脚本,bbolt 这头每读一次就是一次整条 JSON 解码)。不属于本连接的 Agent、或没开持久化(没有记录)时返回 nil。
+func (r *Relay) ownedTask(agentID, taskID string) *StoredTask {
+	if r.store == nil || agentID == "" || taskID == "" {
+		return nil
 	}
 	t, err := r.store.GetTask(taskID)
-	if err != nil || t == nil {
-		return false
+	if err != nil || t == nil || t.Request.AgentID != agentID {
+		return nil
 	}
-	return t.Request.AgentID == agentID
+	return t
 }
 
 // rejectForeignTaskFrame 丢弃并审计一条"任务不属于本连接 Agent"的回流帧。

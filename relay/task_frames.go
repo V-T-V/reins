@@ -19,11 +19,12 @@ import (
 func (r *Relay) onTaskAck(agentID string, env *proto.Envelope) {
 	var ack proto.TaskAck
 	if err := env.Decode(&ack); err == nil && r.store != nil {
-		if !r.taskBelongsTo(agentID, ack.TaskID) {
+		cur := r.ownedTask(agentID, ack.TaskID) // 归属校验,顺手拿到记录:转换接着用,不再读
+		if cur == nil {
 			r.rejectForeignTaskFrame(agentID, "task_ack", ack.TaskID)
 			return
 		}
-		if err := r.store.UpdateTaskStatus(ack.TaskID, StatusAcknowledged); err == nil {
+		if tr, err := r.lifecycle().Acknowledge(agentID, cur); err == nil && tr.Changed {
 			metrics.Inc("acked") // D7
 		}
 	}
@@ -36,23 +37,24 @@ func (r *Relay) onTaskAck(agentID string, env *proto.Envelope) {
 func (r *Relay) onTaskNack(agentID string, env *proto.Envelope) {
 	var nack proto.TaskNack
 	if err := env.Decode(&nack); err == nil && r.store != nil {
-		if !r.taskBelongsTo(agentID, nack.TaskID) {
+		cur := r.ownedTask(agentID, nack.TaskID) // 归属校验,顺手拿到记录:转换接着用,不再读
+		if cur == nil {
 			r.rejectForeignTaskFrame(agentID, "task_nack", nack.TaskID)
 			return
 		}
 		metrics.Inc("nacked") // D7
-		// 拒收是背压不是投递失败:退回 pending 的同时把这次投递记的次数退回去
-		moved, err := r.store.NackToPending(nack.TaskID)
+		// 拒收是背压不是投递失败:退回 pending 的同时把这次投递记的次数退回去(转换与在途都按 Transition 来)
+		tr, err := r.lifecycle().Reject(agentID, cur)
 		if err != nil {
 			log.Printf("[task] 收到 NACK task=%s reason=%s,但没能回退: %v", nack.TaskID, nack.Reason, err)
 			return
 		}
-		if !moved {
+		if !tr.Changed {
 			return // 已经是 pending(重复的拒收帧 / reaper 已经回退过)
 		}
 		log.Printf("[task] 收到 NACK task=%s reason=%s，回退 pending",
 			nack.TaskID, nack.Reason)
-		r.agents.DecInFlight(agentID) // 这一个不在途了
+		r.applyInFlight(tr) // 这一个不在途了
 		r.backlog.poolFull(agentID, func() { r.retryPending(agentID) })
 		r.pumpPending(agentID)
 	}

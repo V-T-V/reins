@@ -42,6 +42,11 @@ type TaskStore interface {
 	// 投递前的 CASDispatchToPending 只认 pending——先在这里改成 cancelled 的,那一头就投不出去;反之亦然。
 	// 两个实现(bbolt / 内存)都必须实现——取消排队任务不允许只修一份。
 	CancelIfPending(taskID string) (bool, error)
+	// RollbackDispatch 投递没成(任务帧没写出去)时的回退:只把还在 dispatched 的退回 pending,返回 true;
+	// 投递次数不退(那一次投递确实记了)。任务已不在 dispatched(Agent 抢先 ACK / 回了结果、已被回退或取消)
+	// 什么都不改、返回 false;不存在返回 error。
+	// 两个实现(bbolt / 内存)都必须实现——投递回退不允许只修一份。
+	RollbackDispatch(taskID string) (bool, error)
 	// CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改。
 	// SaveTask 是无条件覆盖——「先 GetTask 再 SaveTask」两步之间没有互斥,并发的同 ID 提交会全部过查重、
 	// 互相覆盖(2026-12-22 实测:同一个 task_id 并发提交 8 次,8 个都回 202)。凡是「新建」语义的入口都走它。
@@ -374,6 +379,59 @@ func (s *Store) NackToPending(taskID string) (bool, error) {
 		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
 	})
 	return moved, err
+}
+
+// errTaskNotDispatched RollbackDispatch 的内部信号:任务不在 dispatched(没投出去过 / 已被 Agent 认领 / 已终态),
+// 对外是「false + nil」。
+var errTaskNotDispatched = errors.New("任务不在投递中")
+
+// RollbackDispatch 投递没成(任务帧没写出去)时的回退:只把还在 dispatched 的任务退回 pending,返回 true;
+// 投递次数不退(那一次投递确实记了),更新时间刷新(与别的回退同口径)。
+//
+// 2026-12-30(Relay 架构优化 PR 2):此前回退走的是 UpdateTaskStatus——它只挡终态,Agent 抢在「写失败」
+// 回报之前 ACK 了(帧其实到了)的任务会被从 acknowledged 拖回 pending,随后再投一次、重复执行。
+// 现在只认 dispatched:任务已不在 dispatched 的什么都不改、返回 false——在途计数与补投都按这个返回值定,
+// 调用方各自再查一遍状态会和这里错位。不存在返回 error。
+// 结果只看 Batch 返回的 error,不在闭包里记(与 CancelIfPending 同:同一批里别的调用报错时闭包会被重跑)。
+func (s *Store) RollbackDispatch(taskID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+	err := s.db.Batch(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(bucketTasks))
+		raw := bucket.Get([]byte(taskID))
+		if raw == nil {
+			return fmt.Errorf("任务 %s 不存在", taskID)
+		}
+		var current StoredTask
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("任务 %s 解析失败: %w", taskID, err)
+		}
+		if current.Status != StatusDispatched {
+			return errTaskNotDispatched // 已被 Agent 认领 / 已终态 / 已经回退过:不动
+		}
+		current.Status = StatusPending
+		current.UpdatedAt = time.Now().UnixMilli()
+		data, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
+		idxBucket.Delete(statusKey(StatusDispatched, taskID))
+		if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
+			return err
+		}
+		return bucket.Put([]byte(taskID), data)
+	})
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, errTaskNotDispatched) {
+		return false, nil
+	}
+	return false, err
 }
 
 // Store 基于 bbolt 的任务持久化层。

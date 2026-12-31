@@ -62,11 +62,10 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 			// E2/W1:maxAttempts 兜底,防 poison task 无限重投
 			if existing.Attempt >= MaxTaskAttempts {
 				log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
-				r.store.UpdateTaskStatus(task.TaskID, StatusFailed)
-				r.store.SaveResult(task.TaskID, proto.TaskResult{
+				r.applyInFlight(r.mustFail(task.AgentID, existing, proto.TaskResult{
 					TaskID: task.TaskID, Success: false,
 					Error: fmt.Sprintf("达到最大投递次数 %d", MaxTaskAttempts),
-				})
+				}))
 				metrics.Inc("failed")
 				if r.audit != nil {
 					r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
@@ -74,22 +73,22 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 				return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
 			}
 		}
-		// P0-C3:CAS 占坑——只允许 pending→dispatched,防止并发重复投递
-		// 已 dispatched/acknowledged/终态的任务跳过(返回 error,调用方可 log 后继续)
-		if err := r.store.CASDispatchToPending(task.TaskID); err != nil {
+		// P0-C3:占坑——只允许 pending→dispatched,防止并发重复投递;在途 +1 在帧写出去**之前**
+		// (Agent 拒收 / 回结果可以快到赶在写帧的收尾之前——先减后加的话,减的那一下被钳在 0)。
+		// 已 dispatched/acknowledged/终态的任务跳过。两件事都在生命周期模块里做(task_lifecycle.go)。
+		acquired, err := r.lifecycle().AcquireDispatch(existing, task)
+		if err != nil {
 			// 别的路径(空位补投 / reaper 重投 / 重连补投)刚好先把这条任务投出去了:它已经在路上,
 			// 当作投递成功。报错的话 POST /api/tasks 会回 502「转发任务失败」——任务其实在跑。
 			// 终态(已取消 / 已失败)的仍然报错。
-			if cur, _ := r.store.GetTask(task.TaskID); cur != nil && inFlightStatus(cur.Status) {
-				log.Printf("[task] task=%s 已被别的路径投递(状态 %s),不重复下发", task.TaskID, cur.Status)
+			if errors.Is(err, errTaskAlreadyDispatched) {
+				log.Printf("[task] task=%s 已被别的路径投递(状态 %s),不重复下发", task.TaskID, acquired.From)
 				return false, nil
 			}
 			log.Printf("[task] task=%s 已被并发投递或终态,跳过: %v", task.TaskID, err)
 			return false, err
 		}
-		// 在途 +1 要在帧写出去**之前**:Agent 拒收 / 回结果可以快到赶在下发的收尾之前——
-		// 先减后加的话,减的那一下被钳在 0,任务结束了在途却还多 1。
-		r.agents.IncInFlight(task.AgentID) // H2
+		r.applyInFlight(acquired)
 	}
 	// 不经持久化的超大任务(没地方记失败):同样不发帧
 	if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
@@ -106,8 +105,9 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 		werr = conn.writeJSON(ctx, env)
 	}
 	if werr != nil {
-		// WS 写失败:这次投递不算(状态回 pending、在途减回去)。错误带着「没写出去」的标记——
-		// 补投据此停下等重连;别的失败(这一条任务过不了这条连接)是跳过去看下一个
+		// WS 写失败:这次投递不算。回退与在途都按生命周期模块的结果来——只回退还在 dispatched 的任务;
+		// 帧其实到了、Agent 已经 ACK / 回了结果的,不拖回 pending、在途也不动。
+		// 错误带着「没写出去」的标记——补投据此停下等重连;别的失败(这一条任务过不了这条连接)是跳过去看下一个
 		r.undoDispatch(task)
 		return false, fmt.Errorf("%w: %w", errTaskNotWritten, werr)
 	}

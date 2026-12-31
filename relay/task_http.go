@@ -188,7 +188,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 		if r.store != nil {
 			// 新建:ID 已存在时不覆盖(uniqueNano + 随机后缀之后实际上撞不了)。建不出来就不投、不记提交、不写审计——
 			// 此前 SaveTask 的错误被丢掉:任务照样往下投,审计里也记一笔「已提交」。
-			if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: time.Now().UnixMilli(), Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+			if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "batch"}); err != nil {
 				log.Printf("[task] 批量任务落盘失败,跳过 %s: %v", aid, err)
 				continue
 			}
@@ -259,7 +259,8 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	// 任务归属以存储里的记录为准:此前校验的是请求体自带的 agent_id,改状态却用自带的
 	// task_id——填自己的 agent + 他人的 task_id 就能把别家任务置为 cancelled。
 	agentID := body.AgentID
-	taskType := "" // 审计用
+	taskType := ""       // 审计用
+	var task *StoredTask // 任务的记录(开着持久化时):接着的转换用它,不再读
 	if r.store != nil {
 		t, err := r.store.GetTask(body.TaskID)
 		if err != nil || t == nil {
@@ -276,6 +277,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		}
 		agentID = t.Request.AgentID
 		taskType = t.Request.Type
+		task = t
 	}
 	if agentID == "" {
 		writeJSON(w, http.StatusBadRequest, errMap(fmt.Errorf("无法确定任务的 agent_id")))
@@ -290,7 +292,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 	// 此前一律先找 Agent 的连接,离线就回 404「agent 不在线」——排队中的任务谁也取消不了,Agent 一上线照样执行
 	// (2026-12-27 真机实测:离线下发 → 取消 404 → 上线后输出 queued-ran)。CancelIfPending 与投递互斥
 	// (投递前的 CAS 只认 pending):这里先改成 cancelled,那一头就投不出去;投递抢先了这里返回 false,照旧转发给 Agent。
-	if r.cancelQueuedTask(id, body.TaskID, agentID, taskType, body.Reason) {
+	if r.cancelQueuedTask(id, task, body.Reason) {
 		r.noteBatchOutcome(body.TaskID, false, "任务已取消")
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"task_id":  body.TaskID,
@@ -317,17 +319,11 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 
 	// 更新持久化状态（D5：状态机校验，终态不可变更）
 	if r.store != nil {
-		// 还在途的任务（dispatched / acknowledged）取消之后就不在途了——在途计数要跟着减,
-		// 但只在这次取消真的改成了状态时才减:结果抢在前面把它变成终态的话,那一头已经减过。
-		wasInFlight := false
-		if t, _ := r.store.GetTask(body.TaskID); t != nil {
-			wasInFlight = inFlightStatus(t.Status)
-		}
-		if err := r.store.UpdateTaskStatus(body.TaskID, StatusCancelled); err == nil {
+		// 还在途的任务（dispatched / acknowledged）取消之后就不在途了——在途计数跟着 Transition 减:
+		// 只在这次取消真的改成了状态时才减,结果抢在前面把它变成终态的话,那一头已经减过。
+		if tr, err := r.lifecycle().Cancel(body.TaskID); err == nil {
 			metrics.Inc("cancelled") // D7
-			if wasInFlight {
-				r.agents.DecInFlight(agentID)
-			}
+			r.applyInFlight(tr)
 		}
 		// Agent 停掉这条任务后会空出一个位置:留给被拒的任务(位置还没真的空出来也只是被再拒一次)
 		r.backlog.slotFreed(agentID)
@@ -349,20 +345,21 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 
 // cancelQueuedTask 排队中(pending)的任务直接作废并记审计;任务已经投递出去或已是终态时什么都不做、返回 false。
 // 没开持久化(没有存储记录)时也返回 false——那种任务只在投递路径上存在,照旧走 Agent。
-func (r *Relay) cancelQueuedTask(id Identity, taskID, agentID, taskType, reason string) bool {
-	if r.store == nil {
+// task 是取消入口校验归属时读到的记录(没开持久化时 nil)。
+func (r *Relay) cancelQueuedTask(id Identity, task *StoredTask, reason string) bool {
+	if r.store == nil || task == nil {
 		return false
 	}
-	done, err := r.store.CancelIfPending(taskID)
-	if err != nil || !done {
+	tr, err := r.lifecycle().CancelQueued(task)
+	if err != nil || !tr.Changed {
 		return false
 	}
 	metrics.Inc("cancelled")
 	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: taskID, AgentID: agentID, Type: taskType,
+		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: task.Request.TaskID, AgentID: task.Request.AgentID, Type: task.Request.Type,
 			Operator: id.auditLabel(), Detail: cancelAuditDetail("排队中(还没投递),Relay 直接作废", reason), Tenant: id.Tenant})
 	}
-	log.Printf("[task] 取消排队中的任务 task=%s → agent=%s(没投递过,不用经过 Agent)", taskID, agentID)
+	log.Printf("[task] 取消排队中的任务 task=%s → agent=%s(没投递过,不用经过 Agent)", task.Request.TaskID, task.Request.AgentID)
 	return true
 }
 
