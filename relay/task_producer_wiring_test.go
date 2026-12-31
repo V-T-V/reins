@@ -224,7 +224,7 @@ func TestEveryTaskProducerCreatesTheRecordThroughTheLifecycle(t *testing.T) {
 	for f := range seen {
 		files[f] = true
 	}
-	var names []string
+	names := make([]string, 0, len(files))
 	for f := range files {
 		names = append(names, f)
 	}
