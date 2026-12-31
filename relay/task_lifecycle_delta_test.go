@@ -169,6 +169,14 @@ var lcWantTransitions = []string{
 	"lc-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=4 saved=false",
 	"lc-late-result: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=true",
 	"lc-late-result-again: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	// lp-fp:Relay 自己判失败(投递次数用尽 / 任务体过大)——排队中的转 failed、落结果,在途不动;已在终态的不动、结果不覆盖
+	"fp-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	"fp-fail-queued: changed=true pending→failed attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=true",
+	"fp-fail-again: changed=false failed→failed attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	// lp-fs:判失败时手里是投递之前的记录(还是排队中),别的路径已经把它投出去了——按写事务报出来的说,什么都不改
+	"fs-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	"fs-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=5 saved=false",
+	"fs-fail-stale: changed=false dispatched→dispatched attempt=0 delta=+0 tenant=\"acme\" err=- inflight=5 saved=false",
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
@@ -316,6 +324,28 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step("lc-late-result", tr, err)
 	tr, err = lc.Complete(agent, lcGet(t, r, "lp-lc"), result)
 	step("lc-late-result-again", tr, err)
+
+	// lp-fp:Relay 自己判失败;第二次(已是终态)什么都不动,落过的结果不覆盖
+	tr, err = lc.Create(sub("lp-fp"))
+	step("fp-create", tr, err)
+	tr, err = lc.FailPending(lcGet(t, r, "lp-fp"), proto.TaskResult{TaskID: "lp-fp", Success: false, Error: "达到最大投递次数"})
+	step("fp-fail-queued", tr, err)
+	tr, err = lc.FailPending(lcGet(t, r, "lp-fp"), proto.TaskResult{TaskID: "lp-fp", Success: false, Error: "第二次"})
+	step("fp-fail-again", tr, err)
+	if res, _ := r.store.GetResult("lp-fp"); res == nil || res.Error != "达到最大投递次数" {
+		t.Errorf("判失败落的结果不该被第二次覆盖:实际 %+v", res)
+	}
+
+	// lp-fs:判失败时手里是投递之前的记录,任务其实已被别的路径投出去(在 Agent 手上跑着)
+	tr, err = lc.Create(sub("lp-fs"))
+	step("fs-create", tr, err)
+	fsStale := *lcGet(t, r, "lp-fs") // 投递之前读到的:还是 pending
+	acquire("fs-acquire", "lp-fs")
+	tr, err = lc.FailPending(&fsStale, proto.TaskResult{TaskID: "lp-fs", Success: false})
+	step("fs-fail-stale", tr, err)
+	if res, _ := r.store.GetResult("lp-fs"); res != nil {
+		t.Errorf("在路上的任务不该被过时的读数判成失败、落结果:实际 %+v", res)
+	}
 	return lines
 }
 

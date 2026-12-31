@@ -298,7 +298,8 @@ func (l taskLifecycle) FailPending(cur *StoredTask, res proto.TaskResult) (Trans
 	}
 	tr.ResultSaved = out.ResultSaved
 	if !out.Changed {
-		return tr, nil // To 留着原样:这次没改状态
+		tr.From, tr.To = out.Prev, out.Prev // 没改:转换前后都是写事务报出来的当下状态(cur 可能已经过时)
+		return tr, nil
 	}
 	tr.To, tr.Changed = StatusFailed, true
 	return tr, nil
