@@ -72,6 +72,12 @@ func TestDeliverContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	acks := func(a *backlogAgent, id string) { a.send(proto.TypeTaskAck, proto.TaskAck{TaskID: id}) }
+	bigTask := func() proto.TaskRequest { // 任务体 17 MiB:超过单帧上限
+		task := dcTask()
+		task.Type = proto.TaskScript
+		task.Payload = big
+		return task
+	}
 	rows := []struct {
 		name          string
 		task          func() proto.TaskRequest
@@ -102,16 +108,15 @@ func TestDeliverContract(t *testing.T) {
 			wantErr: "租户闸拒绝", wantStatus: StatusPending, wantAttempt: 0, wantInFlight: 0, wantFrames: 0,
 		},
 		{
-			name: "超过单帧上限:不发帧,转 failed 并写明原因",
-			task: func() proto.TaskRequest {
-				task := dcTask()
-				task.Type = proto.TaskScript
-				task.Payload = big
-				return task
-			},
+			name: "超过单帧上限:不发帧,转 failed 并写明原因", task: bigTask,
 			before:  func(t *testing.T, s *Store, task proto.TaskRequest) { dcCreate(t, s, task, StatusPending, 0, "") },
 			wantErr: "超过单帧上限", wantStatus: StatusFailed, wantAttempt: 0, wantInFlight: 0, wantFrames: 0,
 			wantResult: "任务体过大",
+		},
+		{
+			name: "超过单帧上限、但已被别的路径投出去:不碰,按「在路上」的说", task: bigTask,
+			before:        func(t *testing.T, s *Store, task proto.TaskRequest) { dcCreate(t, s, task, StatusDispatched, 1, "") },
+			wantDelivered: false, wantStatus: StatusDispatched, wantAttempt: 1, wantInFlight: 0, wantFrames: 0,
 		},
 		{
 			name: "投递次数已用完(任务还在排队):不发帧,转 failed", task: dcTask,

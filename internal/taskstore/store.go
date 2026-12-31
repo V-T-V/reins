@@ -53,6 +53,11 @@ type TaskStore interface {
 	// 两个实现(bbolt / 内存)都必须实现——结果提交不允许只修一份(修前 Relay 分两步调 SaveResult + UpdateTaskStatus:
 	// 第二个结果覆盖第一个,两步之间出错时对外效果也照发)。
 	RecordResult(taskID string, r proto.TaskResult, status string) (ResultCommit, error)
+	// FailPending Relay 自己判失败(投递前的兜底:任务体过大 / 超过投递次数):排队中的任务 → failed,一个写事务里
+	// 「落结果 + 改状态」,Changed=true。不在排队中的(在路上的 / 已终态)什么都不动、Changed=false、结果也不落。
+	// 不存在返回 error。两个实现都必须实现——修前按投递之前的那一眼判,最后一次投递在路上时被别的路径判成失败
+	// (Agent 正在执行的任务成了 failed、在途减掉、还落了一条假结果)。
+	FailPending(taskID string, r proto.TaskResult) (ResultCommit, error)
 	// CancelTask 原子取消:不在终态的(pending / dispatched / acknowledged)→ cancelled,返回转换前的状态与 true;
 	// 已在终态的不动、返回它的状态与 false;不存在返回 error。两个实现都必须实现。
 	CancelTask(taskID string) (string, bool, error)
@@ -292,7 +297,7 @@ func (s *Store) ReapToPending(taskID string) error {
 	})
 }
 
-// errTaskNotPending CancelIfPending 的内部信号:任务不在排队中(已投递 / 已是终态),对外是「false + nil」。
+// errTaskNotPending CancelIfPending / FailPending 的内部信号:任务不在排队中(已投递 / 已是终态),对外是「没改 + nil」。
 var errTaskNotPending = errors.New("任务不在排队中")
 
 // CancelIfPending 排队中的任务直接作废(原子 CAS pending→cancelled),返回是否真的改了。

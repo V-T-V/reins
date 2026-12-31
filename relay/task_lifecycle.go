@@ -36,7 +36,6 @@ package main
 
 import (
 	"errors"
-	"log"
 	"time"
 
 	"github.com/V-T-V/reins/proto"
@@ -280,14 +279,29 @@ func (l taskLifecycle) Fail(agentID string, cur *StoredTask, res proto.TaskResul
 	return l.finish(agentID, cur, res, StatusFailed)
 }
 
-// mustFail Relay 侧的 Fail:存储报错只记日志、回 Transition 给调用方记账。用于 Relay 自己判失败的两处
-// (任务体过大 / 投递次数用尽)——它们本来就丢着这个错误,任务该记的账(指标 / 审计)不因此不做。
-func (r *Relay) mustFail(agentID string, cur *StoredTask, res proto.TaskResult) Transition {
-	tr, err := r.lifecycle().Fail(agentID, cur, res)
-	if err != nil {
-		log.Printf("[task] task=%s 转 failed 没写成: %v", res.TaskID, err)
+// FailPending Relay 自己判失败(投递前的兜底:任务体过大 / 投递次数用尽)——排队中的任务直接转 failed,
+// 一个写事务里落结果 + 改状态(2026-12-31 Relay 架构优化 PR 4)。
+//
+// 只动还在排队中的。判失败依据的是投递之前读到的那一眼(cur),判的时候任务可能刚被别的路径投出去——Agent 手上在跑;
+// 修前这里走 Fail,把它一并判成失败:在途减掉、落一条假结果,Agent 之后送回的真结果只落库、不再计指标 / 批次 / webhook。
+// 在路上的 / 已终态的都不碰——Changed=false、结果也不落。在途不动:排队中的任务不在途,改完也不在。
+// 存储报错:什么都不算(带 err)——调用方不得把它当成「已判失败」对外说。
+func (l taskLifecycle) FailPending(cur *StoredTask, res proto.TaskResult) (Transition, error) {
+	tr := snapshot(cur, "", "")
+	if l.r.store == nil || cur == nil {
+		return tr, nil
 	}
-	return tr
+	out, err := l.r.store.FailPending(res.TaskID, res)
+	tr.From = out.Prev
+	if err != nil {
+		return tr, err
+	}
+	tr.ResultSaved = out.ResultSaved
+	if !out.Changed {
+		return tr, nil // To 留着原样:这次没改状态
+	}
+	tr.To, tr.Changed = StatusFailed, true
+	return tr, nil
 }
 
 // Recover Relay 启动时恢复:重启前停在 dispatched(未 ACK)的任务退回 pending,等 Agent 重连后补投。

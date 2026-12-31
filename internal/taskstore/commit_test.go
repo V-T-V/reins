@@ -8,8 +8,8 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
-// 结果提交 / 取消 / 认领三个原子操作(2026-12-30 Relay 架构优化 PR 3):只认 TaskStore 接口,
-// bbolt 与内存两个实现各跑一遍。
+// 结果提交 / 取消 / 认领三个原子操作(2026-12-30 Relay 架构优化 PR 3)+ 判排队中的任务失败(2026-12-31 PR 4):
+// 只认 TaskStore 接口,bbolt 与内存两个实现各跑一遍。
 
 // commitOf 读一次结果提交的三个返回值,拼成一句话(报错的文案两个实现不一定一样,只分「有没有」)。
 func commitOf(t *testing.T, s TaskStore, taskID string, res proto.TaskResult, status string) string {
@@ -28,6 +28,17 @@ func prevOf(prev string, changed bool, err error) string {
 		e = "err"
 	}
 	return prev + ":" + strconv.FormatBool(changed) + ":" + e
+}
+
+// failOf 读一次「判排队中的任务失败」的返回值,拼成一句话(转换前的状态:改没改:结果存没存:有没有报错)。
+func failOf(t *testing.T, s TaskStore, taskID string) string {
+	t.Helper()
+	out, err := s.FailPending(taskID, proto.TaskResult{TaskID: taskID, Success: false, Error: "e"})
+	e := "nil"
+	if err != nil {
+		e = "err"
+	}
+	return out.Prev + ":" + strconv.FormatBool(out.Changed) + ":" + strconv.FormatBool(out.ResultSaved) + ":" + e
 }
 
 // TestRecordResultCommitsResultAndStatusTogether 在途任务的结果提交:结果与状态一起落下;已在终态的任务
@@ -136,6 +147,59 @@ func TestCancelTaskCancelsAnythingThatIsNotTerminal(t *testing.T) {
 	})
 }
 
+// TestFailPendingOnlyFailsWhatIsStillQueued Relay 自己判失败(投递前的兜底):只有排队中的任务转 failed 并落结果;
+// 在路上的(dispatched / acknowledged——别的路径刚把它投出去,Agent 手上在跑)与已终态的都不动、结果也不落。
+// 修前没有这个操作,投递按之前读到的那一眼直接走 RecordResult,在路上的任务一并被判成失败。
+func TestFailPendingOnlyFailsWhatIsStillQueued(t *testing.T) {
+	eachStore(t, func(t *testing.T, s TaskStore, name string) {
+		f1 := putTask(t, s, "f1", StatusPending, 5)
+		putTask(t, s, "f2", StatusDispatched, 5)
+		putTask(t, s, "f3", StatusAcknowledged, 3)
+		putTask(t, s, "f4", StatusCompleted, 1)
+		putTask(t, s, "f5", StatusCancelled, 1)
+		want := map[string]string{
+			"f1": "pending:true:true:nil", "f2": "dispatched:false:false:nil", "f3": "acknowledged:false:false:nil",
+			"f4": "completed:false:false:nil", "f5": "cancelled:false:false:nil",
+		}
+		for _, id := range []string{"f1", "f2", "f3", "f4", "f5"} {
+			out, err := s.FailPending(id, proto.TaskResult{TaskID: id, Success: false, Error: "达到最大投递次数"})
+			e := "nil"
+			if err != nil {
+				e = "err"
+			}
+			if got := out.Prev + ":" + strconv.FormatBool(out.Changed) + ":" + strconv.FormatBool(out.ResultSaved) + ":" + e; got != want[id] {
+				t.Errorf("%s: 判失败 %s(转换前的状态:改没改:结果存没存:报错)应为 %s,实际 %s", name, id, want[id], got)
+			}
+		}
+		for id, st := range map[string]string{"f1": StatusFailed, "f2": StatusDispatched, "f3": StatusAcknowledged, "f4": StatusCompleted, "f5": StatusCancelled} {
+			if got, _, _ := stateOf(t, s, id); got != st {
+				t.Errorf("%s: 判失败之后 %s 应是 %s:实际 %s", name, id, st, got)
+			}
+		}
+		// 结果:只有真被判失败的那一条有
+		if res, _ := s.GetResult("f1"); res == nil || res.Error != "达到最大投递次数" {
+			t.Errorf("%s: 排队中的任务被判失败应落结果:实际 %+v", name, res)
+		}
+		for _, id := range []string{"f2", "f3", "f4", "f5"} {
+			if res, _ := s.GetResult(id); res != nil {
+				t.Errorf("%s: %s 没被判失败,不该有结果:实际 %+v", name, id, res)
+			}
+		}
+		if _, attempt, updated := stateOf(t, s, "f1"); attempt != 5 || updated != f1.UpdatedAt {
+			t.Errorf("%s: 判失败不动次数(%d,应 5)、不刷新更新时间(%d,原 %d)", name, attempt, updated, f1.UpdatedAt)
+		}
+		if got, _ := s.ListTasksByStatus(StatusFailed); len(got) != 1 || got[0].Request.TaskID != "f1" {
+			t.Errorf("%s: 状态索引里 failed 应只有 f1:实际 %+v", name, got)
+		}
+		if left, _ := s.ListTasksByStatus(StatusPending); len(left) != 0 {
+			t.Errorf("%s: 状态索引里 pending 不该还有它:实际 %+v", name, left)
+		}
+		if out, err := s.FailPending("nope", proto.TaskResult{TaskID: "nope"}); err == nil || out.Changed || out.Prev != "" {
+			t.Errorf("%s: 判失败不存在的任务应报错:实际 %+v / %v", name, out, err)
+		}
+	})
+}
+
 // TestMarkAcknowledgedReportsThePreviousStatus 原子认领:返回转换前的状态——dispatched 是平常的认领,
 // pending 是「帧其实到了、投递却被回退了」的迟到 ACK;已认领的不动;终态报错。
 func TestMarkAcknowledgedReportsThePreviousStatus(t *testing.T) {
@@ -177,7 +241,7 @@ func TestMarkAcknowledgedReportsThePreviousStatus(t *testing.T) {
 // TestBothStoresCommitTheSameWay 同一串操作,两个实现每一步的结果(转换前的状态 / 改没改 / 结果存没存 / 有没有报错)必须一样。
 func TestBothStoresCommitTheSameWay(t *testing.T) {
 	run := func(t *testing.T, s TaskStore) []string {
-		log := make([]string, 0, 14) // 下面正好 14 步
+		log := make([]string, 0, 18) // 下面正好 18 步
 		put := func(id, status string, attempt int) {
 			putTask(t, s, id, status, attempt)
 		}
@@ -198,8 +262,18 @@ func TestBothStoresCommitTheSameWay(t *testing.T) {
 		log = append(log, "rollback-then-ack:rollback:"+prev2(s.RollbackDispatch("v")))
 		log = append(log, "rollback-then-ack:ack:"+prevOf(s.MarkAcknowledged("v")))
 		log = append(log, "fail:"+commitOf(t, s, "v", proto.TaskResult{TaskID: "v", Success: false, Error: "z"}, StatusFailed))
+		put("w", StatusPending, 5)
+		log = append(log, "fail-pending:"+failOf(t, s, "w"))
+		log = append(log, "fail-pending-again:"+failOf(t, s, "w")) // 已 failed:不动
+		put("x", StatusDispatched, 5)
+		log = append(log, "fail-pending-inflight:"+failOf(t, s, "x")) // 在路上:不动、结果不落
 		res, _ := s.GetResult("t")
 		log = append(log, "stored:"+res.Stdout)
+		if r, _ := s.GetResult("x"); r == nil {
+			log = append(log, "inflight-result:none")
+		} else {
+			log = append(log, "inflight-result:"+r.Error)
+		}
 		return log
 	}
 	s, err := OpenStore(filepath.Join(t.TempDir(), "store.db"))
@@ -208,8 +282,8 @@ func TestBothStoresCommitTheSameWay(t *testing.T) {
 	}
 	defer s.Close()
 	boltLog, memLog := run(t, s), run(t, NewMemoryStore())
-	if len(boltLog) != 14 || len(memLog) != 14 {
-		t.Fatalf("步骤数不对: bbolt %d / memory %d(应 14)", len(boltLog), len(memLog))
+	if len(boltLog) != 18 || len(memLog) != 18 {
+		t.Fatalf("步骤数不对: bbolt %d / memory %d(应 18)", len(boltLog), len(memLog))
 	}
 	for i := range boltLog {
 		if boltLog[i] != memLog[i] {

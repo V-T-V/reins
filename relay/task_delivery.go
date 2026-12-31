@@ -56,21 +56,35 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 			// 不发帧——发出去 Agent 那头会断连接,没 ACK、reaper 回退重投、再断,直到投递次数用完。
 			// 留 dispatchSlackBytes 的余量:入口只按类型 + 载荷量过,别把入口收下的任务在这里判成过大
 			if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
-				r.failOversizedTask(task, len(env.Payload))
-				return false, fmt.Errorf("%w: %s(%d 字节),已转 failed", errTaskTooLarge, task.TaskID, len(env.Payload))
+				if tr, err := r.failOversizedTask(task, len(env.Payload)); err != nil {
+					return false, fmt.Errorf("%w: %s(%d 字节),转 failed 没写成: %w", errTaskTooLarge, task.TaskID, len(env.Payload), err)
+				} else if tr.Changed {
+					return false, fmt.Errorf("%w: %s(%d 字节),已转 failed", errTaskTooLarge, task.TaskID, len(env.Payload))
+				}
+				// 没判成:任务已不在排队中(别的路径刚投出去 / 已终态)——不碰,交给下面的占坑按它当下的状态说
 			}
-			// E2/W1:maxAttempts 兜底,防 poison task 无限重投
+			// E2/W1:maxAttempts 兜底,防 poison task 无限重投。
+			// 判失败只认还在排队中的(lifecycle.FailPending):「次数用完」是投递之前读到的这一眼,判的时候别的路径
+			// 可能刚把最后一次投递投出去(Agent 手上在跑)——按过时的读数判会把它改成失败、在途减掉、落一条假结果。
+			// 没判成的不在这里下结论,同样交给下面的占坑(在路上的 = 已被别的路径投递,不算失败)。
 			if existing.Attempt >= MaxTaskAttempts {
-				log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
-				r.applyInFlight(r.mustFail(task.AgentID, existing, proto.TaskResult{
+				tr, err := r.lifecycle().FailPending(existing, proto.TaskResult{
 					TaskID: task.TaskID, Success: false,
 					Error: fmt.Sprintf("达到最大投递次数 %d", MaxTaskAttempts),
-				}))
-				metrics.Inc("failed")
-				if r.audit != nil {
-					r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
+				})
+				if err != nil {
+					log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed 没写成: %v", task.TaskID, MaxTaskAttempts, err)
+					return false, fmt.Errorf("任务 %s 超过最大投递次数(转 failed 没写成: %w)", task.TaskID, err)
 				}
-				return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
+				if tr.Changed {
+					log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
+					metrics.Inc("failed")
+					if r.audit != nil {
+						r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
+					}
+					return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
+				}
+				log.Printf("[task] task=%s 次数已到 %d,但已不在排队中(状态 %s),不判失败", task.TaskID, MaxTaskAttempts, tr.From)
 			}
 		}
 		// P0-C3:占坑——只允许 pending→dispatched,防止并发重复投递;在途 +1 在帧写出去**之前**
