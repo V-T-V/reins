@@ -1,6 +1,6 @@
 package main
 
-// 任务的生命周期(2026-12-30 Relay 架构优化 PR 2):持久化的任务状态只在这个文件里改。
+// 任务的生命周期(2026-12-30 Relay 架构优化 PR 2 建立,PR 3 把结果 / 取消 / 认领换成原子操作):持久化的任务状态只在这个文件里改。
 //
 // 每个方法做一次状态转换、回一个 Transition——转换前后的状态、这次调用有没有真的改了存储、
 // 转换后的投递次数,以及在途计数该加多少(InFlightDelta)。在途计数的增减只按这个数来:此前
@@ -10,19 +10,24 @@ package main
 // 状态机(proto 的 Status* 常量;终态不可再变):
 //
 //	pending      ──占坑(AcquireDispatch)──▶ dispatched ──ACK──▶ acknowledged
-//	dispatched / acknowledged ──结果(Complete / Fail)──▶ completed / failed
-//	dispatched / acknowledged ──取消(Cancel)──▶ cancelled      pending ──▶ cancelled
+//	pending ──迟到的 ACK──▶ acknowledged                              (帧到了、投递却被回退了:在途补回来)
+//	dispatched / acknowledged / pending ──结果(Complete / Fail)──▶ completed / failed
+//	不在终态 ──取消(Cancel)──▶ cancelled        pending ──▶ cancelled(排队作废 CancelQueued)
 //	dispatched ──帧没写出去(RollbackDispatch)──▶ pending
 //	dispatched / acknowledged ──Agent 拒收(Reject)──▶ pending   (拒收退回这次记的次数)
 //	dispatched / acknowledged ──超时回收(Reap)──▶ pending
+//	已在终态的任务收到结果:状态不动;结果只在它还没有结果时落(取消之后才回来的输出留得住)
 //
 // 这里只管存储与计数,不做网络、通知、审计——那些在调用方按 Transition 的结果做,不夹在存储操作前后。
 // 没开持久化(r.store == nil)时:创建不落盘、占坑不计次数不计在途、其余转换都是空操作。
 //
+// 写:结果 / 取消 / 认领各是一个写事务(存储的 RecordResult / CancelTask / MarkAcknowledged),「转换之前的状态」
+// 由存储在同一事务里报出来——在途该不该动只看它,不拿进门时读到的记录当准(那可能已经过时)。
+//
 // 读:模块不重复读。调用方在校验归属 / 投递前检查时已经读到的记录(*StoredTask)直接交给模块——任务记录里
-// 带着整段脚本,bbolt 这头每读一次就是一次整条 JSON 解码。模块自己读的只有三处:占坑失败时(看它当下的状态,
-// 分清「在路上」与「终态」)、写失败回退与取消时(分清「没有记录」「没轮到回退」「还在不在途」)、回收时
-// (reaper 手里是列任务时的快照,在途只按它当下的状态减)。
+// 带着整段脚本,bbolt 这头每读一次就是一次整条 JSON 解码。模块自己读的只有两处:占坑失败时(看它当下的状态,
+// 分清「在路上」与「终态」)、写失败回退时(分清「没有记录」与「没轮到回退」)、回收时(reaper 手里是列任务时的
+// 快照,在途只按它当下的状态减)。
 //
 // 范围(如实):投递 / 回退 / ACK / 拒收 / 回收 / 结果 / 取消 / 启动恢复 / Relay 自己判失败的两处都从这里走;
 // 「建记录」目前只有单发与同步批量两个入口从 Create 走,其余会产生任务的入口(异步批量 / power / DAG / cron /
@@ -42,12 +47,16 @@ type Transition struct {
 	TaskID  string
 	AgentID string
 	Tenant  string
-	From    string // 转换前的状态;存储里没有这条任务时为空
+	From    string // 转换前的状态(结果 / 取消 / 认领:存储在写事务里报出来的);存储里没有这条任务时为空
 	To      string // 转换后的状态;没改成时等于 From
 	Changed bool   // 这次调用有没有真的改了存储
 	Attempt int    // 转换后的投递次数(没改时是原来的)
+	// ResultSaved 这次调用有没有把结果落下去。任务已在终态时结果照落(取消之后 Agent 才回来的输出留得住),
+	// 但只在它还没有结果时——第二个结果不覆盖第一个。
+	ResultSaved bool
 	// InFlightDelta 在途计数该加多少:-1 / 0 / +1。pending → dispatched 是 +1;在途任务离场
-	// (结果 / 取消 / 拒收 / 回收 / 写失败回退)是 -1;没改、或者本来就不在途的是 0。
+	// (结果 / 取消 / 拒收 / 回收 / 写失败回退)是 -1;没改、或者本来就不在途的是 0;
+	// 迟到的 ACK(转换前是 pending)把它确实在跑的那一个补回来,是 +1。
 	InFlightDelta int
 }
 
@@ -172,16 +181,24 @@ func (l taskLifecycle) RollbackDispatch(task proto.TaskRequest) Transition {
 	return tr
 }
 
-// Acknowledge Agent 认领:→ acknowledged。cur 是归属校验时读到的记录。终态不动(防取消之后被 ACK 改回);在途不变。
+// Acknowledge Agent 认领:→ acknowledged。cur 是归属校验时读到的记录。终态不动(防取消之后被 ACK 改回),报错。
+//
+// 在途:平常的认领(dispatched → acknowledged)不动。转换前是 pending 的——帧其实到了、Relay 这头却报了写失败
+// (投递被回退成 pending、在途减了回去),ACK 随后才到——任务确实在跑,把减掉的那一下补回来(+1)。
 func (l taskLifecycle) Acknowledge(agentID string, cur *StoredTask) (Transition, error) {
 	tr := snapshot(cur, "", agentID)
 	if l.r.store == nil || cur == nil {
 		return tr, nil
 	}
-	if err := l.r.store.UpdateTaskStatus(cur.Request.TaskID, StatusAcknowledged); err != nil {
+	prev, changed, err := l.r.store.MarkAcknowledged(cur.Request.TaskID)
+	tr.From = prev
+	if err != nil || !changed {
 		return tr, err
 	}
 	tr.To, tr.Changed = StatusAcknowledged, true
+	if prev == StatusPending {
+		tr.InFlightDelta = 1 // 回退时减掉的那个位置:它其实在跑
+	}
 	return tr, nil
 }
 
@@ -224,23 +241,30 @@ func (l taskLifecycle) Reap(listed StoredTask) (Transition, error) {
 	return tr, nil
 }
 
-// finish Agent 回结果:落结果 + 在途任务 → completed / failed,在途 −1。
-// 终态不动(已被取消的任务保持 cancelled、已完成的不被覆盖);已被回收回 pending 的任务收到迟到的结果,
-// 照常记成终态(它确实执行了),但不在途、计数不动。
+// finish Agent 回结果:一个写事务里落结果 + 在途任务 → completed / failed,在途 −1(2026-12-30 Relay 架构优化 PR 3:
+// 修前是 SaveResult + UpdateTaskStatus 两步,第二个结果覆盖第一个)。
 //
-// 这里的「落结果」与「改状态」还是两步(与修前同)。合成一个原子操作、以及取消 / 重复结果 / 存储失败时
-// 对外效果怎么取舍(审计 / 通知 / 广播只在真落盘之后做),是 PR 3 的事。
+//   - 任务不在终态:落结果、转终态——Changed;转换之前在途的才减在途(已被回收回 pending 的任务收到迟到的结果,
+//     照常记成终态——它确实执行了——但不在途、计数不动);
+//   - 任务已在终态:状态不动、不算这次转换(已被取消的保持 cancelled、已完成的不被覆盖);结果只在它还没有结果时落
+//     (ResultSaved——取消之后 Agent 才回来的输出留得住),已有的不覆盖;
+//   - 存储报错:什么都不算——调用方不得把它当成「结果到了」对外说(没写成就是没写成,任务留在原状态等 reaper 回收重投)。
 func (l taskLifecycle) finish(agentID string, cur *StoredTask, res proto.TaskResult, status string) (Transition, error) {
 	tr := snapshot(cur, "", agentID)
 	if l.r.store == nil || cur == nil {
 		return tr, nil
 	}
-	_ = l.r.store.SaveResult(cur.Request.TaskID, res) // 结果写不写得进去先不管——与修前同;PR 3 把「落结果 + 改状态」合成一个原子操作时再定
-	if err := l.r.store.UpdateTaskStatus(cur.Request.TaskID, status); err != nil {
+	out, err := l.r.store.RecordResult(cur.Request.TaskID, res, status)
+	tr.From = out.Prev
+	if err != nil {
 		return tr, err
 	}
+	tr.ResultSaved = out.ResultSaved
+	if !out.Changed {
+		return tr, nil // To 留着原样:这次没改状态
+	}
 	tr.To, tr.Changed = status, true
-	if inFlightStatus(tr.From) {
+	if inFlightStatus(out.Prev) {
 		tr.InFlightDelta = -1
 	}
 	return tr, nil
@@ -293,24 +317,22 @@ func (l taskLifecycle) CancelQueued(cur *StoredTask) (Transition, error) {
 	return tr, nil
 }
 
-// Cancel 取消一条在途任务(取消帧已经转发给 Agent 之后):→ cancelled,在途 −1。
-// 已经是终态(结果抢在前面)的什么都不改、在途不动——那一头已经减过。取消帧写出去要等 Agent 那头的这一步,
-// 这中间任务可能已经离场,所以转换前的状态按当下的读。
-func (l taskLifecycle) Cancel(taskID string) (Transition, error) {
-	tr := Transition{TaskID: taskID}
-	if l.r.store == nil {
+// Cancel 取消一条任务(取消帧已经转发给 Agent 之后):不在终态的 → cancelled;转换之前在途的在途 −1。
+// 已经是终态(结果抢在前面)的什么都不改、在途不动——From 带着它当下的状态,调用方照实回给用户。
+// cur 是取消入口校验归属时读到的记录(只用来看租户与次数);成没成、转换之前是什么状态以写事务报出来的为准——
+// 取消帧写出去要等 Agent 那头的这一步,这中间任务可能已经离场。
+func (l taskLifecycle) Cancel(cur *StoredTask) (Transition, error) {
+	tr := snapshot(cur, "", "")
+	if l.r.store == nil || cur == nil {
 		return tr, nil
 	}
-	cur := l.current(taskID)
-	tr = snapshot(cur, taskID, "")
-	if cur == nil {
-		return tr, nil
-	}
-	if err := l.r.store.UpdateTaskStatus(taskID, StatusCancelled); err != nil {
+	prev, changed, err := l.r.store.CancelTask(cur.Request.TaskID)
+	tr.From = prev
+	if err != nil || !changed {
 		return tr, err
 	}
 	tr.To, tr.Changed = StatusCancelled, true
-	if inFlightStatus(tr.From) {
+	if inFlightStatus(prev) {
 		tr.InFlightDelta = -1
 	}
 	return tr, nil

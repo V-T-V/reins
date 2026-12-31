@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/V-T-V/reins/internal/taskstore"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -724,13 +725,22 @@ func TestBacklogProbeRetriesExactlyOneTask(t *testing.T) {
 		submitBacklogTask(t, r, s, "probe-agent", id)
 	}
 	waitBacklog(t, "三个任务没有都被拒", 3*time.Second, func() bool { return countStatus(s, StatusPending) == 3 })
+	// 回到 pending 与「登记被拒、武装探测」是同一段处理里前后两步,要等后者:第三次连续被拒的退避是 4 秒。
+	// 不等的话,探测给的凭据会被还没跑完的那一段 poolFull 清掉(credits 归零),一次都补投不出去。
+	// ★这条用例此前在 -race 下偶发红(「之前 3 次、之后 3 次」——不是慢,是一次都没投出去);2026-12-31 在
+	// PR 2 顶点 d476b96 上同样(30 遍红 2 遍),与被测的改动无关。等退避也顺带让下面读 ft.armed 有了先后关系
+	// (after 是在表锁里调的)。
+	waitBacklog(t, "第三次被拒之后退避没有到 4 秒(被拒登记 / 探测还没武装完)", 3*time.Second, func() bool { return lcBackoff(r, "probe-agent") == 4*time.Second })
 	if len(ft.armed) == 0 {
 		t.Fatal("被拒之后应武装探测")
 	}
 	before := a.received("t1") + a.received("t2") + a.received("t3")
 	ft.fireLast()
+	// 探测的那一次补投:等到它到了再数(received 自己有锁),之后留一段时间看有没有多投的
+	received := func() int { return a.received("t1") + a.received("t2") + a.received("t3") }
+	waitBacklog(t, "探测之后没有补投", 3*time.Second, func() bool { return received()-before >= 1 })
 	time.Sleep(300 * time.Millisecond)
-	after := a.received("t1") + a.received("t2") + a.received("t3")
+	after := received()
 	if after-before != 1 {
 		t.Fatalf("探测一次应恰好补投一个任务(之前共 %d 次,之后 %d 次)", before, after)
 	}
@@ -808,7 +818,7 @@ func (d *pumpSignalStore) ListTasksByStatus(statuses ...string) ([]StoredTask, e
 	return out, err
 }
 
-// cancelRacingStore 包一层存储:指定任务的「完成」写到一半时,先让一次取消落下去——
+// cancelRacingStore 包一层存储:指定任务的结果提交落下去之前,先让一次取消落下去——
 // 结果与取消同时到达的窗口靠等是排不出来的。
 type cancelRacingStore struct {
 	TaskStore
@@ -817,30 +827,35 @@ type cancelRacingStore struct {
 	armed  atomic.Bool
 }
 
-func (s *cancelRacingStore) UpdateTaskStatus(taskID, newStatus string) error {
-	if taskID == s.taskID && newStatus == StatusCompleted && s.armed.CompareAndSwap(true, false) {
-		// 取消抢在前面落下去:和 Relay 的取消处理做同样的事(还在途的就减在途)
-		if t, _ := s.GetTask(taskID); t != nil && inFlightStatus(t.Status) {
-			s.relay.agents.DecInFlight(t.Request.AgentID)
+// RecordResult 结果与取消的先后在这里排:取消先落(走 Relay 取消处理的同一条路——不在终态就改成
+// cancelled、在途的减在途),结果随后才提交——落在已经是终态的任务上。
+func (s *cancelRacingStore) RecordResult(taskID string, r proto.TaskResult, status string) (taskstore.ResultCommit, error) {
+	if taskID == s.taskID && s.armed.CompareAndSwap(true, false) {
+		if cur, _ := s.GetTask(taskID); cur != nil {
+			if tr, err := s.relay.lifecycle().Cancel(cur); err == nil {
+				s.relay.applyInFlight(tr)
+			}
 		}
-		_ = s.TaskStore.UpdateTaskStatus(taskID, StatusCancelled)
 	}
-	return s.TaskStore.UpdateTaskStatus(taskID, newStatus)
+	return s.TaskStore.RecordResult(taskID, r, status)
 }
 
 // TestBacklogResultRacingCancelCountsTheSlotOnce 结果与取消同时到达:在途只减一次。
-// 取消把状态改成了 cancelled,结果那一头的「完成」写不进去——它不能再减一次在途。
+// 取消先把状态改成了 cancelled;结果那一头的提交落在终态上——状态不动、它不能再减一次在途,输出照留。
 func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	rs := &cancelRacingStore{TaskStore: s, relay: r, taskID: "c1"}
 	r.store = rs
+	readAudit := lcAudit(t, r)
+	events, unsub := rcSubscribe(t, r)
+	defer unsub()
 	a := dialBacklogAgent(t, srv, "rc-agent", func(string) {})
 	waitBacklog(t, "Agent 没注册上", 3*time.Second, func() bool { return r.agents.Conn("rc-agent") != nil })
 
 	submitBacklogTask(t, r, s, "rc-agent", "c1")
 	submitBacklogTask(t, r, s, "rc-agent", "c2")
 	rs.armed.Store(true)
-	a.result("c1") // 结果处理读到 c1 还在途;写完成的时候取消先落了下去
+	a.result("c1") // 结果处理读到 c1 还在途;提交结果的时候取消先落了下去
 	waitBacklog(t, "c1 没有被取消", 3*time.Second, func() bool {
 		st, _ := taskStatus(s, "c1")
 		return st == StatusCancelled
@@ -848,6 +863,21 @@ func TestBacklogResultRacingCancelCountsTheSlotOnce(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // 结果那一头的收尾跑完
 	if got := r.agents.InFlight("rc-agent"); got != 1 {
 		t.Fatalf("取消已经减过一次在途,结果那一头不该再减:应为 1(c2 还在跑),实际 %d", got)
+	}
+	if res, _ := s.GetResult("c1"); res == nil {
+		t.Errorf("取消之后才提交的结果留得住:c1 应该有结果")
+	}
+	if !rcHasEvent(rcDrain(events), proto.TypeTaskResult, "c1") {
+		t.Errorf("留下来的结果该照常给控制台看:没有广播 c1 的 task_result")
+	}
+	var said bool
+	for _, e := range readAudit() {
+		if e.Event == "task_result" && e.TaskID == "c1" && strings.Contains(e.Detail, "任务已是 cancelled") && strings.Contains(e.Detail, "已留存") {
+			said = true
+		}
+	}
+	if !said {
+		t.Errorf("结果的审计该写明「任务已是 cancelled、结果已留存」:%+v", readAudit())
 	}
 	a.result("c2")
 	waitInFlight(t, r, "rc-agent", 0, "c2 完成之后")

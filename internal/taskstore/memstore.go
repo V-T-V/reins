@@ -315,3 +315,66 @@ func (s *MemoryStore) CancelIfPending(taskID string) (bool, error) {
 }
 
 func (s *MemoryStore) Close() error { return nil }
+
+// RecordResult 与 Store 同语义(见 commit.go):一个临界区里「落结果 + 改状态」;已在终态的只在还没有结果时落、不覆盖。
+func (s *MemoryStore) RecordResult(taskID string, r proto.TaskResult, status string) (ResultCommit, error) {
+	if status != StatusCompleted && status != StatusFailed {
+		return ResultCommit{}, fmt.Errorf("%w: %s", errResultNotTerminal, status)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return ResultCommit{}, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	out := ResultCommit{Prev: t.Status}
+	if isTerminal(t.Status) && s.results[taskID] != nil {
+		return out, nil // 已经有结果了:不覆盖
+	}
+	cp := r
+	s.results[taskID] = &cp
+	out.ResultSaved = true
+	if !isTerminal(t.Status) {
+		t.Status = status
+		out.Changed = true
+	}
+	return out, nil
+}
+
+// CancelTask 与 Store 同语义:不在终态的 → cancelled;已在终态的不动。
+func (s *MemoryStore) CancelTask(taskID string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return "", false, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	if isTerminal(t.Status) {
+		return t.Status, false, nil
+	}
+	prev := t.Status
+	t.Status = StatusCancelled
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = time.Now().UnixMilli()
+	}
+	return prev, true, nil
+}
+
+// MarkAcknowledged 与 Store 同语义:→ acknowledged,返回转换前的状态;已是 acknowledged 的不动;终态报错。
+func (s *MemoryStore) MarkAcknowledged(taskID string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return "", false, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	prev := t.Status
+	if prev == StatusAcknowledged {
+		return prev, false, nil
+	}
+	if isTerminal(prev) {
+		return prev, false, fmt.Errorf("任务 %s 已是终态 %s,拒绝改回 acknowledged", taskID, prev)
+	}
+	t.Status = StatusAcknowledged
+	return prev, true, nil
+}

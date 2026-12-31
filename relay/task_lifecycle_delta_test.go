@@ -85,73 +85,90 @@ func lcErrKind(err error) string {
 	return "err"
 }
 
-// lcLine 一步的摘要:改没改 / 前后状态 / 次数 / 在途增减 / 租户 / 报错 / 这一步之后注册表里的在途计数。
+// lcLine 一步的摘要:改没改 / 前后状态 / 次数 / 在途增减 / 租户 / 报错 / 这一步之后注册表里的在途计数 / 结果存没存。
 func lcLine(r *Relay, what string, tr Transition, err error) string {
 	from := tr.From
 	if from == "" {
 		from = "(none)" // 存储里没有这条任务的记录
 	}
-	return fmt.Sprintf("%s: changed=%t %s→%s attempt=%d delta=%+d tenant=%q err=%s inflight=%d",
-		what, tr.Changed, from, tr.To, tr.Attempt, tr.InFlightDelta, tr.Tenant, lcErrKind(err), r.agents.InFlight(lcTableAgent))
+	return fmt.Sprintf("%s: changed=%t %s→%s attempt=%d delta=%+d tenant=%q err=%s inflight=%d saved=%t",
+		what, tr.Changed, from, tr.To, tr.Attempt, tr.InFlightDelta, tr.Tenant, lcErrKind(err), r.agents.InFlight(lcTableAgent), tr.ResultSaved)
 }
 
 // lcWantTransitions 在途增减表:每一行是一次调用的结果,逐字是表上的样子。
 // 改状态机(或者只是改了增减)先改表——TestLifecycleTransitionsMatchTheTableOnBothStores 逐行对着它比。
 var lcWantTransitions = []string{
 	// 同 ID 不覆盖
-	"create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"create-again: changed=false (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=ErrTaskExists inflight=0",
+	"create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"create-again: changed=false (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=ErrTaskExists inflight=0 saved=false",
 	// 占坑:pending → dispatched,+1;已在路上的不算失败
-	"acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"acquire-again: changed=false dispatched→dispatched attempt=1 delta=+0 tenant=\"acme\" err=already-dispatched inflight=1",
+	"acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"acquire-again: changed=false dispatched→dispatched attempt=1 delta=+0 tenant=\"acme\" err=already-dispatched inflight=1 saved=false",
 	// 帧没写出去:退回 pending,次数不退,−1
-	"rollback: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0",
-	"re-acquire: changed=true pending→dispatched attempt=2 delta=+1 tenant=\"acme\" err=- inflight=1",
-	// ACK:在途不变;认领之后写失败也不拖回去
-	"ack: changed=true dispatched→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1",
-	"rollback-acknowledged: changed=false acknowledged→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1",
+	"rollback: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
+	"re-acquire: changed=true pending→dispatched attempt=2 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	// ACK:在途不变;认领之后写失败也不拖回去;重复的 ACK 不动
+	"ack: changed=true dispatched→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
+	"ack-again: changed=false acknowledged→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
+	"rollback-acknowledged: changed=false acknowledged→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
 	// 拒收:退回这次记的次数,−1;重复的拒收不动
-	"nack: changed=true acknowledged→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0",
-	"nack-again: changed=false pending→pending attempt=1 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"acquire-3: changed=true pending→dispatched attempt=2 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"ack-3: changed=true dispatched→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1",
-	// 超时回收:−1;排队中的作废不动在途;终态谁都动不了
-	"reap: changed=true acknowledged→pending attempt=2 delta=-1 tenant=\"acme\" err=- inflight=0",
-	"cancel-queued: changed=true pending→cancelled attempt=2 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"reap-terminal: changed=false cancelled→cancelled attempt=2 delta=+0 tenant=\"acme\" err=err inflight=0",
-	"cancel-terminal: changed=false cancelled→cancelled attempt=2 delta=+0 tenant=\"acme\" err=err inflight=0",
+	"nack: changed=true acknowledged→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
+	"nack-again: changed=false pending→pending attempt=1 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"acquire-3: changed=true pending→dispatched attempt=2 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"ack-3: changed=true dispatched→acknowledged attempt=2 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
+	// 超时回收:−1;排队中的作废不动在途;终态谁都动不了(取消、回收都只报「没改」,不报错)
+	"reap: changed=true acknowledged→pending attempt=2 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
+	"cancel-queued: changed=true pending→cancelled attempt=2 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"reap-terminal: changed=false cancelled→cancelled attempt=2 delta=+0 tenant=\"acme\" err=err inflight=0 saved=false",
+	"cancel-terminal: changed=false cancelled→cancelled attempt=2 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
 	// 结果:在途任务离场,−1;已完成的不被第二个结果再记一次
-	"u-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"u-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"u-ack: changed=true dispatched→acknowledged attempt=1 delta=+0 tenant=\"acme\" err=- inflight=1",
-	"u-complete: changed=true acknowledged→completed attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0",
-	"u-complete-again: changed=false completed→completed attempt=1 delta=+0 tenant=\"acme\" err=err inflight=0",
+	"u-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"u-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"u-ack: changed=true dispatched→acknowledged attempt=1 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
+	"u-complete: changed=true acknowledged→completed attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=true",
+	"u-complete-again: changed=false completed→completed attempt=1 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
 	// 没 ACK 就失败 / 没 ACK 就取消:一样离场
-	"v-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"v-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"v-fail: changed=true dispatched→failed attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0",
-	"w-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"w-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"w-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0",
+	"v-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"v-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"v-fail: changed=true dispatched→failed attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=true",
+	"w-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"w-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"w-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
 	// 不经持久化的调用方:存储里没有记录,占坑只记在途,写失败原样减回去
-	"unpersisted-acquire: changed=true (none)→dispatched attempt=0 delta=+1 tenant=\"\" err=- inflight=1",
-	"unpersisted-rollback: changed=true (none)→pending attempt=0 delta=-1 tenant=\"\" err=- inflight=0",
+	"unpersisted-acquire: changed=true (none)→dispatched attempt=0 delta=+1 tenant=\"\" err=- inflight=1 saved=false",
+	"unpersisted-rollback: changed=true (none)→pending attempt=0 delta=-1 tenant=\"\" err=- inflight=0 saved=false",
 	// 回收之后迟到的结果:照常记成终态,但它已经不在途,计数不动
-	"x-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"x-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"x-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0",
-	"x-late-result: changed=true pending→completed attempt=1 delta=+0 tenant=\"acme\" err=- inflight=0",
+	"x-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"x-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"x-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
+	"x-late-result: changed=true pending→completed attempt=1 delta=+0 tenant=\"acme\" err=- inflight=0 saved=true",
 	// 留给「重启恢复」的两条:y 没 ACK、z 已认领
-	"y-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0",
-	"y-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1",
-	"z-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=1",
-	"z-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=2",
-	"z-ack: changed=true dispatched→acknowledged attempt=1 delta=+0 tenant=\"acme\" err=- inflight=2",
+	"y-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
+	"y-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
+	"z-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=1 saved=false",
+	"z-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=2 saved=false",
+	"z-ack: changed=true dispatched→acknowledged attempt=1 delta=+0 tenant=\"acme\" err=- inflight=2 saved=false",
 	// lp-q:回收之后才轮到取消(取消帧写出去要等 Agent 那头的这一步,这中间任务可能已经离场):不在途的不动计数
-	"q-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=2",
-	"q-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3",
-	"q-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=2",
-	"q-cancel: changed=true pending→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=2",
+	"q-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=2 saved=false",
+	"q-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3 saved=false",
+	"q-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=2 saved=false",
+	"q-cancel: changed=true pending→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=2 saved=false",
+	// lp-la:迟到的 ACK——帧其实到了、写失败却把投递回退成 pending(在途减回去了),ACK 随后才到:任务确实在跑,在途补回来
+	"la-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=2 saved=false",
+	"la-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3 saved=false",
+	"la-rollback: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=2 saved=false",
+	"la-ack: changed=true pending→acknowledged attempt=1 delta=+1 tenant=\"acme\" err=- inflight=3 saved=false",
+	// lp-ra:回收之后迟到的 ACK——ACK 处理手里是回收之前读到的记录(还是 dispatched),在途按写事务报出来的「pending」补回来
+	"ra-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=3 saved=false",
+	"ra-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=4 saved=false",
+	"ra-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=3 saved=false",
+	"ra-late-ack: changed=true pending→acknowledged attempt=1 delta=+1 tenant=\"acme\" err=- inflight=4 saved=false",
+	// lp-lc:取消之后才到的结果——状态不动(不算这次转换),输出留得住;第二个结果不覆盖
+	"lc-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	"lc-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=5 saved=false",
+	"lc-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=4 saved=false",
+	"lc-late-result: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=true",
+	"lc-late-result-again: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
@@ -193,6 +210,7 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step("rollback", lc.RollbackDispatch(sub("lp-t").Request), nil)
 	acquire("re-acquire", "lp-t")
 	ack("ack", "lp-t")
+	ack("ack-again", "lp-t")
 	step("rollback-acknowledged", lc.RollbackDispatch(sub("lp-t").Request), nil)
 	tr, err = lc.Reject(agent, lcGet(t, r, "lp-t"))
 	step("nack", tr, err)
@@ -208,7 +226,7 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	listed.Status = StatusPending // 回收之后列到的快照;动手之前任务被排队作废了
 	tr, err = lc.Reap(listed)
 	step("reap-terminal", tr, err)
-	tr, err = lc.Cancel("lp-t")
+	tr, err = lc.Cancel(lcGet(t, r, "lp-t"))
 	step("cancel-terminal", tr, err)
 
 	// lp-u:认领之后出结果;第二个结果什么都不改
@@ -230,7 +248,7 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	tr, err = lc.Create(sub("lp-w"))
 	step("w-create", tr, err)
 	acquire("w-acquire", "lp-w")
-	tr, err = lc.Cancel("lp-w")
+	tr, err = lc.Cancel(lcGet(t, r, "lp-w"))
 	step("w-cancel", tr, err)
 
 	// 不经持久化的调用方:存储里从来没有这条记录
@@ -267,8 +285,37 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	acquire("q-acquire", "lp-q")
 	tr, err = lc.Reap(*lcGet(t, r, "lp-q"))
 	step("q-reap", tr, err)
-	tr, err = lc.Cancel("lp-q")
+	tr, err = lc.Cancel(lcGet(t, r, "lp-q"))
 	step("q-cancel", tr, err)
+
+	// lp-la:迟到的 ACK
+	tr, err = lc.Create(sub("lp-la"))
+	step("la-create", tr, err)
+	acquire("la-acquire", "lp-la")
+	step("la-rollback", lc.RollbackDispatch(sub("lp-la").Request), nil)
+	ack("la-ack", "lp-la")
+
+	// lp-ra:回收之后迟到的 ACK(ACK 处理手里是回收之前读到的记录)
+	tr, err = lc.Create(sub("lp-ra"))
+	step("ra-create", tr, err)
+	acquire("ra-acquire", "lp-ra")
+	stale := *lcGet(t, r, "lp-ra") // 回收之前读到的:还是 dispatched
+	tr, err = lc.Reap(stale)
+	step("ra-reap", tr, err)
+	tr, err = lc.Acknowledge(agent, &stale)
+	step("ra-late-ack", tr, err)
+
+	// lp-lc:取消之后才到的结果
+	tr, err = lc.Create(sub("lp-lc"))
+	step("lc-create", tr, err)
+	acquire("lc-acquire", "lp-lc")
+	tr, err = lc.Cancel(lcGet(t, r, "lp-lc"))
+	step("lc-cancel", tr, err)
+	result.TaskID = "lp-lc"
+	tr, err = lc.Complete(agent, lcGet(t, r, "lp-lc"), result)
+	step("lc-late-result", tr, err)
+	tr, err = lc.Complete(agent, lcGet(t, r, "lp-lc"), result)
+	step("lc-late-result-again", tr, err)
 	return lines
 }
 
@@ -390,7 +437,7 @@ func TestWithoutAStoreTheLifecycleChangesNothing(t *testing.T) {
 		{"reject", func() (Transition, error) { return lc.Reject(lcTableAgent, nil) }},
 		{"complete", func() (Transition, error) { return lc.Complete(lcTableAgent, nil, res) }},
 		{"fail", func() (Transition, error) { return lc.Fail(lcTableAgent, nil, res) }},
-		{"cancel", func() (Transition, error) { return lc.Cancel(task.TaskID) }},
+		{"cancel", func() (Transition, error) { return lc.Cancel(nil) }},
 		{"cancel-queued", func() (Transition, error) { return lc.CancelQueued(nil) }},
 		{"reap", func() (Transition, error) { return lc.Reap(StoredTask{Request: task, Status: StatusDispatched}) }},
 	}

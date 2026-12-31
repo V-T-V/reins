@@ -2,6 +2,59 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-31 结果 / 取消 / 认领做成原子操作，修掉结果与取消的竞态（1491 → 1502；架构优化 PR 3 / 7）
+
+Relay 架构优化的第三步。方案要求「存储原子操作对 bbolt 与内存同一契约」「Lifecycle 独占持久化的状态转换」——这一批把「落结果 + 改状态」「取消」「认领」各做成一个写事务，转换之前的状态由存储在同一个事务里报出来；对外效果（指标 / 审计 / 批次进度 / webhook / 广播 / 在途）只在提交真的落盘之后做。修前「落结果」与「改状态」是两步，写不写得进去都往下走。
+
+### 改了什么
+
+- **存储层三个原子操作**（`internal/taskstore/commit.go`，bbolt 与内存各一份，`TestBothStoresCommitTheSameWay` 逐步对拍）：`RecordResult`——落结果 + 转终态；已在终态的任务结果**只在它还没有结果时**落（取消之后 Agent 才回来的输出留得住），状态不动。`CancelTask`——不在终态的 → cancelled；已在终态的只报它的状态。`MarkAcknowledged`——→ acknowledged；已认领的不动；终态报错（防取消之后被 ACK 改回）。三者都把「转换之前的状态」交回调用方。
+- **生命周期模块**（`relay/task_lifecycle.go`）：`Complete / Fail / Cancel / Acknowledge` 改走上面三个操作，`Transition` 多一项 `ResultSaved`。在途增减只看写事务报出来的转换前状态，不拿进门时读到的记录当准（那可能已经过时）。
+- **结果回流**（`relay/task_result.go`）：提交成功才算「任务结束」——记指标、记批次、告警、广播、释放在途都在那之后。任务已在终态的第二个结果什么都不再做；结果留下来了才广播。存储报错：不广播、不记指标、不动在途，审计里留一笔「没写进存储」，任务留在原状态等超时回收重投（at-least-once）。
+- **取消接口**（`relay/task_http.go`）：取消帧照旧转给 Agent，之后的状态由一个写事务改。任务已被结果结束的，响应里照实回它的状态（仍是 202）；状态没写进存储回 500、不记「已取消」。
+- **ACK**（`relay/task_frames.go`）：迟到的 ACK——帧其实到了、Relay 这头报了写失败把投递回退成 pending（在途减了回去），ACK 随后才到——任务改成 acknowledged，在途补回来。
+
+### 修掉的（先红后绿）
+
+六条新测试在改前（PR 2 顶点 `d476b96`）上全红：
+
+- **同一条任务的第二个结果覆盖第一个，失败的结果还会再告警一次**。`TestASecondResultDoesNotOverwriteTheFirst` / `TestASecondFailedResultDoesNotNotifyAgain`
+- **结果写不进存储（磁盘满 / 库被锁）时任务没记成完成，控制台 / 批次 / webhook 却都收到了「完成」**。`TestAResultThatCannotBeStoredIsNotReportedAsCompleted`
+- **结果抢在取消前面时，取消接口照旧回「已取消」**。`TestCancellingATaskThatAlreadyFinishedReportsItsRealStatus`
+- **取消自己没写进存储时也回「已取消」**。`TestACancelThatCannotBeStoredIsNotReportedAsCancelled`
+- **迟到的 ACK：任务改成 acknowledged、在途却停在 0**（回退时减掉的那一下没有补回来）。`TestAnAckThatArrivesAfterTheDeliveryWasRolledBackCountsTheTaskAsInFlight`
+
+同一个窗口的两个方向各有替身排出来（靠等是排不出来的）：取消先落、结果随后提交（`TestBacklogResultRacingCancelCountsTheSlotOnce`——在途只减一次、结果留得住并照常广播）；结果先落、取消随后改状态（`TestAResultThatLandsBeforeTheCancelsStatusWriteIsReportedAsCompleted`——响应与审计说 completed、不记「已取消」）。
+
+### 在途增减表
+
+`TestLifecycleTransitionsMatchTheTableOnBothStores`（`relay/task_lifecycle_delta_test.go`）：56 行（上一批 42 行）——加「迟到的 ACK」两组（写失败回退之后 / 回收之后，后者手里是回收之前读到的记录）与「取消之后才到的结果」一组，重复的 ACK 一行；每行多一项「结果存没存」；终态上的取消、第二个结果从报错变成「没改」。
+
+### 对外可见的变化
+
+- `POST /api/tasks/cancel` 对已经结束的任务：仍是 202，`status` 从恒为 `cancelled` 改为任务当下的状态（`completed` / `failed`）；新增一种 500——取消帧已转给 Agent、任务状态没写进存储。路由、请求体、响应的字段都没动。
+- 同一条任务的第二个结果不再广播、不再告警、不再记指标（取消之后才到的第一个结果照旧留存并广播）。
+- 结果的审计多一种文案：「没写进存储: …（任务没有记成结束，没有通知任何人）」。
+
+### 没改的
+
+- Agent 协议、部署方式、持久化格式都没动；既有的方法名一个没改（`SaveResult` / `UpdateTaskStatus` 还留在 `TaskStore` 接口里）。
+- `NackToPending`（bbolt）在 `Batch` 闭包里记「改没改」（`moved = true`）——与 `CancelIfPending` 在 2026-12-27 修掉的写法是同一类隐患；要它真出错还得在闭包的两次运行之间有别的写入改了任务的状态，没有做出确定性的红测，这一批仍没动，留给所有者定。
+- 三个已知但没改的行为：已经投出去、Agent 离线了的任务取消回 404；回收之后才到的结果照常记成完成、在途不动；不经持久化的调用方在帧写出去之后补记录的那一句 `SaveTask` 还在生命周期模块外面（前两个在基线用例 / 在途增减表里钉着现状）。
+- 其余会产生任务的入口（异步批量 / power / DAG / cron / 脚本库 / 流式 / 自更新）还是直接调 `store.CreateTask`，DAG 投递失败时也还是直接改 failed——PR 6。
+
+### 验证
+
+- 新增 7 + 4 条测试（relay 567 → 574，taskstore 37 → 41）；全仓 1491 → 1502。
+- **变异体进清单 54 个：54 个被杀**（relay 29 个——28 个只拿 PR 2 与 PR 3 新补的 24 条跑就被杀(在途增减表参与杀 9 个;取消与结果两个方向的竞态用例参与杀 8 个;「写不进存储」的三条 4 个;第二个结果的三条 3 个;迟到 ACK 那条 1 个——有重叠),1 个由任务相关的既有用例杀掉(取消在途任务不减在途——`TestBacklogCancelReleasesTheInFlightSlot`)。taskstore 25 个全部被杀(B01 ~ B16 / M01 ~ M09:结果不覆盖、状态索引跟着改、报出转换前的状态、终态不动、更新时间不刷新)。★第一轮有 3 个变异体自己有问题、不算数:1 个编译不过(删掉一句之后变量没人用了)、2 个替换文本没对上;★真活下来 1 个——结果回流的广播条件写成恒真:存储报错那条在广播之前就返回了、第二个结果那条没订阅控制台事件——补了「没存下来的第二个结果不再播一次」才被杀）。
+- 门禁：`gofmt`、`go build`（默认与 `-tags browse`）、`go vet`（Windows + 交叉 linux）、golangci-lint（CI 同版本）、Windows 全量 1486 PASS + 4 SKIP；本机另跑了一遍 relay 包的 `-race`（0 条数据竞争报告;没过的只有一条既有用例(超大载荷·流式)在竞态检测下超过了测试自己的客户端超时——基线与 main 上同样失败(与 PR 2 的门禁一致)。另一条既有用例(探测一次恰好补投一个)在这一批第一次门禁的 `-race` 里红过一次,对照之后确认是测试自己的时序、不是回归,已修——见下一条）。Linux 原生测试与竞态检测以 PR 的 CI 为准——**叠放的 PR 上 CI 不触发**（工作流只在指向 main 的 PR 上跑），#72 合并之后 GitHub 会把 base 改到 main，那时才跑。
+- **一条既有用例在竞态检测下偶发红，查到根因并修掉**：`TestBacklogProbeRetriesExactlyOneTask`（探测一次恰好补投一个）在这一批第一次门禁的 `-race` 里红了；同一台机器上各跑 30 遍，PR 2 顶点 `d476b96` 红 2 遍、这一批改之前红 4 遍——与被测的改动无关。不是慢，是一次都没补投出去：它等到「三个任务都回到 pending」就触发探测，可回到 pending 与「登记被拒、武装探测」是同一段处理里前后两步，探测给的那一个凭据（`credits = 1`）被还没跑完的那一步 `poolFull` 清掉，接着的补投取不到凭据。修法：触发之前先等第三次连续被拒的退避到 4 秒（= 那一步已经跑完），数之前先等补投到了、再看有没有多投的。★第一版只把固定睡眠换成「最多等 3 秒」，40 遍里反而红了 7 遍（都是等满 3 秒一帧没到）——才看出不是慢；时序一变，竞态检测器还报了测试里一处真数据竞争（测试线程无锁读假定时器的清单，`after` 在 Agent 的处理 goroutine 里写），产品代码没有。修后 `-race` 下 60 遍全过、0 条数据竞争。根因是读代码对出来的，没有做出强制那个交错的确定性红测。
+
+### 如实边界
+
+- 「存储写不进去」用替身模拟（`RecordResult` / `CancelTask` 直接报错），没有在真把磁盘写满 / 库被锁的 bbolt 上验过；bbolt 的 `Batch` 在同一批里别的调用报错时会重跑闭包——三个原子操作的结果都只在闭包里从零重算、以最后一次运行为准，但触发重跑的时序没有确定性的用例。
+- 没开持久化（`r.store == nil`）时结果 / 取消照旧当作「任务到此结束」，没有状态可转——与修前一样。
+
 ## [未发布] — 2026-12-30 Relay 生命周期模块 + 存储契约（1472 → 1491；架构优化 PR 2 / 7）
 
 Relay 架构优化的第二步。方案要求「Lifecycle 独占持久化状态转换、存储原子操作对 bbolt 与内存同一契约」——这一批落到两处：新增 `relay/task_lifecycle.go`，持久化的任务状态只在这个文件里改，每次转换回一个 `Transition`（转换前后的状态 / 这次有没有真的改了存储 / 转换后的投递次数 / 在途计数该加多少），在途计数的增减只按这个数来；存储层补上「投递回退」这个原子操作，两个实现同一契约。

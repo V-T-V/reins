@@ -317,28 +317,44 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 更新持久化状态（D5：状态机校验，终态不可变更）
+	// 取消帧转到了 Agent。任务状态由一个写事务改掉(task_lifecycle.go 的 Cancel):结果抢在前面的 / 已被别的路径
+	// 取消的,状态不动——照实回它当下的状态,不回「已取消」(2026-12-30 Relay 架构优化 PR 3;修前一律回 cancelled)。
+	status, detail := StatusCancelled, "已转发给 Agent"
 	if r.store != nil {
-		// 还在途的任务（dispatched / acknowledged）取消之后就不在途了——在途计数跟着 Transition 减:
-		// 只在这次取消真的改成了状态时才减,结果抢在前面把它变成终态的话,那一头已经减过。
-		if tr, err := r.lifecycle().Cancel(body.TaskID); err == nil {
-			metrics.Inc("cancelled") // D7
-			r.applyInFlight(tr)
+		tr, err := r.lifecycle().Cancel(task)
+		if err != nil {
+			// 没写进存储:Agent 那头会停掉这条任务,可记录里它还在途——如实报错,不回「已取消」
+			log.Printf("[task] 取消 task=%s 的帧已转给 Agent,但状态没写进存储: %v", body.TaskID, err)
+			if r.audit != nil {
+				r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: body.TaskID, AgentID: agentID, Type: taskType,
+					Operator: id.auditLabel(), Detail: cancelAuditDetail("已转发给 Agent,但状态没写进存储: "+err.Error(), body.Reason), Tenant: id.Tenant})
+			}
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("取消帧已转给 Agent,但任务状态没写进存储: %w", err)))
+			return
 		}
-		// Agent 停掉这条任务后会空出一个位置:留给被拒的任务(位置还没真的空出来也只是被再拒一次)
-		r.backlog.slotFreed(agentID)
-		r.pumpIfRefused(agentID)
+		if !tr.Changed {
+			status, detail = tr.From, "已转发给 Agent,但任务已是 "+tr.From+"(没有改成取消)"
+		} else {
+			metrics.Inc("cancelled") // D7
+			r.applyInFlight(tr)      // 转换之前在途的才减:结果抢在前面的话那一头已经减过
+			// Agent 停掉这条任务后会空出一个位置:留给被拒的任务(位置还没真的空出来也只是被再拒一次)
+			r.backlog.slotFreed(agentID)
+			r.pumpIfRefused(agentID)
+		}
 	}
-	// 异步批次里的任务被取消:批次别再等它的结果(2026-12-26 第五轮第三十一批;不是批次里的任务什么也不做)
-	r.noteBatchOutcome(body.TaskID, false, "任务已取消")
+	// 异步批次里的任务被取消:批次别再等它的结果(2026-12-26 第五轮第三十一批;不是批次里的任务什么也不做;
+	// 任务早已结束的话批次已经收到过结局,这里什么也不做)
+	if status == StatusCancelled {
+		r.noteBatchOutcome(body.TaskID, false, "任务已取消")
+	}
 	if r.audit != nil {
 		r.audit.Log(AuditEntry{Event: "task_cancelled", TaskID: body.TaskID, AgentID: agentID, Type: taskType,
-			Operator: id.auditLabel(), Detail: cancelAuditDetail("已转发给 Agent", body.Reason), Tenant: id.Tenant})
+			Operator: id.auditLabel(), Detail: cancelAuditDetail(detail, body.Reason), Tenant: id.Tenant})
 	}
-	log.Printf("[task] 取消 task=%s → agent=%s", body.TaskID, agentID)
+	log.Printf("[task] 取消 task=%s → agent=%s(%s)", body.TaskID, agentID, status)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"task_id":  body.TaskID,
-		"status":   StatusCancelled,
+		"status":   status,
 		"agent_id": agentID,
 	})
 }
