@@ -295,16 +295,13 @@ func (s *Scheduler) executeRule(rule CronRule) {
 			log.Printf("[scheduler] 规则 %s 已删除或已禁用,这次不执行", rule.ID)
 			return
 		}
-		now := time.Now().UnixMilli()
-		// 新建:ID 已存在时不覆盖(此前落盘出错被丢掉)
-		createErr = s.store.CreateTask(StoredTask{
-			Request:   task,
-			Status:    StatusPending,
-			CreatedAt: now, // P1-C5 修复:填充时间戳
-			UpdatedAt: now, // 否则 reaper 误判超时秒数立即回收
-			Submitted: "cron:" + rule.ID,
-			Tenant:    rule.Tenant,
-		})
+		// 新建:ID 已存在时不覆盖(此前落盘出错被丢掉)。创建规则只有一份(生命周期模块的 createTaskRecord——
+		// 调度器自己拿着存储、不经 Relay,所以调那一份;时间戳在那里填,否则 reaper 误判超时秒数立即回收)
+		if _, err := createTaskRecord(s.store, Submission{
+			Request: task, Tenant: rule.Tenant, Operator: "cron:" + rule.ID, Source: "cron",
+		}); err != nil {
+			createErr = err
+		}
 	}
 	s.mu.Unlock()
 	if createErr != nil {

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/V-T-V/reins/proto"
 )
@@ -85,10 +84,10 @@ func (r *Relay) handlePower(w http.ResponseWriter, req *http.Request) {
 		Timeout: 30,
 	}
 
-	// 持久化(新建:ID 已存在时不覆盖——裸的纳秒戳在 Windows 上同一瞬间会撞,同时提交的电源操作曾互相覆盖)
+	// 持久化(新建:ID 已存在时不覆盖——裸的纳秒戳在 Windows 上同一瞬间会撞,同时提交的电源操作曾互相覆盖)。
+	// 创建规则只有一份(生命周期模块的 Create)
 	if r.store != nil {
-		now := time.Now().UnixMilli()
-		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: id.Tenant, Operator: id.auditLabel(), Source: "power"}); err != nil {
 			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
 			return
 		}

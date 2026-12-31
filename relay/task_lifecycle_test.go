@@ -34,6 +34,17 @@ func lcOnline(t *testing.T, srv *httptest.Server, r *Relay, id string, onTask fu
 	return a
 }
 
+// lcNoStoreRelay 一个没开持久化的 Relay(对照用:开了持久化才有的规矩,在它身上应当不成立——任务不经过存储)。
+func lcNoStoreRelay(t *testing.T) (*Relay, *httptest.Server) {
+	t.Helper()
+	r := NewRelay(Config{Dev: true})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/agent", r.handleAgentWS)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return r, srv
+}
+
 // sendRaw 发一帧「类型 + 原样载荷」:send 按结构体序列化,发不出结构不对的载荷。
 func (a *backlogAgent) sendRaw(typ string, payload json.RawMessage) {
 	a.t.Helper()
@@ -326,7 +337,7 @@ func TestAckForATaskThatAlreadyFinishedIsIgnored(t *testing.T) {
 
 // TestTaskAPayloadThatCannotBeMarshalledIsNotDispatched 载荷不是合法 JSON 的任务:信封构造不出来——
 // 不发帧、不占坑、不计在途、存储里也不留记录。存储本身存不进这样的任务(SaveTask / CreateTask 都要先序列化),
-// 所以只有不经持久化的调用方碰得到这条分支:信封先于一切构造。
+// 所以开着持久化时这样的任务根本建不出记录:信封先于一切构造,这一步就停了,轮不到下面「不在存储里」的拒绝。
 func TestTaskAPayloadThatCannotBeMarshalledIsNotDispatched(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	a := lcOnline(t, srv, r, "lc-badpayload", func(string) {})
@@ -348,37 +359,51 @@ func TestTaskAPayloadThatCannotBeMarshalledIsNotDispatched(t *testing.T) {
 	}
 }
 
-// TestDeliveryOfATaskThatWasNeverStoredRecordsItAsDispatched 存储里没有记录的任务直接投递(不经持久化的
-// 调用方):照常投出去,帧写出去之后补一条 dispatched / 1 次的记录——之后的结果帧才有地方落。
-func TestDeliveryOfATaskThatWasNeverStoredRecordsItAsDispatched(t *testing.T) {
+// TestDeliveryOfATaskThatWasNeverStoredIsRefused 开了持久化,存储里没有记录的任务不投(2026-12-31 Relay 架构优化 PR 6):
+// 租户中央闸与回流帧的归属校验都看记录里的归属。修前照发,帧写出去之后补一条不带租户、不带提交者的记录。
+// 现在回一个错——Agent 收不到、在途不计、投递指标不动、存储里也不留东西;没开持久化时照旧照发(它本来就不经过存储)。
+func TestDeliveryOfATaskThatWasNeverStoredIsRefused(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	a := lcOnline(t, srv, r, "lc-unstored", func(string) {})
+	before := lcMetric("tasks_dispatched")
 	task := proto.TaskRequest{TaskID: "lc-unstored", Type: proto.TaskPowerShell, AgentID: "lc-unstored", Timeout: 30}
 	if st, _ := taskStatus(s, task.TaskID); st != "<不存在>" {
 		t.Fatalf("前置:存储里不该有这条任务,实际 %s", st)
 	}
 
-	if _, err := r.dispatcher().Deliver(r.agents.Conn("lc-unstored"), task); err != nil {
-		t.Fatalf("不经存储的投递失败: %v", err)
+	done, err := r.dispatcher().Deliver(r.agents.Conn("lc-unstored"), task)
+	if err == nil || done {
+		t.Fatalf("开了持久化,存储里没有记录的任务不该投出去:投出=%v err=%v", done, err)
 	}
-	waitBacklog(t, "帧写出去之后没有补记录", 3*time.Second, func() bool {
-		st, _ := taskStatus(s, task.TaskID)
-		return st == StatusDispatched
-	})
-	if _, attempt := taskStatus(s, task.TaskID); attempt != 1 {
-		t.Errorf("补的记录应记 1 次投递,实际 %d 次", attempt)
+	if !strings.Contains(err.Error(), "不在存储里") {
+		t.Errorf("错误应说明任务不在存储里,实际 %v", err)
 	}
-	waitInFlight(t, r, "lc-unstored", 1, "投递之后")
-	lcWaitReceived(t, a, task.TaskID, 1, "投递之后")
-	if n := a.received(task.TaskID); n != 1 {
-		t.Errorf("Agent 应收到 1 次,实际 %d 次", n)
+	time.Sleep(200 * time.Millisecond)
+
+	if n := a.received(task.TaskID); n != 0 {
+		t.Errorf("Agent 不该收到这一帧:收到 %d 次", n)
+	}
+	if got := r.agents.InFlight("lc-unstored"); got != 0 {
+		t.Errorf("没投出去不该计在途:实际 %d", got)
+	}
+	if st, _ := taskStatus(s, task.TaskID); st != "<不存在>" {
+		t.Errorf("没投出去不该补记录:存储里出现 %s", st)
+	}
+	if got := lcMetric("tasks_dispatched") - before; got != 0 {
+		t.Errorf("没投出去不该计投递指标:实际 +%d", got)
 	}
 
-	a.result(task.TaskID)
-	waitBacklog(t, "不经存储的投递结果之后没有完成", 3*time.Second, func() bool {
-		st, _ := taskStatus(s, task.TaskID)
-		return st == StatusCompleted
-	})
+	// 对照:没开持久化的 Relay 不经过存储,同样的调用照发
+	nr, nsrv := lcNoStoreRelay(t)
+	na := lcOnline(t, nsrv, nr, "lc-unstored-nostore", func(string) {})
+	task.AgentID = "lc-unstored-nostore"
+	if done, err := nr.dispatcher().Deliver(nr.agents.Conn("lc-unstored-nostore"), task); err != nil || !done {
+		t.Fatalf("没开持久化,不经存储的投递应照常投出:投出=%v err=%v", done, err)
+	}
+	lcWaitReceived(t, na, task.TaskID, 1, "没开持久化的投递之后")
+	if got := nr.agents.InFlight("lc-unstored-nostore"); got != 0 {
+		t.Errorf("没开持久化不计在途:实际 %d", got)
+	}
 }
 
 // TestPendingTasksAreNotPumpedForAnAgentThatIsOffline 给离线 Agent 补投:什么都不做(等它重连时再补),

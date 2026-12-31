@@ -134,7 +134,8 @@ var lcWantTransitions = []string{
 	"w-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
 	"w-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
 	"w-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
-	// 不经持久化的调用方:存储里没有记录,占坑只记在途,写失败原样减回去
+	// 手里没有记录的占坑 / 回退(模块单独被调时):存储里没有记录,占坑只记在途,写失败原样减回去。
+	// 2026-12-31 PR 6 起开着持久化的 Deliver 先拒「不在存储里」的任务,生产代码到不了这两步——留在表里钉住模块自己的行为,清理另批。
 	"unpersisted-acquire: changed=true (none)→dispatched attempt=0 delta=+1 tenant=\"\" err=- inflight=1 saved=false",
 	"unpersisted-rollback: changed=true (none)→pending attempt=0 delta=-1 tenant=\"\" err=- inflight=0 saved=false",
 	// 回收之后迟到的结果:照常记成终态,但它已经不在途,计数不动
@@ -185,7 +186,7 @@ var lcWantTransitions = []string{
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
-// (不经持久化的那两步除外:存储里没有它们的记录)。返回每一步的摘要。
+// (手里没有记录的那两步除外:存储里没有它们的记录)。返回每一步的摘要。
 func runLifecycleTable(t *testing.T, r *Relay) []string {
 	t.Helper()
 	lc, agent := r.lifecycle(), lcTableAgent
@@ -264,13 +265,13 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	tr, err = lc.Cancel(lcGet(t, r, "lp-w"))
 	step("w-cancel", tr, err)
 
-	// 不经持久化的调用方:存储里从来没有这条记录
+	// 手里没有记录的占坑 / 回退:存储里从来没有这条记录
 	none := proto.TaskRequest{TaskID: "lp-none", Type: proto.TaskPowerShell, AgentID: agent, Timeout: 30}
 	tr, err = lc.AcquireDispatch(nil, none)
 	step("unpersisted-acquire", tr, err)
 	step("unpersisted-rollback", lc.RollbackDispatch(none), nil)
 	if cur, _ := r.store.GetTask(none.TaskID); cur != nil {
-		t.Errorf("不经持久化的任务,占坑与回退都不该在存储里建记录:%+v", cur)
+		t.Errorf("手里没有记录的任务,占坑与回退都不该在存储里建记录:%+v", cur)
 	}
 
 	// lp-x:回收之后结果才到
@@ -516,15 +517,16 @@ func TestWithoutAStoreTheLifecycleChangesNothing(t *testing.T) {
 	}
 }
 
-// TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot 不经持久化的调用方(Deliver 直接被调、存储里
-// 没有这条记录):帧没写出去,占坑时记上的在途要原样减回去,也不给它补记录。
-func TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot(t *testing.T) {
-	r, srv, s := newBacklogRelay(t)
+// TestAWriteFailureWithoutAStoreCarriesTheNotWrittenMark 没开持久化(Deliver 直接被调、不经过存储):帧没写出去
+// 仍带「没写出去」的标记(补投据此停下等重连),在途从头到尾是 0。开着持久化而存储里没有记录的任务根本不投
+// (2026-12-31 PR 6,见 TestDeliveryOfATaskThatWasNeverStoredIsRefused),没有这一段可走。
+func TestAWriteFailureWithoutAStoreCarriesTheNotWrittenMark(t *testing.T) {
+	r, srv := lcNoStoreRelay(t)
 	lcOnline(t, srv, r, "rb-nostore", func(string) {})
-	task := proto.TaskRequest{TaskID: "rb-never-stored", Type: proto.TaskPowerShell, AgentID: "rb-nostore", Timeout: 30}
+	task := proto.TaskRequest{TaskID: "rb-nostore-write", Type: proto.TaskPowerShell, AgentID: "rb-nostore", Timeout: 30}
 	dispatchWrite = func(*wsConn, context.Context, proto.Envelope) error {
-		if got := r.agents.InFlight("rb-nostore"); got != 1 { // 写帧之前在途要先记上
-			t.Errorf("写帧之前在途应先记上 1,实际 %d", got)
+		if got := r.agents.InFlight("rb-nostore"); got != 0 { // 没开持久化,写帧之前也不计在途
+			t.Errorf("没开持久化,写帧之前在途应是 0,实际 %d", got)
 		}
 		return errors.New("连接已断")
 	}
@@ -534,10 +536,7 @@ func TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot(t *testing.
 		t.Fatalf("没写出去应带「没写出去」的标记,实际 %v", err)
 	}
 	if got := r.agents.InFlight("rb-nostore"); got != 0 {
-		t.Errorf("没写出去的那次不计在途:应为 0,实际 %d", got)
-	}
-	if cur, _ := s.GetTask(task.TaskID); cur != nil {
-		t.Errorf("帧没写出去,不该给不经持久化的任务补记录:%+v", cur)
+		t.Errorf("没开持久化,写失败之后在途应仍是 0:实际 %d", got)
 	}
 }
 
