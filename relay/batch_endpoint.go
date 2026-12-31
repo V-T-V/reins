@@ -253,7 +253,7 @@ func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto
 		return "", fmt.Errorf("agent %s 离线", agentID)
 	}
 	metrics.Inc("submitted")
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		return "", err
 	}
 	return task.TaskID, nil

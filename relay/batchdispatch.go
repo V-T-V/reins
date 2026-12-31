@@ -6,7 +6,7 @@
 //   - 指数退避重试:对失败/超时的目标自动重投(可配 maxRetries)。
 //
 // 设计要点:
-//   - 复用现有 dispatchTask(WS 转发),不重复实现投递路径。
+//   - 复用现有 Deliver(WS 转发),不重复实现投递路径。
 //   - 结果聚合:监听 EventBus 的 task_result 事件,按 batchID 关联。
 //   - 幂等:依赖 TaskStore 的 CAS 机制,重试不会重复执行已成功的任务。
 //   - 与 handleBatchTask 共存:本模块提供更丰富的聚合 API,batch handler 可选用。

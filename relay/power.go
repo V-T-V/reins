@@ -100,7 +100,7 @@ func (r *Relay) handlePower(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusNotFound, errMap(fmt.Errorf("agent %s 不在线", raw.AgentID)))
 		return
 	}
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("下发失败: %w", err)))
 		return
 	}

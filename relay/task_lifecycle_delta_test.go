@@ -169,6 +169,19 @@ var lcWantTransitions = []string{
 	"lc-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=4 saved=false",
 	"lc-late-result: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=true",
 	"lc-late-result-again: changed=false cancelled→cancelled attempt=1 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	// lp-fp:Relay 自己判失败(投递次数用尽 / 任务体过大)——排队中的转 failed、落结果,在途不动;已在终态的不动、结果不覆盖
+	"fp-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	"fp-fail-queued: changed=true pending→failed attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=true",
+	"fp-fail-again: changed=false failed→failed attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	// lp-fs:判失败时手里是投递之前的记录(还是排队中),别的路径已经把它投出去了——按写事务报出来的说,什么都不改
+	"fs-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=4 saved=false",
+	"fs-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=5 saved=false",
+	"fs-fail-stale: changed=false dispatched→dispatched attempt=0 delta=+0 tenant=\"acme\" err=- inflight=5 saved=false",
+	// lp-ft:反过来的过时——手里是投递之后的记录(在跑),reaper 已经把它回收回排队中;真判成了,「转换前」同样按写事务报出来的说
+	"ft-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=5 saved=false",
+	"ft-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=6 saved=false",
+	"ft-reap: changed=true dispatched→pending attempt=1 delta=-1 tenant=\"acme\" err=- inflight=5 saved=false",
+	"ft-fail-stale: changed=true pending→failed attempt=1 delta=+0 tenant=\"acme\" err=- inflight=5 saved=true",
 }
 
 // runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
@@ -316,6 +329,41 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step("lc-late-result", tr, err)
 	tr, err = lc.Complete(agent, lcGet(t, r, "lp-lc"), result)
 	step("lc-late-result-again", tr, err)
+
+	// lp-fp:Relay 自己判失败;第二次(已是终态)什么都不动,落过的结果不覆盖
+	tr, err = lc.Create(sub("lp-fp"))
+	step("fp-create", tr, err)
+	tr, err = lc.FailPending(lcGet(t, r, "lp-fp"), proto.TaskResult{TaskID: "lp-fp", Success: false, Error: "达到最大投递次数"})
+	step("fp-fail-queued", tr, err)
+	tr, err = lc.FailPending(lcGet(t, r, "lp-fp"), proto.TaskResult{TaskID: "lp-fp", Success: false, Error: "第二次"})
+	step("fp-fail-again", tr, err)
+	if res, _ := r.store.GetResult("lp-fp"); res == nil || res.Error != "达到最大投递次数" {
+		t.Errorf("判失败落的结果不该被第二次覆盖:实际 %+v", res)
+	}
+
+	// lp-fs:判失败时手里是投递之前的记录,任务其实已被别的路径投出去(在 Agent 手上跑着)
+	tr, err = lc.Create(sub("lp-fs"))
+	step("fs-create", tr, err)
+	fsStale := *lcGet(t, r, "lp-fs") // 投递之前读到的:还是 pending
+	acquire("fs-acquire", "lp-fs")
+	tr, err = lc.FailPending(&fsStale, proto.TaskResult{TaskID: "lp-fs", Success: false})
+	step("fs-fail-stale", tr, err)
+	if res, _ := r.store.GetResult("lp-fs"); res != nil {
+		t.Errorf("在路上的任务不该被过时的读数判成失败、落结果:实际 %+v", res)
+	}
+	// lp-ft:反过来过时——手里是投递之后的记录(在 Agent 上跑着),reaper 已经把它回收回排队中;真判成了,
+	// 「转换前」是写事务报出来的排队中,不是手里那张过时的 dispatched
+	tr, err = lc.Create(sub("lp-ft"))
+	step("ft-create", tr, err)
+	acquire("ft-acquire", "lp-ft")
+	ftStale := *lcGet(t, r, "lp-ft") // 投递之后读到的:dispatched、1 次
+	tr, err = lc.Reap(*lcGet(t, r, "lp-ft"))
+	step("ft-reap", tr, err)
+	tr, err = lc.FailPending(&ftStale, proto.TaskResult{TaskID: "lp-ft", Success: false})
+	step("ft-fail-stale", tr, err)
+	if res, _ := r.store.GetResult("lp-ft"); res == nil {
+		t.Errorf("回收回排队中的任务该被判成失败、落结果,结果没落")
+	}
 	return lines
 }
 
@@ -344,11 +392,20 @@ func TestRestartRecoveryPutsUnacknowledgedTasksBackAndLeavesTheRest(t *testing.T
 
 		fresh := lcRelay(r.store, lcTableAgent) // 新进程:同一份存储,内存里的计数是空的
 		dispatched, err := fresh.store.ListTasksByStatus(StatusDispatched)
-		if err != nil || len(dispatched) != 1 || dispatched[0].Request.TaskID != "lp-y" {
-			t.Fatalf("%s: 重启前列 dispatched 的应只有 lp-y,实际 %+v / %v", name, dispatched, err)
+		onTheRoad := map[string]bool{}
+		for _, d := range dispatched {
+			onTheRoad[d.Request.TaskID] = true
 		}
-		before := dispatched[0]
-		if err := fresh.lifecycle().Recover(dispatched[0]); err != nil {
+		if err != nil || len(dispatched) != 2 || !onTheRoad["lp-y"] || !onTheRoad["lp-fs"] {
+			t.Fatalf("%s: 重启前列 dispatched 的应只有 lp-y 与 lp-fs(在路上的那条),实际 %+v / %v", name, dispatched, err)
+		}
+		var before StoredTask
+		for _, d := range dispatched {
+			if d.Request.TaskID == "lp-y" {
+				before = d
+			}
+		}
+		if err := fresh.lifecycle().Recover(before); err != nil {
 			t.Fatalf("%s: 恢复 lp-y: %v", name, err)
 		}
 		after := lcGet(t, fresh, "lp-y")
@@ -459,7 +516,7 @@ func TestWithoutAStoreTheLifecycleChangesNothing(t *testing.T) {
 	}
 }
 
-// TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot 不经持久化的调用方(deliverTask 直接被调、存储里
+// TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot 不经持久化的调用方(Deliver 直接被调、存储里
 // 没有这条记录):帧没写出去,占坑时记上的在途要原样减回去,也不给它补记录。
 func TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
@@ -473,7 +530,7 @@ func TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot(t *testing.
 	}
 	t.Cleanup(func() { dispatchWrite = nil })
 
-	if _, err := r.deliverTask(r.agents.Conn("rb-nostore"), task); !errors.Is(err, errTaskNotWritten) {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("rb-nostore"), task); !errors.Is(err, errTaskNotWritten) {
 		t.Fatalf("没写出去应带「没写出去」的标记,实际 %v", err)
 	}
 	if got := r.agents.InFlight("rb-nostore"); got != 0 {

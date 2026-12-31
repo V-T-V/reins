@@ -1,8 +1,8 @@
 package main
 
-// 投递一条任务(deliverTask):租户中央闸、单帧上限、投递次数兜底、占坑(pending → dispatched)、
+// 投递一条任务(投递模块的 Deliver):租户中央闸、单帧上限、投递次数兜底、占坑(pending → dispatched)、
 // 在途计数、写帧,以及帧没写出去时的回退。各条投递路径(直接下发 / 上线补投 / 被拒后的补投 /
-// reaper 重投 / 批量重试 / DAG / cron)都经过这里。
+// reaper 重投 / 批量重试 / DAG / cron)都经过这里——别的文件只调 taskDispatcher 的方法(task_dispatcher.go)。
 
 import (
 	"context"
@@ -22,12 +22,13 @@ var dispatchWritten func(taskID string)
 // 测试用它确定性地模拟写失败——真把连接弄断的话,断开与补投谁先谁后要看调度。
 var dispatchWrite func(conn *wsConn, ctx context.Context, env proto.Envelope) error
 
-// deliverTask 投递一条任务,返回这次调用是不是真的把它投出去了(false + nil = 别的路径刚好抢先
+// Deliver 投递一条任务,返回这次调用是不是真的把它投出去了(false + nil = 别的路径刚好抢先
 // 投了同一条任务——它在路上,不算失败;补投据此知道自己的凭据没花出去)。
 //
 // P0-C3 修复:投递前 CAS 占坑(CASDispatchToPending),只允许 pending→dispatched。
-// 防止 reaper.tryRedispatch 与 dispatchPendingTasks 并发向 Agent 发同一任务两次。
-func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) {
+// 防止 reaper 的重投与上线补投并发向 Agent 发同一任务两次。
+func (d taskDispatcher) Deliver(conn *wsConn, task proto.TaskRequest) (bool, error) {
+	r := d.r
 	// 信封先于一切构造:构造失败时任务还留在 pending,不占坑、不计在途
 	env, err := proto.NewEnvelope(proto.TypeTaskRequest, "relay", task.AgentID, task)
 	if err != nil {
@@ -56,21 +57,35 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 			// 不发帧——发出去 Agent 那头会断连接,没 ACK、reaper 回退重投、再断,直到投递次数用完。
 			// 留 dispatchSlackBytes 的余量:入口只按类型 + 载荷量过,别把入口收下的任务在这里判成过大
 			if len(env.Payload) > maxTaskPayloadBytes+dispatchSlackBytes {
-				r.failOversizedTask(task, len(env.Payload))
-				return false, fmt.Errorf("%w: %s(%d 字节),已转 failed", errTaskTooLarge, task.TaskID, len(env.Payload))
+				if tr, err := r.failOversizedTask(task, len(env.Payload)); err != nil {
+					return false, fmt.Errorf("%w: %s(%d 字节),转 failed 没写成: %w", errTaskTooLarge, task.TaskID, len(env.Payload), err)
+				} else if tr.Changed {
+					return false, fmt.Errorf("%w: %s(%d 字节),已转 failed", errTaskTooLarge, task.TaskID, len(env.Payload))
+				}
+				// 没判成:任务已不在排队中(别的路径刚投出去 / 已终态)——不碰,交给下面的占坑按它当下的状态说
 			}
-			// E2/W1:maxAttempts 兜底,防 poison task 无限重投
+			// E2/W1:maxAttempts 兜底,防 poison task 无限重投。
+			// 判失败只认还在排队中的(lifecycle.FailPending):「次数用完」是投递之前读到的这一眼,判的时候别的路径
+			// 可能刚把最后一次投递投出去(Agent 手上在跑)——按过时的读数判会把它改成失败、在途减掉、落一条假结果。
+			// 没判成的不在这里下结论,同样交给下面的占坑(在路上的 = 已被别的路径投递,不算失败)。
 			if existing.Attempt >= MaxTaskAttempts {
-				log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
-				r.applyInFlight(r.mustFail(task.AgentID, existing, proto.TaskResult{
+				tr, err := r.lifecycle().FailPending(existing, proto.TaskResult{
 					TaskID: task.TaskID, Success: false,
 					Error: fmt.Sprintf("达到最大投递次数 %d", MaxTaskAttempts),
-				}))
-				metrics.Inc("failed")
-				if r.audit != nil {
-					r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
+				})
+				if err != nil {
+					log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed 没写成: %v", task.TaskID, MaxTaskAttempts, err)
+					return false, fmt.Errorf("任务 %s 超过最大投递次数(转 failed 没写成: %w)", task.TaskID, err)
 				}
-				return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
+				if tr.Changed {
+					log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
+					metrics.Inc("failed")
+					if r.audit != nil {
+						r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
+					}
+					return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
+				}
+				log.Printf("[task] task=%s 次数已到 %d,但已不在排队中(状态 %s),不判失败", task.TaskID, MaxTaskAttempts, tr.From)
 			}
 		}
 		// P0-C3:占坑——只允许 pending→dispatched,防止并发重复投递;在途 +1 在帧写出去**之前**
@@ -108,7 +123,7 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 		// WS 写失败:这次投递不算。回退与在途都按生命周期模块的结果来——只回退还在 dispatched 的任务;
 		// 帧其实到了、Agent 已经 ACK / 回了结果的,不拖回 pending、在途也不动。
 		// 错误带着「没写出去」的标记——补投据此停下等重连;别的失败(这一条任务过不了这条连接)是跳过去看下一个
-		r.undoDispatch(task)
+		d.undoDispatch(task)
 		return false, fmt.Errorf("%w: %w", errTaskNotWritten, werr)
 	}
 	if dispatchWritten != nil {
@@ -146,6 +161,12 @@ func (r *Relay) agentSupports(agentID, taskType string) bool {
 // agentCapabilities 返回 Agent 能力列表。
 func (r *Relay) agentCapabilities(agentID string) []string {
 	return r.agents.Capabilities(agentID)
+}
+
+// undoDispatch 帧没写出去:这次投递不算。回退与在途都按生命周期模块的结果来——只回退还在 dispatched 的任务
+// (在途是在写帧之前加的,跟着减回去);任务已被 Agent 认领 / 已出结果 / 已被别的路径回退的什么都不动。
+func (d taskDispatcher) undoDispatch(task proto.TaskRequest) {
+	d.r.applyInFlight(d.r.lifecycle().RollbackDispatch(task))
 }
 
 // errTaskNotWritten 任务帧没写出去(连接不行了)。补投据此区分两种失败:这种该停下等重连

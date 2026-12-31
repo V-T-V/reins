@@ -194,7 +194,7 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	})
 	flusher.Flush()
 
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		writeSSE(w, flusher, "error", map[string]any{"task_id": task.TaskID, "message": fmt.Sprintf("投递失败: %v", err)})
 		flusher.Flush()
 		return

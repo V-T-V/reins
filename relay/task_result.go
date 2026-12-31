@@ -98,6 +98,5 @@ func (r *Relay) onTaskResult(agentID string, env *proto.Envelope) {
 	// 回退的到这里已经减过——修前完成的任务永远算在途,SelectBestAgent 的评分被历史累计带偏)。
 	// 空出来的位置留给被拒的任务:Agent 池满时退回 pending 的任务靠这个信号补投。
 	r.applyInFlight(finished)
-	r.backlog.slotFreed(agentID)
-	r.pumpIfRefused(agentID)
+	r.dispatcher().SlotFreed(agentID)
 }

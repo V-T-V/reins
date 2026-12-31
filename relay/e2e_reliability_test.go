@@ -40,7 +40,7 @@ func TestReaperRedispatchE2E(t *testing.T) {
 		t.Fatalf("reaper 后应为 pending，得到 %s", t1.Status)
 	}
 
-	// 2. 验证 reaper 回退后任务可被 ListTasksByStatus(StatusPending) 查到（供 dispatchPendingTasks 补投）
+	// 2. 验证 reaper 回退后任务可被 ListTasksByStatus(StatusPending) 查到（供 OnConnect 补投）
 	pending, _ := s.ListTasksByStatus(StatusPending)
 	found := false
 	for _, p := range pending {

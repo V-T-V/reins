@@ -10,9 +10,9 @@ import (
 
 // reaperLoop 周期扫描在途任务,回退超时项。
 //
-// 修复 P1-2(致命):dispatchTask 写 WS 失败或 Agent 离线后,任务永远卡在 dispatched,
+// 修复 P1-2(致命):Deliver 写 WS 失败或 Agent 离线后,任务永远卡在 dispatched,
 // at-least-once 语义失效。reaper 周期把"超时未完成"的任务回退 pending,
-// 下次 Agent 上线时 dispatchPendingTasks 自动补投。
+// 下次 Agent 上线时 OnConnect 自动补投。
 //
 // 超时阈值计算:
 //   - dispatched 状态:任务 timeout × 2(留足 ACK + 执行时间),最小 120s
@@ -63,7 +63,7 @@ func (r *Relay) reapStaleTasks() {
 				reapedDispatched++
 				metrics.Inc("reaped")
 				log.Printf("[reaper] 回退 dispatched→pending task=%s (超时 %ds)", t.Request.TaskID, staleSecs)
-				r.tryRedispatch(t)
+				r.dispatcher().Redispatch(t)
 			} // 已是终态或并发改动,skip(不重复执行)
 		}
 	}
@@ -87,24 +87,13 @@ func (r *Relay) reapStaleTasks() {
 				reapedAck++
 				metrics.Inc("reaped")
 				log.Printf("[reaper] 回退 acknowledged→pending task=%s (超时 %ds,Agent 可能崩溃)", t.Request.TaskID, staleSecs)
-				r.tryRedispatch(t)
+				r.dispatcher().Redispatch(t) // 目标在线就立刻补投;离线等它上线后补投
 			} // P0-C2:终态拒绝回退
 		}
 	}
 
 	if reapedDispatched+reapedAck > 0 {
 		log.Printf("[reaper] 本轮回退 %d dispatched + %d acknowledged", reapedDispatched, reapedAck)
-	}
-}
-
-// tryRedispatch 尝试立即补投(若目标 Agent 在线)。
-func (r *Relay) tryRedispatch(t StoredTask) {
-	conn := r.agents.Conn(t.Request.AgentID)
-	if conn == nil {
-		return // Agent 离线，等上线后 dispatchPendingTasks 补投
-	}
-	if err := r.dispatchTask(conn, t.Request); err != nil {
-		log.Printf("[reaper] 立即补投 task=%s 失败(等 Agent 重连): %v", t.Request.TaskID, err)
 	}
 }
 

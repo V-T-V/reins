@@ -71,18 +71,24 @@ func (r *Relay) rejectOversizedPayload(w http.ResponseWriter, id Identity, task 
 }
 
 // failOversizedTask 投递这一步兜底:超大的任务不发帧,直接转 failed 并写明原因(任务不在存储里就什么都不做)。
-func (r *Relay) failOversizedTask(task proto.TaskRequest, size int) {
+// 只判还在排队中的(lifecycle.FailPending):别的路径刚把它投出去的、已终态的都不碰——指标 / 审计 / 日志也只记真判了的。
+// 没判成时 Changed=false,由调用方按任务当下的状态继续说(在路上的 = 已被别的路径投递)。
+func (r *Relay) failOversizedTask(task proto.TaskRequest, size int) (Transition, error) {
 	if r.store == nil {
-		return
+		return Transition{TaskID: task.TaskID, AgentID: task.AgentID}, nil
 	}
 	cur, _ := r.store.GetTask(task.TaskID) // 转换接着用这份记录,不再读
-	if cur == nil || taskTerminal(cur.Status) {
-		return
+	if cur == nil {
+		return Transition{TaskID: task.TaskID, AgentID: task.AgentID}, fmt.Errorf("任务 %s 不在存储里", task.TaskID)
 	}
-	r.applyInFlight(r.mustFail(task.AgentID, cur, proto.TaskResult{
+	tr, err := r.lifecycle().FailPending(cur, proto.TaskResult{
 		TaskID: task.TaskID, Success: false,
 		Error: fmt.Sprintf("任务体过大(%d 字节),上限 %d MiB:没有投递——这一帧发出去 Agent 会断开连接", size, maxTaskPayloadBytes>>20),
-	}))
+	})
+	if err != nil || !tr.Changed {
+		return tr, err
+	}
+	r.applyInFlight(tr)
 	metrics.Inc("failed")
 	log.Printf("[task] task=%s 任务体 %d 字节超过上限,转 failed(没有投递)", task.TaskID, size)
 	if r.audit != nil {
@@ -91,4 +97,5 @@ func (r *Relay) failOversizedTask(task proto.TaskRequest, size int) {
 			Detail: fmt.Sprintf("投递前兜底:%d 字节,上限 %d MiB", size, maxTaskPayloadBytes>>20),
 		})
 	}
+	return tr, nil
 }

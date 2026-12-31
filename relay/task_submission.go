@@ -75,7 +75,7 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 	}
 	// C9 命令安全策略校验：拦截高危命令。
 	// P1-7 修复(2026-09-14):校验必须在离线缓存分支**之前**——否则高危命令发给
-	// 离线 Agent 会以 202 缓存绕过策略,等 Agent 上线由 dispatchPendingTasks
+	// 离线 Agent 会以 202 缓存绕过策略,等 Agent 上线由 OnConnect
 	// 补投时无二次校验,命令直达 Agent(与 P1-1 批量路径绕过同构)。
 	if err := r.policy.CheckCommandPayload(task.Type, task.Payload); err != nil {
 		log.Printf("[policy] 拦截高危任务 task=%s type=%s: %v", task.TaskID, task.Type, err)
@@ -95,12 +95,12 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusForbidden, errMap(err))
 		return
 	}
-	// H-2:离线分支——缓存为 pending,Agent 上线后由 dispatchPendingTasks 补投。
+	// H-2:离线分支——缓存为 pending,Agent 上线后由 OnConnect 补投。
 	//
 	// 2026 修复(既有缺陷,非本次加固引入):原实现在这里直接 202「任务已缓存待投递」并返回,
 	// 而下面 C4 的 SaveTask 在它之后——**任务从未落盘**。CLI 还会据此打印「已缓存,上线后
 	// 自动投递」,实际是被静默丢弃,连审计都没有。现在真正落盘;未启用持久化时如实拒绝,
-	// 不再假称已缓存。补投时仍过 dispatchTask 的租户中央闸(只经同租户连接投递)。
+	// 不再假称已缓存。补投时仍过 Deliver 的租户中央闸(只经同租户连接投递)。
 	conn := r.agents.Conn(task.AgentID)
 	caps := r.agentCapabilities(task.AgentID)
 	if conn == nil {
@@ -181,7 +181,7 @@ func (r *Relay) handlePostTask(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("转发任务失败: %w", err)))
 		return
 	}

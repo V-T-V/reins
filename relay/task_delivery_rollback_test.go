@@ -43,7 +43,7 @@ func TestAWriteFailureReportedAfterTheAgentAckedDoesNotSendTheTaskAgain(t *testi
 	}
 	writeForRealThenFail(t, s, task.TaskID, StatusAcknowledged)
 
-	if _, err := r.deliverTask(r.agents.Conn("rb-ack"), task); err == nil {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("rb-ack"), task); err == nil {
 		t.Fatalf("写失败应当作投递失败回报给调用方")
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -78,7 +78,7 @@ func TestAWriteFailureReportedAfterTheTaskFinishedCountsTheInFlightSlotOnce(t *t
 	}
 	writeForRealThenFail(t, s, task.TaskID, StatusCompleted)
 
-	if _, err := r.deliverTask(r.agents.Conn("rb-done"), task); err == nil {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("rb-done"), task); err == nil {
 		t.Fatalf("写失败应当作投递失败回报给调用方")
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -113,7 +113,7 @@ func TestAWriteFailureBeforeTheFrameReachedTheAgentRollsTheDeliveryBack(t *testi
 	dispatchWrite = func(*wsConn, context.Context, proto.Envelope) error { return errors.New("连接已断") }
 	t.Cleanup(func() { dispatchWrite = nil })
 
-	if _, err := r.deliverTask(r.agents.Conn("rb-none"), second); !errors.Is(err, errTaskNotWritten) {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("rb-none"), second); !errors.Is(err, errTaskNotWritten) {
 		t.Fatalf("没写出去应带「没写出去」的标记,实际 %v", err)
 	}
 	if st, attempt := taskStatus(s, second.TaskID); st != StatusPending || attempt != 1 {

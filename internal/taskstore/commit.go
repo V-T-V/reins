@@ -1,6 +1,6 @@
 package taskstore
 
-// 任务终态的原子操作(2026-12-30 Relay 架构优化 PR 3):结果提交、取消、认领各是一个事务,
+// 任务终态的原子操作(2026-12-30 Relay 架构优化 PR 3;2026-12-31 PR 4 加 FailPending):结果提交、取消、认领各是一个事务,
 // 并且把「转换之前任务是什么状态」交给调用方——在途计数该不该动,只看这个,调用方不必再读一遍、也不会读到过时的。
 // 修前 Relay 分两步调 SaveResult + UpdateTaskStatus:第二个结果覆盖第一个,两步之间出错时对外效果照发。
 
@@ -95,6 +95,63 @@ func (s *Store) RecordResult(taskID string, r proto.TaskResult, status string) (
 		out.Changed, out.ResultSaved = true, true
 		return nil
 	})
+	return out, err
+}
+
+// FailPending Relay 自己判失败的原子提交(投递前的兜底:任务体过大 / 超过投递次数):一个写事务里「落结果 + 转 failed」,
+// 但**只认还在排队中的**。判失败依据的是投递之前读到的那一眼,判的时候任务可能刚被别的路径投出去——Agent 手上在跑;
+// 这时什么都不动(Changed=false)、结果也不落(没有结局的任务不该有结果)。已终态的同理。任务不存在返回 error。
+//
+// 与 RecordResult 的分工:那个是 Agent 回结果,在路上的任务正该被它结束;这个是 Relay 自己判,只能判还没投出去的。
+// 结果只看 Batch 返回的 error 与 out(闭包重跑时 out 从零重算,同 RecordResult)。
+func (s *Store) FailPending(taskID string, r proto.TaskResult) (ResultCommit, error) {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return ResultCommit{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return ResultCommit{}, ErrStoreClosed
+	}
+	var out ResultCommit
+	err = s.db.Batch(func(tx *bolt.Tx) error {
+		out = ResultCommit{}
+		bucket := tx.Bucket([]byte(bucketTasks))
+		raw := bucket.Get([]byte(taskID))
+		if raw == nil {
+			return fmt.Errorf("任务 %s 不存在", taskID)
+		}
+		var current StoredTask
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("任务 %s 解析失败: %w", taskID, err)
+		}
+		out.Prev = current.Status
+		if current.Status != StatusPending {
+			return errTaskNotPending
+		}
+		if err := tx.Bucket([]byte(bucketResults)).Put([]byte(taskID), data); err != nil {
+			return err
+		}
+		current.Status = StatusFailed
+		saved, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
+		idxBucket.Delete(statusKey(StatusPending, taskID))
+		if err := idxBucket.Put(statusKey(StatusFailed, taskID), []byte{}); err != nil {
+			return err
+		}
+		if err := bucket.Put([]byte(taskID), saved); err != nil {
+			return err
+		}
+		out.Changed, out.ResultSaved = true, true
+		return nil
+	})
+	if errors.Is(err, errTaskNotPending) {
+		return out, nil // 不在排队中:对外是「没改 + 没报错」
+	}
 	return out, err
 }
 

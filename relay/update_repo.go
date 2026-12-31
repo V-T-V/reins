@@ -549,7 +549,7 @@ func (r *Relay) handleUpdateApply(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("下发 update 任务失败: %w", err)))
 		return
 	}

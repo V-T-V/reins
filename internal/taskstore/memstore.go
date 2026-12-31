@@ -341,6 +341,25 @@ func (s *MemoryStore) RecordResult(taskID string, r proto.TaskResult, status str
 	return out, nil
 }
 
+// FailPending 与 Store 同语义(见 commit.go):只把还在排队中的任务转 failed 并落结果;其余状态什么都不动、结果也不落。
+func (s *MemoryStore) FailPending(taskID string, r proto.TaskResult) (ResultCommit, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return ResultCommit{}, fmt.Errorf("任务 %s 不存在", taskID)
+	}
+	out := ResultCommit{Prev: t.Status}
+	if t.Status != StatusPending {
+		return out, nil
+	}
+	cp := r
+	s.results[taskID] = &cp
+	t.Status = StatusFailed
+	out.Changed, out.ResultSaved = true, true
+	return out, nil
+}
+
 // CancelTask 与 Store 同语义:不在终态的 → cancelled;已在终态的不动。
 func (s *MemoryStore) CancelTask(taskID string) (string, bool, error) {
 	s.mu.Lock()

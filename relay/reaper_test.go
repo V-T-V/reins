@@ -110,9 +110,9 @@ func TestMaxAttemptsPreventsPoisonTask(t *testing.T) {
 	r := NewRelay(Config{})
 	r.WithStore(s)
 
-	// dispatchTask 应因 maxAttempts 拒绝（ghost agent 不在线，conn 为 nil 也不影响——
+	// Deliver 应因 maxAttempts 拒绝（ghost agent 不在线，conn 为 nil 也不影响——
 	// 检查在写 WS 前）
-	err := r.dispatchTask(&wsConn{id: "fake"}, task)
+	_, err := r.dispatcher().Deliver(&wsConn{id: "fake"}, task)
 	if err == nil {
 		t.Fatal("达到 maxAttempts 的任务应被拒绝投递")
 	}
