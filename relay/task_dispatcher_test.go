@@ -96,9 +96,9 @@ func TestReconnectRedispatchOnlyDeliversTheAgentsOwnTasks(t *testing.T) {
 // 平时任务在提交路径上直接下发,补投只在被拒状态下替它代劳——每来一个结果就去翻一遍清单是白花的。
 func TestAResultForAnAgentThatWasNeverRefusedDoesNotScanTheQueue(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
-	a := lcOnline(t, srv, r, "rc-calm", func(string) {})
 	cs := &countingStore{TaskStore: s}
-	r.WithStore(cs)
+	r.WithStore(cs) // 换存储要在 Agent 连上来之前:连接一建立,服务端那头就开始经 r.store 读排队清单
+	a := lcOnline(t, srv, r, "rc-calm", func(string) {})
 	dcCreate(t, s, rcTask("rc-queued-elsewhere", "rc-absent"), StatusPending, 0, "") // 队列里有别人的任务:翻了清单就有东西可补
 	submitBacklogTask(t, r, s, "rc-calm", "rc-calm-1")
 	waitInFlight(t, r, "rc-calm", 1, "下发之后")

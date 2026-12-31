@@ -392,11 +392,20 @@ func TestRestartRecoveryPutsUnacknowledgedTasksBackAndLeavesTheRest(t *testing.T
 
 		fresh := lcRelay(r.store, lcTableAgent) // 新进程:同一份存储,内存里的计数是空的
 		dispatched, err := fresh.store.ListTasksByStatus(StatusDispatched)
-		if err != nil || len(dispatched) != 1 || dispatched[0].Request.TaskID != "lp-y" {
-			t.Fatalf("%s: 重启前列 dispatched 的应只有 lp-y,实际 %+v / %v", name, dispatched, err)
+		onTheRoad := map[string]bool{}
+		for _, d := range dispatched {
+			onTheRoad[d.Request.TaskID] = true
 		}
-		before := dispatched[0]
-		if err := fresh.lifecycle().Recover(dispatched[0]); err != nil {
+		if err != nil || len(dispatched) != 2 || !onTheRoad["lp-y"] || !onTheRoad["lp-fs"] {
+			t.Fatalf("%s: 重启前列 dispatched 的应只有 lp-y 与 lp-fs(在路上的那条),实际 %+v / %v", name, dispatched, err)
+		}
+		var before StoredTask
+		for _, d := range dispatched {
+			if d.Request.TaskID == "lp-y" {
+				before = d
+			}
+		}
+		if err := fresh.lifecycle().Recover(before); err != nil {
 			t.Fatalf("%s: 恢复 lp-y: %v", name, err)
 		}
 		after := lcGet(t, fresh, "lp-y")
