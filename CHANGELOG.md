@@ -2,6 +2,81 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — v5.1.0 升级须知（从 v5.0.0 升级先看这里）
+
+这一版以修复为主：自 v5.0.0（2026-11-30）以来的 62 节改动都在下面，没有删除任何 API、参数或配置项，按默认配置部署的不用改配置就能升级。**下面这些变化会让习惯了旧行为的脚本、告警或自动化出错**——升级前逐条核对；每一条的来龙去脉在下面对应的那一节里。
+
+#### 先升级的两头（安全）
+
+- **自更新的下载地址**：v4.8.0 ~ v5.0.0 的 Relay 与 Agent 都含「下载地址可被操作员改写、Agent 带着凭证去取」——两头都升级最好，只升一头也能挡住。没配 `-external-url` 时，download 模式的更新任务按 Agent 自己连进来的地址拼（此前按操作员请求的 Host）；操作员和 Agent 经不同域名 / 端口访问 Relay 的部署，Agent 现在去自己连的那个地址取包；拼不出 Agent 连得上的地址时降级内联。
+- **控制台与安装脚本**：任务结果里的 `image` 字段只渲染内嵌位图；`/install.ps1` 不再把带非常规字符的 Host 头原样拼进脚本——经反代 / 改写 Host 的部署请配 `-external-url`，这类请求现在回 400。
+- **路径策略**：经指向允许根之外的链接目录（junction / 符号链接）写入新文件从放行变成拒绝；黑名单开始对真实路径生效。
+- **默认命令策略从 32 条加到 34 条**：`Stop-Service -Name WinDefend`、`Set-MpPreference -DisableRealtimeMonitoring $true` 这类命令 Relay 与 Agent 都拒绝。
+
+#### 上限与超时（超了拿到 4xx，此前能过）
+
+- 请求体按入口限、读之前就拒（413）：小入口 1 MiB、任务类 17 MiB、编排 `/api/dag` 64 MiB、注册与续签 64 KiB。任务体上限 16 MiB、定时规则请求体 1 MiB、更新包 512 MiB、脚本 8 MiB、Secret 请求体 64 KiB。上限都是常量，没做成配置项。
+- 请求体停住不发：30 秒后 408 并关掉连接（凭据不对的上传 5 秒 401）。
+- 结果的 stdout / stderr 超过 8 MiB 只保留开头 8 MiB（`TaskResult` 多 `truncated` / `stdout_bytes` / `stderr_bytes`）；闸之前排进存储的超大任务投递时转 failed。
+- 审计查询 / 导出：匹配超过 20000 条时只可翻**最新的** 20000 条（应答带 `truncated`）；参数写错回 400（此前悄悄按默认值算）；`since=0` 是不限时间。
+- Relay 等隧道 ready 的上限 10 秒 → 15 秒；隧道开着却 60 秒没有人轮询会被 Relay 关掉。
+
+#### Relay API：同一个请求，应答变了
+
+- 同一个 `task_id` / `transfer_id` / `tunnel_id` / cron 规则 ID 已在进行中或已存在：**409**（此前 200，互相覆盖或顶掉先到的）。`POST /api/tasks` 与 `/api/tasks/stream` 并发重复提交恰好一个 202。
+- 传输被 Agent 拒绝时按种类回：文件不存在 404、路径或 ID 被占用 409、偏移越界 400、Agent 那头打开失败 500；403 只表示路径策略拒绝（此前一律 403）。上传的 `?sha256=` 不是 64 位十六进制一律 400。
+- 隧道：`/api/tunnel/poll` 对不存在 / 已关闭的隧道回 404（此前挂成空流），同一隧道第二条轮询流 409；`/api/tunnel/data` 对已关闭的隧道 404；Agent 在回 ready 之前断线时上传 / 下载 / 开隧道 502。
+- 定时任务：`DELETE /api/crons/{id}` 删不存在的规则 404；删规则会把它攒下的排队任务一并作废（应答多 `cancelled_pending`）；`@every` 不足 1 秒 400；规则 ID 只允许字母数字与 `. _ -`、最长 64；**省略 `enabled` 现在是启用**（此前 = 禁用；CLI `cron add --disabled` 已改成显式写 `enabled:false`）。新增 `/api/crons/{id}/enable` 与 `disable`。
+- `POST /api/tasks/cancel`：排队中的任务不经 Agent 直接作废；任务已经结束的仍回 202、`status` 是它当下的状态（此前恒为 `cancelled`）；取消帧已转给 Agent 但状态没写进存储回 500。
+- Secret：只给 `ttl` 不给 `one_time` 的凭据现在是**一次性的**（此前可重复读）；`ttl` 为负或超过 9223372036 秒 400。脚本库：名字含控制字符 / Windows 设备名 / `< > : " | ? *`、结尾的点或空格 400。
+- 同一个任务的结果：第二个结果不覆盖第一个、不再告警、不再记指标；结果写不进存储时不算完成（不广播、不动在途），审计里留一笔「没写进存储」，任务等超时回收重投。
+- `GET /api/audit/export` 的 200 应答多了 `Content-Disposition`（带时间戳的文件名）。
+- 清单有序了：`GET /api/agents`、`batch status` 的 `states` 等按 Agent ID 升序（此前是 map 遍历序）。靠「后注册的排在后面」之类顺序假设的脚本要改。
+- 自己消费 `/api/tasks/stream` 或 `/api/events` 里 `task_progress` 的程序：`step=stdout` 的那一类是输出，不是进度文案，按进度展示的要跳过（只有新 Agent 会发）。
+
+#### CLI 脚本：退出码与输出
+
+- **失败不再退出 0**：`task result --watch` 任务失败 2、跟踪中断或超时 3；`batch watch` 有目标失败 2、中断 3；`dag status -w` 没全部成功 2；`exec` 有 Agent 失败 2；运维命令（service / proc / net / find / config…）远端任务失败 2、等待超时 3；Relay 回 403 → 5；`update rollback` 失败 1；分片传输被明确拒绝 5（策略拦截）/ 4（文件不存在）。
+- **参数写错报错**（退出码 1）：拼错的 flag、多出来的位置参数此前被忽略或按默认值，现在停——有意的。不认识的参数一律报错。
+- **`-o json` 的 stdout 只有 JSON**：给人看的文字（横幅、提示、进度、表格、help）挪到 stderr；69 个子命令在 JSON 模式下从「文字 / 没有」变成 JSON 文档。靠 `2>&1` 并流再解析的脚本要改。
+- 输出格式变了：`find name` / `find grep` 不再是表格；分片传输的合并失败多一种输出 `MERGE_FAIL sha got=… want=…`，列分片多一列 SHA256；`tag add` / `tag remove` 如实报错（标签在 Agent 的 `config.json` 里，要在 Agent 上改后重启）。
+- 服务名 / 进程名按字面量匹配：`service stop 'sql*'` 这类靠通配符「能用」的写法现在找不到、报错。
+- cron 任务与规则的 ID 形态变了（`cron-<规则 ID>-<纳秒戳>`）；按旧格式解析的脚本要改。
+- `workflow run` 的 `${var}` 改成单遍替换（变量值里再出现 `${…}` 不再展开，与 `deploy run` 一致）。
+- `deploy batch` 报「尚未实现」（此前是「未知子命令」）；`config set` 对不存在的文件从「新建」变成失败。
+
+#### Agent
+
+- 结果队列里同一条结果连续 10 次发送失败后会被丢掉（此前永久堵住后面的结果）；靠 Relay 超时重投兜底。
+- 服务管理命令（`uninstall` / `stop` / `status` / `start`）的服务名跟着配置走（此前恒为 `reins-agent`；按默认名字装的不受影响）；服务模式下 `heartbeat` 不到 5 秒、`auto_update` 不到 1 分钟会被修正；配置里 `15s` / `1h` 这类时长写法现在合法。
+- Windows 的内联 PowerShell 任务改走 stdin：stderr 是纯文本（没有 CLIXML），语法错误是 `reins syntax error: …` 三种行；**顶层 `param` 块现在生效**（带强制参数、没传值的脚本以 1 退出）；脚本里读 `[Environment]::CommandLine` 看不到自己的脚本了。
+- 执行器 panic 的任务回 `success:false`（此前 Agent 进程带崩、任务没有结果）；`exec -c` 与 SDK 的 `RunCommand` 在 Linux / macOS 的 Agent 上现在真的执行（此前被 Relay 拒绝）。
+- 被拒（`pool_full`）的任务会自动补投。**升级重启、Agent 重连时，此前卡在 pending 的任务会被一并下发**——里面有已经不想执行的旧任务的话，升级前先取消。投递次数（Attempt）的口径变小：一次投递记一次，被拒的投递不计数。
+
+#### 文件传输
+
+- 不带哈希的上传中断之后重传**从头传**（此前接着传，可能装上错文件）；目标机上带摘要的上传进行中多一个 `<目标>.part.hashck`。
+- 没传完的下载从「正常结束」变成「连接出错」（CLI / SDK 读 body 得到错误），不再是一个看着完整的半截文件；没查到远端哈希的下载收尾多一行「⚠️ 没有做整文件校验」。
+- 分片：续传按内容认片；下载进行中目录里多一个 `<目标>.ftpart.json`；合并任务带预期哈希；Linux / macOS Agent 上超过 50MB 的 `file download` 走分片下载 + 整文件 SHA256 校验；查哈希 / 列分片 / 合并的超时随文件大小走。
+- 上传中断之后 Agent 上会留下 `.part`（等续传，workspace 顶层 2 小时后清掉）；Agent 重启之前留下的 `.part` 不再被清扫。
+- 指标：没传完的下载记 `download_fail`（以前只要写出过字节就记 `download_success`）；审计多 `file_upload_aborted` / `file_download_aborted`。
+- 同一个 transferID 的第二个 `file_xfer_init`（旧会话还在时）被拒绝。
+
+#### 批次与编排
+
+- `status: finished` / SSE 的 `done` / `batch watch` 的收尾从「投递完」变成「每个目标都有了执行结局」（Agent 掉线又没回来时最多再等 2 × 任务超时 + 30 秒）；`succeeded / failed / success_rate` 从投递口径变成执行口径。靠「finished = 都投出去了」的脚本要改。
+
+#### 其它
+
+- Webhook：Slack / 钉钉 / 企业微信三家的地址现在按那家的格式发（此前发通用 JSON、被三家拒收；可用前缀 `slack=` / `dingtalk=` / `wecom=` / `json=` 指定）；钉钉 / 企业微信每个地址 3 秒至多一条；发不出去记 `webhook_failed`；`task_failed` 的 `data` 多 `exit_code` 与 `stderr_tail`。
+- 控制台页面：「实时结果流」挪到「任务执行」；Agent 掉线后从列表里消失；「下载」改成 POST；「SIEM 导出」在原页面里下载、一次最多 20000 条；终端里按 Enter 执行命令。
+- Go SDK：`CronRule` 多六个字段；错误文案带 Relay 的原因；`Tasks().Run` 被取消 / 终态没有结果时返回错误；`Upload` / 下载不再受 60 秒限制。MCP：多 `reins_cron_enable` / `reins_cron_disable` 两个工具，`reins_cron_delete` 的应答变成对象，参数不对不再下发。
+- `Store.Close()` 要等正在进行的读写返回才关库。
+
+#### 混搭（新 Relay + 旧 Agent，或反过来）
+
+- 协议上都是「新字段可选、旧的一头不读」，按代码说互通；除文件传输与隧道那几处（各自那一节里写了差别）外，混搭组合没有在真机上跑过。
+
 ## [未发布] — 2026-12-31 结果 / 取消 / 认领做成原子操作，修掉结果与取消的竞态（1491 → 1502；架构优化 PR 3 / 7）
 
 Relay 架构优化的第三步。方案要求「存储原子操作对 bbolt 与内存同一契约」「Lifecycle 独占持久化的状态转换」——这一批把「落结果 + 改状态」「取消」「认领」各做成一个写事务，转换之前的状态由存储在同一个事务里报出来；对外效果（指标 / 审计 / 批次进度 / webhook / 广播 / 在途）只在提交真的落盘之后做。修前「落结果」与「改状态」是两步，写不写得进去都往下走。
