@@ -2,7 +2,7 @@ package main
 
 // 回流帧的契约表(2026-12-31 Relay 架构优化 PR 5):Agent 回来的四种任务帧(task_result / task_ack / task_nack /
 // task_progress)在各种处境下做什么、不做什么——状态与次数、结果落没落、四个累计指标、审计、webhook、控制台广播、
-// 在途计数、被拒状态,一行一个处境。收进结果处理模块之前先按现在的入口(results().OnResult 等)写好、跑绿,收进去之后原样绿。
+// 在途计数、被拒状态,一行一个处境(19 行)。收进结果处理模块之前先按现在的入口(results().OnResult 等)写好、跑绿,收进去之后原样绿。
 //
 // 每一行直接调处理函数(不走 WS):帧的归属只看 agent_id,处理本身不依赖连接;在途计数记在注册表的 Agent 条目上,
 // 所以两个 Agent 先登记上(lcRelay / Register,不开连接)。异步的只有审计落盘与 webhook 投递:等到期望的条数,
@@ -256,6 +256,8 @@ func TestResultContract(t *testing.T) {
 			want: and(want(StatusAcknowledged, 1, false), func(x *rcSeen) { x.acked, x.inFlight = 1, 1 })},
 		{name: "结束之后才到的认领:不动", scene: rcCompleted, frame: proto.TypeTaskAck,
 			want: want(StatusCompleted, 1, true)},
+		{name: "别的 Agent 的任务的认领:丢弃,不改状态", scene: rcDispatched, owner: rcOther, from: rcOwner, frame: proto.TypeTaskAck,
+			want: and(want(StatusDispatched, 1, false), func(x *rcSeen) { x.auditReject, x.rejectTenant, x.inFlight = 1, rcTenant, 1 })},
 		// —— task_nack ——
 		{name: "拒收(池满):退回排队中、次数退回去、进入被拒状态", scene: rcDispatched, frame: proto.TypeTaskNack,
 			want:    and(want(StatusPending, 0, false), func(x *rcSeen) { x.nacked, x.refused = 1, true }),
@@ -265,6 +267,8 @@ func TestResultContract(t *testing.T) {
 			backoff: backlogFirstRetry},
 		{name: "结束之后才到的拒收:任务不动(计数照记——它数的是收到的帧)", scene: rcCompleted, frame: proto.TypeTaskNack,
 			want: and(want(StatusCompleted, 1, true), func(x *rcSeen) { x.nacked = 1 })},
+		{name: "别的 Agent 的任务的拒收:丢弃,不回退、不进被拒状态(帧也没被收下,不计数)", scene: rcDispatched, owner: rcOther, from: rcOwner, frame: proto.TypeTaskNack,
+			want: and(want(StatusDispatched, 1, false), func(x *rcSeen) { x.auditReject, x.rejectTenant, x.inFlight = 1, rcTenant, 1 })},
 		// —— task_progress ——
 		{name: "进度帧:原样广播", scene: rcDispatched, frame: proto.TypeTaskProgress,
 			want: and(want(StatusDispatched, 1, false), func(x *rcSeen) { x.broadcast, x.inFlight = 1, 1 })},
