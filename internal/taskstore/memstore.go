@@ -225,12 +225,14 @@ func (s *MemoryStore) DeleteTask(taskID string) error {
 	return nil
 }
 
+// CASDispatchToPending 与 Store 同语义:pending → dispatched;任务不存在 / 已在别的状态都报错
+// (任务不存在也报错:2027-01-01 Relay 架构优化 PR 7,此前「不在 store 就允许投递」)。
 func (s *MemoryStore) CASDispatchToPending(taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.tasks[taskID]
 	if !ok {
-		return nil // 不在 store,允许投递
+		return fmt.Errorf("任务 %s 不存在", taskID)
 	}
 	if t.Status != StatusPending {
 		return fmt.Errorf("任务 %s 状态 %s,跳过", taskID, t.Status)

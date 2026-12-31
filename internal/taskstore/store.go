@@ -215,7 +215,11 @@ func (s *Store) UpdateTaskStatus(taskID, newStatus string) error {
 
 // CASDispatchToPending 原子 CAS:只允许 pending→dispatched 转换成功。
 // 用于 P0-C3 修复:dispatchTask 投递前占坑,防止并发重复投递。
-// 返回 nil 表示 CAS 成功(本调用方获得投递权),返回 error 表示已被投递/终态。
+// 返回 nil 表示 CAS 成功(本调用方获得投递权),返回 error 表示已被投递 / 终态 / 任务不存在 / 记录读不出来。
+//
+// 任务不存在与记录读不出来都报错(2027-01-01 Relay 架构优化 PR 7):此前「不在 store 就允许投递」是给不经持久化的调用方
+// 留的——开着持久化的投递现在先拒「不在存储里」的任务,没有这样的调用方了,留着就是一扇旁路(绕过入口直接调投递,存储这头放行);
+// 记录读不出来时返回 nil 更糟——放行了,记录却没改成 dispatched,之后还会再投。
 func (s *Store) CASDispatchToPending(taskID string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -226,11 +230,11 @@ func (s *Store) CASDispatchToPending(taskID string) error {
 		bucket := tx.Bucket([]byte(bucketTasks))
 		raw := bucket.Get([]byte(taskID))
 		if raw == nil {
-			return nil // 任务不在 store(非持久化模式),允许投递
+			return fmt.Errorf("任务 %s 不存在", taskID)
 		}
 		var current StoredTask
 		if err := json.Unmarshal(raw, &current); err != nil {
-			return nil // 解析失败,不阻塞投递
+			return fmt.Errorf("任务 %s 解析失败: %w", taskID, err)
 		}
 		// 只允许从 pending 转为 dispatched(占坑)
 		// 已是 dispatched/acknowledged 说明并发投递,跳过(幂等)

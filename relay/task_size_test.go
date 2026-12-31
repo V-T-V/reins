@@ -53,6 +53,12 @@ func b41BigPayload(n int) map[string]any {
 	return map[string]any{"lang": "ps1", "content": b.String()}
 }
 
+// b41StreamGuard 流式入口那条请求最多等多久。它只是防挂死的上限,不是被测的性质(被测的是状态码):
+// 修前流式端点对超大任务回一个一直开着的 SSE 流,所以不能像别的入口那样把正文读完。
+// 原先写 3 秒,平常够用;竞态检测下 18 MB 的请求体 3 秒发不完(2027-01-01 PR 6 的门禁里本机 `-race` 三跑三红,
+// 报的是 Client.Timeout 而不是状态码不对)——放到 15 秒(2027-01-01 PR 7)。
+const b41StreamGuard = 15 * time.Second
+
 // b41PostTimed 发请求但最多等 d(流式端点在修前会回一个一直开着的 SSE 流——状态码到了就不等正文)。
 func b41PostTimed(t *testing.T, srv *httptest.Server, path, token string, body any, d time.Duration) int {
 	t.Helper()
@@ -190,7 +196,7 @@ func TestOversizedPayloadIsRejectedAtEveryEntryPoint(t *testing.T) {
 		t.Run(c.what, func(t *testing.T) {
 			post := func(id string, p map[string]any) int {
 				if c.timed {
-					return b41PostTimed(t, srv, c.path, isoAdmin, c.body(id, p), 3*time.Second)
+					return b41PostTimed(t, srv, c.path, isoAdmin, c.body(id, p), b41StreamGuard)
 				}
 				return isoRequest(t, srv, "POST", c.path, isoAdmin, c.body(id, p)).code
 			}
