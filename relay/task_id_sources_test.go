@@ -378,14 +378,40 @@ func TestRelayTaskIDGeneratorsGoThroughUniqueNano(t *testing.T) {
 		}
 
 		var dispatched atomic.Int32
+		var mu sync.Mutex
+		seen := map[string]bool{}
 		d := newBatchDispatcher(func(_ context.Context, _ string, task proto.TaskRequest) (string, error) {
 			dispatched.Add(1)
+			mu.Lock()
+			seen[task.TaskID] = true
+			mu.Unlock()
 			return task.TaskID, nil
 		})
+		// 异步引擎自己不生成随机号:目标的任务号只由〔批次, Agent〕决定(batchTaskID)——同一个目标重试时任务号不变,
+		// 重投的是同一条任务记录(2027-01-01 下一轮第一批)。3 个目标 3 个不同的号,uniqueNano 一次都不调;
+		// 不撞号靠的是批次号(下面那一段)。
 		before = calls.Load()
 		d.Dispatch(context.Background(), BatchRequest{BatchID: "b1", AgentIDs: []string{"a1", "a2", "a3"}, Type: proto.TaskPowerShell, Payload: []byte("{}")})
-		if got := calls.Load() - before; got != 3 {
-			t.Fatalf("异步批量引擎应给 3 个目标各生成一个 ID(调用 3 次),实际 %d 次", got)
+		if got := calls.Load() - before; got != 0 {
+			t.Fatalf("异步批量引擎的任务号由〔批次, Agent〕决定,不该自己生成随机号(uniqueNano 调用 0 次),实际 %d 次", got)
+		}
+		mu.Lock()
+		ids := seen
+		mu.Unlock()
+		if dispatched.Load() != 3 || len(ids) != 3 {
+			t.Fatalf("3 个目标应各有一个不同的任务号,实际投递 %d 次、任务号 %v", dispatched.Load(), ids)
+		}
+		for _, aid := range []string{"a1", "a2", "a3"} {
+			if !ids["batch-b1-"+aid] {
+				t.Errorf("目标 %s 的任务号应是 batch-b1-%s,实际 %v", aid, aid, ids)
+			}
+		}
+
+		// 异步端点每提交一个批次,批次号经 uniqueNano 生成一次(带随机后缀)——引擎里所有目标的任务号都挂在它下面
+		before = calls.Load()
+		isoWantCode(t, isoRequest(t, srv, "POST", "/api/batch", isoAdmin, map[string]any{"tag": "env=prod", "type": proto.TaskPowerShell, "payload": map[string]any{"command": "Get-Date"}}), http.StatusAccepted, "异步批量")
+		if got := calls.Load() - before; got != 1 {
+			t.Fatalf("异步批量端点的批次号应由 uniqueNano 生成(调用 1 次),实际 %d 次", got)
 		}
 	})
 

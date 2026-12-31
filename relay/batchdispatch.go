@@ -8,7 +8,9 @@
 // 设计要点:
 //   - 复用现有 Deliver(WS 转发),不重复实现投递路径。
 //   - 结果聚合:监听 EventBus 的 task_result 事件,按 batchID 关联。
-//   - 幂等:依赖 TaskStore 的 CAS 机制,重试不会重复执行已成功的任务。
+//   - 幂等:一个目标的任务号只由〔批次, Agent〕决定(batchTaskID),重试重投的是同一条任务记录——靠 TaskStore 的 CAS
+//     (pending → dispatched)同一条任务不会同时投两次;批次放弃的目标经 abandonFn 作废记录,不留在队列里
+//     (2027-01-01 下一轮第一批)。
 //   - 与 handleBatchTask 共存:本模块提供更丰富的聚合 API,batch handler 可选用。
 package main
 
@@ -94,6 +96,11 @@ func (br *BatchResult) Failed() []string {
 // 用 dispatchFn 抽象投递动作,便于测试注入 mock(不依赖真实 WS)。
 type batchDispatcher struct {
 	dispatchFn func(ctx context.Context, agentID string, task proto.TaskRequest) (taskID string, err error)
+	// abandonFn 批次放弃某个目标时调一次(投递失败:没开重试 / 重试用尽 / 等重试时上下文取消)。给它的任务与最后一次投递
+	// 是同一条(任务号相同),reason 是最后一次投递的报错。Relay 用它把没投出去的任务记录作废——不作废的话那条记录
+	// 一直排在队列里,Agent 下次上线就被补投,批次已经报了失败的目标命令照样执行(2027-01-01 下一轮第一批)。
+	// 重试途中的失败不调:下一次重试投的就是同一条记录。nil = 什么都不做。
+	abandonFn func(task proto.TaskRequest, reason string)
 }
 
 // newBatchDispatcher 构造分发器。dispatchFn 为单个目标的投递函数。
@@ -101,9 +108,34 @@ func newBatchDispatcher(dispatchFn func(ctx context.Context, agentID string, tas
 	return &batchDispatcher{dispatchFn: dispatchFn}
 }
 
-// Dispatch 执行一对多分发,并发投递所有目标,聚合结果。
+// batchTaskID 批次里一个目标的任务号,只由〔批次, Agent〕决定。同一个目标重试时任务号不变——重投的是同一条任务记录
+// (2027-01-01 下一轮第一批;修前带尝试序号和纳秒戳,每次重试新建一条,上一次没投出去的那条留在排队里,Agent 一上线就被执行)。
+// 顺带挡住「帧其实到了、Relay 这头却报了写失败」之后的重试:那条记录已经在路上,投递按「已被别的路径投递」处理,不会再投第二遍。
+func batchTaskID(batchID, agentID string) string {
+	return "batch-" + batchID + "-" + agentID
+}
+
+// taskFor 某个目标对应的任务请求(任务号见 batchTaskID)。
+func taskFor(req BatchRequest, agentID string) proto.TaskRequest {
+	return proto.TaskRequest{
+		TaskID:  batchTaskID(req.BatchID, agentID),
+		Type:    req.Type,
+		AgentID: agentID,
+		Payload: req.Payload,
+		Timeout: req.Timeout,
+	}
+}
+
+// Dispatch 执行一对多分发,并发投递所有目标,聚合结果,对没投出去的目标收尾(abandonFn)。
 // 不含重试(MaxRetries 在 DispatchWithRetry 中处理)。
 func (d *batchDispatcher) Dispatch(ctx context.Context, req BatchRequest) BatchResult {
+	br := d.dispatchOnce(ctx, req)
+	d.abandonUndelivered(req, &br)
+	return br
+}
+
+// dispatchOnce Dispatch 的主体:并发投递所有目标,聚合结果。不收尾——调用方可能还要重试。
+func (d *batchDispatcher) dispatchOnce(ctx context.Context, req BatchRequest) BatchResult {
 	br := BatchResult{
 		BatchID:   req.BatchID,
 		StartedAt: time.Now().UnixMilli(),
@@ -114,7 +146,7 @@ func (d *batchDispatcher) Dispatch(ctx context.Context, req BatchRequest) BatchR
 		wg.Add(1)
 		go func(idx int, agentID string) {
 			defer wg.Done()
-			taskID, err := d.dispatchOne(ctx, req, agentID, 1)
+			taskID, err := d.dispatchOne(ctx, req, agentID)
 			tr := TargetResult{AgentID: agentID, TaskID: taskID, Attempt: 1}
 			if err != nil {
 				tr.Error = err.Error()
@@ -131,10 +163,12 @@ func (d *batchDispatcher) Dispatch(ctx context.Context, req BatchRequest) BatchR
 }
 
 // DispatchWithRetry 执行带重试的一对多分发。
-// 对失败的目标按指数退避(初始 100ms,2x,封顶 1s)重投,最多 MaxRetries 次。
+// 对失败的目标按指数退避(初始 100ms,2x,封顶 1s)重投,最多 MaxRetries 次;重投的是同一条任务(任务号不变)。
+// 到最后还没投出去的目标收尾(abandonFn)。
 func (d *batchDispatcher) DispatchWithRetry(ctx context.Context, req BatchRequest) BatchResult {
-	base := d.Dispatch(ctx, req)
+	base := d.dispatchOnce(ctx, req)
 	if req.MaxRetries <= 0 {
+		d.abandonUndelivered(req, &base)
 		return base
 	}
 	// 对失败目标重试
@@ -156,6 +190,7 @@ func (d *batchDispatcher) DispatchWithRetry(ctx context.Context, req BatchReques
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
+			d.abandonUndelivered(req, &base)
 			return base
 		}
 		var wg sync.WaitGroup
@@ -164,12 +199,14 @@ func (d *batchDispatcher) DispatchWithRetry(ctx context.Context, req BatchReques
 			go func(i int) {
 				defer wg.Done()
 				aid := base.Targets[i].AgentID
-				taskID, err := d.dispatchOne(ctx, req, aid, attempt+1)
+				taskID, err := d.dispatchOne(ctx, req, aid)
 				if err == nil {
 					base.Targets[i].Delivered = true
 					base.Targets[i].Success = true
 					base.Targets[i].Error = ""
 					base.Targets[i].TaskID = taskID
+				} else {
+					base.Targets[i].Error = err.Error() // 收尾时带的是最后一次的报错
 				}
 				base.Targets[i].Attempt = attempt + 1
 			}(idx)
@@ -177,23 +214,30 @@ func (d *batchDispatcher) DispatchWithRetry(ctx context.Context, req BatchReques
 		wg.Wait()
 	}
 	base.FinishedAt = time.Now().UnixMilli()
+	d.abandonUndelivered(req, &base)
 	return base
 }
 
-// dispatchOne 投递单个目标。taskID 用 batchID+agentID+attempt 去重。
-func (d *batchDispatcher) dispatchOne(ctx context.Context, req BatchRequest, agentID string, attempt int) (string, error) {
+// dispatchOne 投递单个目标。
+func (d *batchDispatcher) dispatchOne(ctx context.Context, req BatchRequest, agentID string) (string, error) {
 	if d.dispatchFn == nil {
 		return "", fmt.Errorf("无投递函数")
 	}
-	taskID := fmt.Sprintf("batch-%s-%s-a%d-%d", req.BatchID, agentID, attempt, uniqueNano())
-	task := proto.TaskRequest{
-		TaskID:  taskID,
-		Type:    req.Type,
-		AgentID: agentID,
-		Payload: req.Payload,
-		Timeout: req.Timeout,
+	return d.dispatchFn(ctx, agentID, taskFor(req, agentID))
+}
+
+// abandonUndelivered 批次对没投出去的目标收尾:每个目标调一次 abandonFn,带着最后一次投递的报错。
+// 只在不再重试的时候调(没开重试 / 重试用尽 / 等重试时上下文取消)——重试途中的失败不作废,下一次重试投的就是同一条记录。
+// 投递成功的不调:它们的记录在路上,等任务的执行结果。
+func (d *batchDispatcher) abandonUndelivered(req BatchRequest, br *BatchResult) {
+	if d.abandonFn == nil {
+		return
 	}
-	return d.dispatchFn(ctx, agentID, task)
+	for i := range br.Targets {
+		if t := &br.Targets[i]; !t.Delivered {
+			d.abandonFn(taskFor(req, t.AgentID), t.Error)
+		}
+	}
 }
 
 // --- 进度跟踪(Progress Tracking) ---
@@ -499,7 +543,7 @@ func (d *batchDispatcher) DispatchTracked(ctx context.Context, req BatchRequest)
 		go func(idx int, agentID string) {
 			defer wg.Done()
 			progress.markRunning(agentID, "", 1)
-			taskID, err := d.dispatchOne(ctx, req, agentID, 1)
+			taskID, err := d.dispatchOne(ctx, req, agentID)
 			tr := TargetResult{AgentID: agentID, TaskID: taskID, Attempt: 1}
 			if err != nil {
 				tr.Error = err.Error()
@@ -515,6 +559,7 @@ func (d *batchDispatcher) DispatchTracked(ctx context.Context, req BatchRequest)
 	wg.Wait()
 	br.FinishedAt = time.Now().UnixMilli()
 	_ = orig
+	d.abandonUndelivered(req, &br)
 	return br, progress
 }
 
@@ -549,7 +594,7 @@ func (d *batchDispatcher) dispatchWithRetryTracked(ctx context.Context, req Batc
 					aid = req.AgentIDs[idx]
 				}
 				progress.markRunning(aid, "", attempt)
-				taskID, err := d.dispatchOne(ctx, req, aid, attempt)
+				taskID, err := d.dispatchOne(ctx, req, aid)
 				if err == nil {
 					// 投递成功只是「交给 Agent 了」:记 executing,成败等任务结果(第五轮第三十一批)
 					base.Targets[idx].Delivered = true
@@ -576,6 +621,7 @@ func (d *batchDispatcher) dispatchWithRetryTracked(ctx context.Context, req Batc
 
 	if req.MaxRetries <= 0 {
 		base.FinishedAt = time.Now().UnixMilli()
+		d.abandonUndelivered(req, &base)
 		return base
 	}
 	// 重试:只对投递失败的目标
@@ -597,10 +643,12 @@ func (d *batchDispatcher) dispatchWithRetryTracked(ctx context.Context, req Batc
 		case <-time.After(backoff):
 		case <-ctx.Done():
 			base.FinishedAt = time.Now().UnixMilli()
+			d.abandonUndelivered(req, &base)
 			return base
 		}
 		dispatchRound(attempt+1, failedIdx)
 	}
 	base.FinishedAt = time.Now().UnixMilli()
+	d.abandonUndelivered(req, &base)
 	return base
 }
