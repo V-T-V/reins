@@ -73,46 +73,61 @@ func retryEntryReq() BatchRequest {
 }
 
 // TestTheBatchEngineAbandonsTheTargetsItGivesUpOn 一个目标一直投不出去:引擎不再重试它的时候收尾一次——带着最后一次的报错、
-// 它自己的任务号;投出去的那个不收尾。不重试的两个入口首轮之后就收尾;带重试的三个入口重试完才收尾。
+// 它自己的任务号;投出去的那个不收尾。不重试的两个入口首轮之后就收尾;带重试的三个入口重试完才收尾,
+// 没开重试(MaxRetries=0)时和前者一样首轮之后就收尾。
 func TestTheBatchEngineAbandonsTheTargetsItGivesUpOn(t *testing.T) {
-	for _, e := range batchEntries() {
-		t.Run(e.name, func(t *testing.T) {
-			req := retryEntryReq()
-			wantAttempts := 1
-			if e.retries {
-				wantAttempts += req.MaxRetries
+	cases := []struct {
+		name      string
+		retries   int
+		onlyRetry bool // 只对带重试的入口跑
+	}{
+		{"重试 2 次用尽", 2, false},
+		{"没开重试", 0, true},
+	}
+	for _, c := range cases {
+		for _, e := range batchEntries() {
+			if c.onlyRetry && !e.retries {
+				continue
 			}
-			var badTries, okTries atomic.Int32
-			log := &abandonLog{}
-			d := newBatchDispatcher(func(_ context.Context, agentID string, task proto.TaskRequest) (string, error) {
-				if task.TaskID != batchTaskID(req.BatchID, agentID) {
-					return "", fmt.Errorf("任务号不对: %s", task.TaskID)
+			t.Run(c.name+"/"+e.name, func(t *testing.T) {
+				req := retryEntryReq()
+				req.MaxRetries = c.retries
+				wantAttempts := 1
+				if e.retries {
+					wantAttempts += req.MaxRetries
 				}
-				if agentID == "bad" {
-					return "", fmt.Errorf("第 %d 次没投出去", badTries.Add(1))
-				}
-				okTries.Add(1)
-				return task.TaskID, nil
-			})
-			d.abandonFn = log.fn
+				var badTries, okTries atomic.Int32
+				log := &abandonLog{}
+				d := newBatchDispatcher(func(_ context.Context, agentID string, task proto.TaskRequest) (string, error) {
+					if task.TaskID != batchTaskID(req.BatchID, agentID) {
+						return "", fmt.Errorf("任务号不对: %s", task.TaskID)
+					}
+					if agentID == "bad" {
+						return "", fmt.Errorf("第 %d 次没投出去", badTries.Add(1))
+					}
+					okTries.Add(1)
+					return task.TaskID, nil
+				})
+				d.abandonFn = log.fn
 
-			br := e.run(d, context.Background(), req)
-			if badTries.Load() != int32(wantAttempts) || okTries.Load() != 1 {
-				t.Fatalf("没投出去的目标应投 %d 次、投出去的 1 次,实际 %d / %d", wantAttempts, badTries.Load(), okTries.Load())
-			}
-			calls := log.snapshot()
-			if len(calls) != 1 || calls[0].agent != "bad" || calls[0].taskID != batchTaskID("ab-1", "bad") {
-				t.Fatalf("应只对放弃的那个目标收尾一次,实际 %+v", calls)
-			}
-			if !strings.Contains(calls[0].reason, fmt.Sprintf("第 %d 次", wantAttempts)) {
-				t.Errorf("收尾应带着最后一次的报错(第 %d 次),实际 %q", wantAttempts, calls[0].reason)
-			}
-			for i, tr := range br.Targets {
-				if tr.AgentID == "bad" && (tr.Delivered || tr.Error == "") {
-					t.Errorf("没投出去的目标不应记成已投递: %+v", br.Targets[i])
+				br := e.run(d, context.Background(), req)
+				if badTries.Load() != int32(wantAttempts) || okTries.Load() != 1 {
+					t.Fatalf("没投出去的目标应投 %d 次、投出去的 1 次,实际 %d / %d", wantAttempts, badTries.Load(), okTries.Load())
 				}
-			}
-		})
+				calls := log.snapshot()
+				if len(calls) != 1 || calls[0].agent != "bad" || calls[0].taskID != batchTaskID("ab-1", "bad") {
+					t.Fatalf("应只对放弃的那个目标收尾一次,实际 %+v", calls)
+				}
+				if !strings.Contains(calls[0].reason, fmt.Sprintf("第 %d 次", wantAttempts)) {
+					t.Errorf("收尾应带着最后一次的报错(第 %d 次),实际 %q", wantAttempts, calls[0].reason)
+				}
+				for i, tr := range br.Targets {
+					if tr.AgentID == "bad" && (tr.Delivered || tr.Error == "") {
+						t.Errorf("没投出去的目标不应记成已投递: %+v", br.Targets[i])
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -192,7 +207,7 @@ func TestTheBatchEngineAbandonsWhenTheCallerStopsWaiting(t *testing.T) {
 // TestABatchTargetThatIsOfflineIsResolvedWhenTheBatchGivesUp 目标投递时已经离线(引擎 + 生产的投递函数 dispatchForBatch):
 // 记录建好了、没投出去——批次放弃它时转失败并写明「离线」,队列里不留东西;在线的那个目标照常投递。
 func TestABatchTargetThatIsOfflineIsResolvedWhenTheBatchGivesUp(t *testing.T) {
-	r, _, _ := retryRelay(t, "w-online") // 假 Agent 是 admin 域的连接:任务也记在 admin 域,过得了租户中央闸
+	r, _, _, _ := retryRelay(t, "w-online", nil) // 假 Agent 是 admin 域的连接:任务也记在 admin 域,过得了租户中央闸
 	d := newBatchDispatcher(func(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
 		return r.dispatchForBatch(ctx, agentID, task, "", "op")
 	})
