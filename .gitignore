@@ -29,6 +29,9 @@ test*.bin
 ft-sim-*.bin
 DigitalHuman-*.zip
 dist/
+# 发版工作流里 MCPB 那一步的产物目录(release.yml:scripts/build-mcpb.sh … build/mcpb)。goreleaser 发布前查
+# git status,工作区里多出未跟踪的文件就停(2026-12-31 v5.1.0 第一次打 tag 时撞上:?? build/)——产物目录必须在这里。
+/build/
 d4-test.txt
 remote-test.txt
 test-local.md
