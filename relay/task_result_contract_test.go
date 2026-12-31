@@ -55,7 +55,8 @@ func (x rcSeen) line() string {
 		x.auditResult, x.auditTenant, x.auditReject, x.rejectTenant, x.webhooks, x.broadcast, x.inFlight, x.refused)
 }
 
-// same 期望里写了的项都要对上(审计说明只按「要有这句」查;两个租户是期望里写了才比)。
+// same 期望里写了的项都要对上(审计说明只按「要有这句」查;两个租户是期望里写了才比——期望是空就把实际那侧也抹掉,
+// 期望写了就照常比。★曾经把两侧都抹掉:两列看着有、其实谁都没比,变异体 O05 才逮到)。
 func (x rcSeen) same(w rcSeen) bool {
 	x.auditDetail, w.auditDetail = "", ""
 	if w.auditTenant == "" {
@@ -64,8 +65,6 @@ func (x rcSeen) same(w rcSeen) bool {
 	if w.rejectTenant == "" {
 		x.rejectTenant = ""
 	}
-	x.auditTenant, w.auditTenant = "", ""
-	x.rejectTenant, w.rejectTenant = "", ""
 	return x == w
 }
 
