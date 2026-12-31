@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -87,12 +86,15 @@ func lcErrKind(err error) string {
 
 // lcLine 一步的摘要:改没改 / 前后状态 / 次数 / 在途增减 / 租户 / 报错 / 这一步之后注册表里的在途计数 / 结果存没存。
 func lcLine(r *Relay, what string, tr Transition, err error) string {
-	from := tr.From
+	from, to := tr.From, tr.To
 	if from == "" {
 		from = "(none)" // 存储里没有这条任务的记录
 	}
+	if to == "" {
+		to = "(none)" // 被拒绝的转换:没有记录可转
+	}
 	return fmt.Sprintf("%s: changed=%t %s→%s attempt=%d delta=%+d tenant=%q err=%s inflight=%d saved=%t",
-		what, tr.Changed, from, tr.To, tr.Attempt, tr.InFlightDelta, tr.Tenant, lcErrKind(err), r.agents.InFlight(lcTableAgent), tr.ResultSaved)
+		what, tr.Changed, from, to, tr.Attempt, tr.InFlightDelta, tr.Tenant, lcErrKind(err), r.agents.InFlight(lcTableAgent), tr.ResultSaved)
 }
 
 // lcWantTransitions 在途增减表:每一行是一次调用的结果,逐字是表上的样子。
@@ -134,10 +136,10 @@ var lcWantTransitions = []string{
 	"w-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
 	"w-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
 	"w-cancel: changed=true dispatched→cancelled attempt=1 delta=-1 tenant=\"acme\" err=- inflight=0 saved=false",
-	// 手里没有记录的占坑 / 回退(模块单独被调时):存储里没有记录,占坑只记在途,写失败原样减回去。
-	// 2026-12-31 PR 6 起开着持久化的 Deliver 先拒「不在存储里」的任务,生产代码到不了这两步——留在表里钉住模块自己的行为,清理另批。
-	"unpersisted-acquire: changed=true (none)→dispatched attempt=0 delta=+1 tenant=\"\" err=- inflight=1 saved=false",
-	"unpersisted-rollback: changed=true (none)→pending attempt=0 delta=-1 tenant=\"\" err=- inflight=0 saved=false",
+	// 存储里没有记录的占坑 / 回退:都拒绝——占坑报错、什么都不改、在途不动(2027-01-01 PR 7)。
+	// 此前占坑「算占到、只记在途」是给「帧写出去之后补记录」的调用方留的;PR 6 起开着持久化的投递先拒不在存储里的任务,没有这样的调用方。
+	"missing-acquire: changed=false (none)→(none) attempt=0 delta=+0 tenant=\"\" err=err inflight=0 saved=false",
+	"missing-rollback: changed=false (none)→(none) attempt=0 delta=+0 tenant=\"\" err=- inflight=0 saved=false",
 	// 回收之后迟到的结果:照常记成终态,但它已经不在途,计数不动
 	"x-create: changed=true (none)→pending attempt=0 delta=+0 tenant=\"acme\" err=- inflight=0 saved=false",
 	"x-acquire: changed=true pending→dispatched attempt=1 delta=+1 tenant=\"acme\" err=- inflight=1 saved=false",
@@ -185,8 +187,7 @@ var lcWantTransitions = []string{
 	"ft-fail-stale: changed=true pending→failed attempt=1 delta=+0 tenant=\"acme\" err=- inflight=5 saved=true",
 }
 
-// runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数
-// (手里没有记录的那两步除外:存储里没有它们的记录)。返回每一步的摘要。
+// runLifecycleTable 按表上的顺序调一遍模块;每一步之后注册表里的在途计数必须等于存储里在途的任务条数。返回每一步的摘要。
 func runLifecycleTable(t *testing.T, r *Relay) []string {
 	t.Helper()
 	lc, agent := r.lifecycle(), lcTableAgent
@@ -194,9 +195,6 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	step := func(what string, tr Transition, err error) {
 		r.applyInFlight(tr)
 		lines = append(lines, lcLine(r, what, tr, err))
-		if strings.HasPrefix(what, "unpersisted-") {
-			return
-		}
 		if got, stored := r.agents.InFlight(agent), int64(lcStoredInFlight(t, r)); got != stored {
 			t.Errorf("%s 之后在途计数(%d)≠ 存储里在途的任务数(%d)", what, got, stored)
 		}
@@ -265,13 +263,13 @@ func runLifecycleTable(t *testing.T, r *Relay) []string {
 	tr, err = lc.Cancel(lcGet(t, r, "lp-w"))
 	step("w-cancel", tr, err)
 
-	// 手里没有记录的占坑 / 回退:存储里从来没有这条记录
+	// 存储里没有记录的占坑 / 回退:都拒绝,什么都不改
 	none := proto.TaskRequest{TaskID: "lp-none", Type: proto.TaskPowerShell, AgentID: agent, Timeout: 30}
 	tr, err = lc.AcquireDispatch(nil, none)
-	step("unpersisted-acquire", tr, err)
-	step("unpersisted-rollback", lc.RollbackDispatch(none), nil)
+	step("missing-acquire", tr, err)
+	step("missing-rollback", lc.RollbackDispatch(none), nil)
 	if cur, _ := r.store.GetTask(none.TaskID); cur != nil {
-		t.Errorf("手里没有记录的任务,占坑与回退都不该在存储里建记录:%+v", cur)
+		t.Errorf("存储里没有记录的任务,占坑与回退都不该在存储里建记录:%+v", cur)
 	}
 
 	// lp-x:回收之后结果才到

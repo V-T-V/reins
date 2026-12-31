@@ -26,7 +26,7 @@ package main
 //
 // 读:模块不重复读。调用方在校验归属 / 投递前检查时已经读到的记录(*StoredTask)直接交给模块——任务记录里
 // 带着整段脚本,bbolt 这头每读一次就是一次整条 JSON 解码。模块自己读的只有两处:占坑失败时(看它当下的状态,
-// 分清「在路上」与「终态」)、写失败回退时(分清「没有记录」与「没轮到回退」)、回收时(reaper 手里是列任务时的
+// 分清「在路上」与「终态 / 没有记录」)、写失败回退时(转换前的状态与租户)、回收时(reaper 手里是列任务时的
 // 快照,在途只按它当下的状态减)。
 //
 // 范围:投递 / 回退 / ACK / 拒收 / 回收 / 结果 / 取消 / 启动恢复 / Relay 自己判失败的两处、以及建记录,都从这里走。
@@ -35,7 +35,8 @@ package main
 // 落成结果(2026-12-31 Relay 架构优化 PR 6)。开着持久化时,Relay 里会写任务记录的只有这个文件——调度器自己拿着
 // 存储,建的也是 createTaskRecord 那一份。
 // 「投递时存储里没有记录」的调用方没有了:开了持久化,Deliver 先拒(task_delivery.go);没开持久化的 Relay 不经过存储。
-// 占坑 / 回退里为「手里没有记录」留的两个分支,生产代码已经到不了,留给清理。
+// 存储里没有记录 / 记录读不出来时:占坑报错、回退什么都不改,在途都不动(2027-01-01 PR 7)——原先「也算占到、只记在途」
+// 与「把在途减回去」的两个分支是给「帧写出去之后补记录」的调用方留的,已删。
 
 import (
 	"errors"
@@ -146,11 +147,11 @@ func createTaskRecord(st TaskStore, sub Submission) (bool, error) {
 // cur 是调用方投递前检查(租户闸 / 大小 / 次数)时读到的记录。开着持久化时 Deliver 先拒「不在存储里」的任务(2026-12-31 PR 6),
 // 所以带存储走到这里的 cur 一定有记录;传 nil 只剩测试与没开持久化两条路。
 //
-//   - 占到了:Changed、To=dispatched、InFlightDelta=+1。存储里没有这条记录(传 nil)也算占到:没有记录可写,只记在途——
-//     这一条原是给「帧写出去之后补记录」的调用方留的,生产代码已到不了;
+//   - 占到了:Changed、To=dispatched、InFlightDelta=+1;
 //   - 已在路上(dispatched / acknowledged):别的路径抢先投了,Changed=false,回 errTaskAlreadyDispatched——
 //     调用方当作投递成功(报错的话 POST /api/tasks 会回 502,任务其实在跑);
-//   - 终态:Changed=false,带存储的错误;
+//   - 终态 / 存储里没有这条记录 / 记录读不出来:Changed=false,带存储的错误,在途不动
+//     (存储里没有记录也算占到、只记在途——那一条是给「帧写出去之后补记录」的调用方留的,2027-01-01 PR 7 删);
 //   - 没开持久化:不计次数不计在途,Changed=true(照旧允许投递)。
 func (l taskLifecycle) AcquireDispatch(cur *StoredTask, task proto.TaskRequest) (Transition, error) {
 	tr := snapshot(cur, task.TaskID, task.AgentID)
@@ -159,37 +160,29 @@ func (l taskLifecycle) AcquireDispatch(cur *StoredTask, task proto.TaskRequest) 
 		return tr, nil
 	}
 	if err := l.r.store.CASDispatchToPending(task.TaskID); err != nil {
-		// 没占到:看它当下的状态——在路上不算失败,终态才是
-		if now, gerr := l.r.store.GetTask(task.TaskID); gerr == nil && inFlightStatus(now.Status) {
+		// 没占到:看它当下的状态——在路上不算失败,终态 / 没有记录才是(GetTask 对不存在的任务回 nil、nil)
+		if now, gerr := l.r.store.GetTask(task.TaskID); gerr == nil && now != nil && inFlightStatus(now.Status) {
 			tr.From, tr.To = now.Status, now.Status
 			return tr, errTaskAlreadyDispatched
 		}
 		return tr, err
 	}
 	tr.To, tr.Changed, tr.InFlightDelta = StatusDispatched, true, 1
-	if cur != nil {
-		tr.Attempt++ // 占坑记的一次;没有记录的调用方(传 nil)没有次数可记
-	}
+	tr.Attempt++ // 占坑记的一次
 	return tr, nil
 }
 
 // RollbackDispatch 帧没写出去:这次投递不算——还在 dispatched 的退回 pending(次数不退:那一次确实记了)、
 // 在途减回去。任务已经被 Agent 认领(ACK)、已经出了结果、或者已被别的路径回退 / 取消:什么都不改、在途不动——
 // 帧其实到了,Agent 已经在跑的任务拖回 pending 会再投一次、重复执行;结果那次已经减过的在途再减会算少。
+// 存储里已经没有这条记录:同样什么都不改、在途不动。
 // 只在 Deliver 的写失败路径上调用(占坑一定刚发生过)。
 func (l taskLifecycle) RollbackDispatch(task proto.TaskRequest) Transition {
 	tr := Transition{TaskID: task.TaskID, AgentID: task.AgentID}
 	if l.r.store == nil {
 		return tr // 没开持久化:占坑时没计在途,没什么可退
 	}
-	cur := l.current(task.TaskID)
-	tr = snapshot(cur, task.TaskID, task.AgentID)
-	if cur == nil {
-		// 手里没有记录:占坑时只记了在途——把它减回去。原是给「帧写出去之后补记录」的调用方留的,
-		// 2026-12-31 PR 6 起 Deliver 先拒不在存储里的任务,生产代码到不了这里
-		tr.To, tr.Changed, tr.InFlightDelta = StatusPending, true, -1
-		return tr
-	}
+	tr = snapshot(l.current(task.TaskID), task.TaskID, task.AgentID)
 	if done, err := l.r.store.RollbackDispatch(task.TaskID); err == nil && done {
 		tr.To, tr.Changed, tr.InFlightDelta = StatusPending, true, -1
 	}
