@@ -952,18 +952,18 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			}
 
 		case proto.TypeTaskAck:
-			// C5：任务 ACK，更新状态(E1/B1:经终态锁校验)。处理在 task_frames.go
-			r.onTaskAck(agentID, &env)
+			// C5：任务 ACK，更新状态(E1/B1:经终态锁校验)。处理在结果处理模块(task_frames.go)
+			r.results().OnAck(agentID, &env)
 
 		case proto.TypeTaskNack:
-			// D4：任务拒绝(Agent 工作池满 / 无法执行),回退 pending 之后由 backlog 补投。处理在 task_frames.go
-			r.onTaskNack(agentID, &env)
+			// D4：任务拒绝(Agent 工作池满 / 无法执行),回退 pending 之后由 backlog 补投。处理在结果处理模块
+			r.results().OnNack(agentID, &env)
 
 		case proto.TypeTaskResult:
-			r.onTaskResult(agentID, &env)
+			r.results().OnResult(agentID, &env)
 
 		case proto.TypeTaskProgress:
-			r.onTaskProgress(agentID, &env)
+			r.results().OnProgress(agentID, &env)
 
 		case proto.TypeShellOutput:
 			// H3：终端输出转发给 Console（复用 EventBus 广播）

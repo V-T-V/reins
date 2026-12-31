@@ -160,8 +160,8 @@ func mustNewEnvelopeBench(typ, from, to string, payload any) proto.Envelope {
 // --- 2. 任务结果序列化/处理管线(serveAgent 每结果的工作量) ---
 
 // BenchmarkTaskResultPipeline serveAgent 处理一条 task_result 的完整 CPU 工作
-// (除 store 持久化与网络写):Unmarshal 信封 → onTaskResult(Decode + 广播)。
-// 性能轮 2026-11-14 起直调真实 onTaskResult(不测镜像),广播载荷走 env.Payload
+// (除 store 持久化与网络写):Unmarshal 信封 → results().OnResult(Decode + 广播)。
+// 性能轮 2026-11-14 起直调真实 results().OnResult(不测镜像),广播载荷走 env.Payload
 // 原始字节——重复 marshal 消除后的真实每结果成本。
 func BenchmarkTaskResultPipeline(b *testing.B) {
 	result := proto.TaskResult{
@@ -178,7 +178,7 @@ func BenchmarkTaskResultPipeline(b *testing.B) {
 		if err := json.Unmarshal(frame, &env); err != nil {
 			b.Fatal(err)
 		}
-		relay.onTaskResult("a1", &env)
+		relay.results().OnResult("a1", &env)
 	}
 }
 

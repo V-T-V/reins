@@ -202,7 +202,7 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 	// 异步执行:引擎主体接受外部 progress,查询端点从启动起即可拿到进度。
 	go func() {
 		d := newBatchDispatcher(func(ctx context.Context, agentID string, task proto.TaskRequest) (string, error) {
-			// 先登记再投:Agent 可能在投递函数返回之前就把结果送回来(onTaskResult 按这个登记项找到批次)
+			// 先登记再投:Agent 可能在投递函数返回之前就把结果送回来(results().OnResult 按这个登记项找到批次)
 			r.batchTasks.Store(task.TaskID, batchTaskRef{tb: tb, agentID: agentID})
 			taskID, err := r.dispatchForBatch(ctx, agentID, task, owner, submitter)
 			if err != nil {

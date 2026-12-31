@@ -48,7 +48,7 @@ func benchTaskResultStored(b *testing.B, scriptBytes int) {
 		if err := json.Unmarshal(frames[i], &env); err != nil {
 			b.Fatal(err)
 		}
-		r.onTaskResult("a1", &env)
+		r.results().OnResult("a1", &env)
 	}
 }
 

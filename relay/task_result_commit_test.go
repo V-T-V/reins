@@ -314,7 +314,7 @@ func (s *cancelRacingResultStore) CancelTask(taskID string) (string, bool, error
 		if err != nil {
 			return "", false, err
 		}
-		s.relay.onTaskResult(s.agent, &env) // 结果走它平时走的那条路
+		s.relay.results().OnResult(s.agent, &env) // 结果走它平时走的那条路
 	}
 	return s.TaskStore.CancelTask(taskID)
 }

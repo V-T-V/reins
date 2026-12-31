@@ -2,7 +2,7 @@ package main
 
 // 回流帧的契约表(2026-12-31 Relay 架构优化 PR 5):Agent 回来的四种任务帧(task_result / task_ack / task_nack /
 // task_progress)在各种处境下做什么、不做什么——状态与次数、结果落没落、四个累计指标、审计、webhook、控制台广播、
-// 在途计数、被拒状态,一行一个处境。收进结果处理模块之前先按现在的入口(onTaskResult 等)写好、跑绿,收进去之后原样绿。
+// 在途计数、被拒状态,一行一个处境。收进结果处理模块之前先按现在的入口(results().OnResult 等)写好、跑绿,收进去之后原样绿。
 //
 // 每一行直接调处理函数(不走 WS):帧的归属只看 agent_id,处理本身不依赖连接;在途计数记在注册表的 Agent 条目上,
 // 所以两个 Agent 先登记上(lcRelay / Register,不开连接)。异步的只有审计落盘与 webhook 投递:等到期望的条数,
@@ -173,13 +173,13 @@ func rcResult(id string, success bool) proto.TaskResult {
 func rcDeliver(r *Relay, from string, env *proto.Envelope) {
 	switch env.Type {
 	case proto.TypeTaskResult:
-		r.onTaskResult(from, env)
+		r.results().OnResult(from, env)
 	case proto.TypeTaskAck:
-		r.onTaskAck(from, env)
+		r.results().OnAck(from, env)
 	case proto.TypeTaskNack:
-		r.onTaskNack(from, env)
+		r.results().OnNack(from, env)
 	case proto.TypeTaskProgress:
-		r.onTaskProgress(from, env)
+		r.results().OnProgress(from, env)
 	default:
 		panic("rcDeliver: 不认识的帧 " + env.Type)
 	}

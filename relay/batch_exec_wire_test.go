@@ -17,7 +17,7 @@ import (
 
 // 异步批次按任务的执行结果计数——走真实链路的用例(第五轮第三十一批):
 // 真 WebSocket 连入的假 Agent + 真 store + Relay 的完整路由。结果帧是 Agent 从 WS 上送回来的,
-// 经的是生产的 onTaskResult(归属校验、落盘、审计、钩子),不是直接调函数。
+// 经的是生产的 results().OnResult(归属校验、落盘、审计、钩子),不是直接调函数。
 
 // wireAgent 真 WS 连入 Relay 的假 Agent:注册时带 tag(批次按 tag 选目标),把收到的任务 ID 交给用例。
 type wireAgent struct {
