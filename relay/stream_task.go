@@ -162,13 +162,16 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 
 	if r.store != nil {
 		now := time.Now().UnixMilli()
-		// 新建走 CreateTask(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来
+		// 新建走 CreateTask(与 POST /api/tasks 同):并发的同 ID 提交只有一个能建出来。
+		// 落盘失败就不投(2026-12-31 PR 6;修前记一行日志「继续投递」):没有记录的任务收不到结果——这条流会挂到超时
 		if err := r.store.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Submitted: id.auditLabel(), Tenant: id.Tenant}); err != nil {
 			if errors.Is(err, taskstore.ErrTaskExists) {
 				writeJSON(w, http.StatusConflict, errMap(fmt.Errorf("task_id %s 已存在", task.TaskID)))
 				return
 			}
-			log.Printf("[task] 持久化失败(继续投递): %v", err)
+			log.Printf("[task] 任务 %s 落盘失败,不投: %v", task.TaskID, err)
+			writeJSON(w, http.StatusInternalServerError, errMap(fmt.Errorf("任务落盘失败: %w", err)))
+			return
 		}
 	}
 	metrics.Inc("submitted")
