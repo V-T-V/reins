@@ -1,0 +1,82 @@
+package main
+
+// task_ack / task_nack / task_progress 三种回流帧的处理。
+//
+// 2026-12-30(Relay 架构优化 PR 1)从 serveAgent 的分发里原样抽出:函数体逐行不变,只把 case 分支里的
+// continue 换成 return(分支本来就在读循环的末尾,两者等价)。结果帧在 task_result.go,
+// 归属校验在 task_ownership.go;分发本身仍在 server.go 的 serveAgent。
+
+import (
+	"log"
+	"time"
+
+	"github.com/V-T-V/reins/proto"
+)
+
+// onTaskAck 任务 ACK，更新状态。
+//
+// E1/B1 修复：改用 UpdateTaskStatus，经终态锁校验（防 cancel 后被 ACK 改回）
+func (r *Relay) onTaskAck(agentID string, env *proto.Envelope) {
+	var ack proto.TaskAck
+	if err := env.Decode(&ack); err == nil && r.store != nil {
+		if !r.taskBelongsTo(agentID, ack.TaskID) {
+			r.rejectForeignTaskFrame(agentID, "task_ack", ack.TaskID)
+			return
+		}
+		if err := r.store.UpdateTaskStatus(ack.TaskID, StatusAcknowledged); err == nil {
+			metrics.Inc("acked") // D7
+		}
+	}
+}
+
+// onTaskNack 任务拒绝（Agent 工作池满 / 无法执行），回退 pending——之后由 backlog 调度补投
+// (Agent 每结束一个任务补投一个;没有结束信号时按退避探测;Agent 重连时全量补投)。
+// 修前回退之后就没人管了:只有 Agent 重连才补投,不重连就一直卡在 pending。
+// D5：终态校验在 NackToPending 里
+func (r *Relay) onTaskNack(agentID string, env *proto.Envelope) {
+	var nack proto.TaskNack
+	if err := env.Decode(&nack); err == nil && r.store != nil {
+		if !r.taskBelongsTo(agentID, nack.TaskID) {
+			r.rejectForeignTaskFrame(agentID, "task_nack", nack.TaskID)
+			return
+		}
+		metrics.Inc("nacked") // D7
+		// 拒收是背压不是投递失败:退回 pending 的同时把这次投递记的次数退回去
+		moved, err := r.store.NackToPending(nack.TaskID)
+		if err != nil {
+			log.Printf("[task] 收到 NACK task=%s reason=%s,但没能回退: %v", nack.TaskID, nack.Reason, err)
+			return
+		}
+		if !moved {
+			return // 已经是 pending(重复的拒收帧 / reaper 已经回退过)
+		}
+		log.Printf("[task] 收到 NACK task=%s reason=%s，回退 pending",
+			nack.TaskID, nack.Reason)
+		r.agents.DecInFlight(agentID) // 这一个不在途了
+		r.backlog.poolFull(agentID, func() { r.retryPending(agentID) })
+		r.pumpPending(agentID)
+	}
+}
+
+// onTaskProgress 任务进度:monitor 采样回流更新 Registry 的负载缓存,其余原样广播给控制台。
+func (r *Relay) onTaskProgress(agentID string, env *proto.Envelope) {
+	var p proto.TaskProgress
+	if err := env.Decode(&p); err == nil {
+		if !r.taskBelongsTo(agentID, p.TaskID) {
+			r.rejectForeignTaskFrame(agentID, "task_progress", p.TaskID)
+			return
+		}
+		// XL6:monitor 采样回流 → 更新 Registry 负载缓存(供 SelectBestAgent 评分)
+		if p.Step == "monitor" {
+			if cpu, memPct, ok := parseMonitorLoad(p.Message); ok {
+				r.agents.UpdateLoad(agentID, cpu, memPct)
+			}
+		}
+		r.console.Broadcast(Event{
+			Kind:    proto.TypeTaskProgress,
+			AgentID: agentID,
+			Payload: env.Payload,
+			TS:      time.Now().UnixMilli(),
+		})
+	}
+}

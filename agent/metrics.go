@@ -41,7 +41,7 @@ func newMetricsHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = fmt.Fprint(w, renderMetrics())
 	})
-	return drainBound{mux}
+	return drainBound(mux)
 }
 
 func startMetricsServer(ctx context.Context, addr string) {

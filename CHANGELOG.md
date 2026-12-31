@@ -2,6 +2,48 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-30 Relay 任务文件拆分 + 基线行为测试（1448 → 1472；架构优化 PR 1 / 7）
+
+Relay 架构优化（把任务的生命周期 / 调度 / 结果处理拆成三个核心模块）的第一步。顺序：先建立可信赖的任务生命周期与原子存储基础（PR 1～3），再拆调度及结果处理（PR 4～7）。
+这一批**不改任何行为**：补齐现有行为的测试，把任务相关的代码从两个大文件里物理拆出来，后面几步才有地方落。
+
+### 改了什么
+
+- **基线行为测试**（新增 `relay/task_lifecycle_test.go`，16 条）：按覆盖率挑出现有测试没走到的分支补——解不开的结果帧、未知任务的结果、失败的结果与它的告警、回退之后才到的结果、重复的拒收、结束后才到的 ACK / NACK、载荷不是合法 JSON 时不投、不经存储的投递、离线时不补投、超时的 acknowledged 回收后重投、POST /api/tasks 的入参校验与策略拦截、同一个 ID 一百路并发只建一条、取消的两个拒绝分支。全部用现有入口（真 WS 连接上的假 Agent + bbolt 存储的 Relay），没有新接缝。
+- **任务文件拆分**（纯搬移，声明文本逐字不变）：
+  - `router.go` → `task_http.go`（任务列表 / 详情 / 同步批量 / 取消 + 共用的角色检查与载荷摘要）、`task_submission.go`（POST /api/tasks）、`task_delivery.go`（投递一条任务：中央闸 / 单帧上限 / 次数兜底 / 占坑 / 在途计数 / 写帧与回退）、`task_dispatcher.go`（直接下发 / 上线补投 / 被拒后的补投与探测重试）、`task_recovery.go`（启动时恢复在途任务）；
+  - `server.go` → `task_ownership.go`（回流帧归属校验）、`task_result.go`（task_result 回流处理）；
+  - `backlog.go` 的补投部分并入 `task_dispatcher.go`，其余改名 `task_backlog.go`；`reaper.go` 改名 `task_reaper.go`。
+  - `router.go` 1875 → 1085 行，`server.go` 1270 → 1108 行。
+- **三个帧分支抽成函数**（单独一笔）：`serveAgent` 读循环里 task_ack / task_nack / task_progress 三个分支的函数体原样搬进 `task_frames.go` 的 `onTaskAck` / `onTaskNack` / `onTaskProgress`；分支本来就在读循环末尾，`continue` 换成 `return` 等价。
+
+### 没改的
+
+- 对外 REST API、Agent 协议、部署方式、持久化格式都没动。
+- 既有的方法名一个没改，既有测试文件一个没改（只新增一个）。
+
+### 验证
+
+- 新增 16 个测试函数（relay 535 → 551）；全仓 1448 → 1472——其中 8 条测试与 3 个 Go 文件来自它叠着的那一笔（HTTP 公共层 `internal/httpbody` + 中继传输处理拆到 `transfer_http.go`，见下面那一节），另有 1 个 Go 文件来自此前已合并的 PR #71（`executors/browse_stub.go`，当时没入账），这一批自己带来的是 +16 条测试、9 个 Go 文件。
+- **测试先于拆分**：先补的 14 条在拆分之前的代码上跑绿（提交顺序：测试 → 搬移 → 抽函数 → 注释里的旧文件名），拆分之后原样再跑；后来补的 2 条与加固的 1 条是在变异体试跑之后加的（同一种入口，拆分不改行为）。
+- **搬移是脚本做的，脚本自己校验**：按括号配平切出顶层声明（带紧邻其上的说明注释），动过的文件前后「顶层声明 → 文本哈希」的多重集合必须相同——132 个顶层声明逐字不变，只有 import 块按实际引用重排（gofmt / goimports 分组不变）。
+- **变异体 24 个全部被杀**:都落在搬走 / 抽出来的声明里(归属校验、在途增减、回退、重投、批次进度、webhook、落盘……)。分两层跑:先只拿新补的这 16 条跑,18 个被它们杀掉;其余 6 个由任务相关的既有用例杀掉。第一层试出来 3 个没人管的改坏(失败的结果记成 completed / 失败不发 webhook / 结果回流不看原状态一律减在途),补了两条用例才杀掉——都在 PR 3 要重构的结果处理路径上。另 1 个等价变异体删掉留说明:「NACK 之后不立刻补投」——`onTaskNack` 末尾那句 `pumpPending` 是空操作(前面的 `poolFull` 刚把凭据清零,`pumpPending` 里 `backlog.take` 必然拿不到凭据),两层共 133 条用例都杀不死;这句死代码留给 PR 4(Dispatcher)清掉。
+- 门禁：gofmt、`go build`（默认与 `-tags browse`）、`go vet`（Windows + 交叉 linux）、golangci-lint（CI 同版本）、Windows 全量 1456 PASS + 4 SKIP；本机另跑了一遍 relay 包的 `-race`（0 条数据竞争报告;第一遍整包通过,最终那一遍里一条既有用例(超大载荷·流式)在竞态检测下超过了测试自己的客户端超时——同一用例在基线 c41ada3 与 main(9cd4df4)上同样失败,与这一批无关）。Linux 原生测试与竞态检测以 PR 的 CI 为准。
+
+### 如实边界
+
+- 这一批只搬家。方案里点出的问题原样留着、各有测试钉住现状：`validTransition` 只挡终态；`onTaskResult` 先存结果、再改状态（两步，取消 / 重复结果 / 存储失败会错位）；在途计数散在投递 / 拒收 / 取消 / 回收 / 结果五处——PR 2（Lifecycle）与 PR 3（原子结果提交）来改。
+- `router.go` 还有 1085 行（非任务端点：agents / enroll / crons / shell / SSE）。「router.go 只剩路由注册」是 PR 6 / 7 之后的样子。
+- 新测试里有一条钉的是现状的局限：已经投出去的任务，Agent 离线时取消回 404（要等 reaper 超时回退）——要不要改成 Relay 直接作废，留给后面的 PR。
+
+## [未发布] — 2026-12-30 HTTP 公共层抽出 + 中继传输处理拆出 router.go（1448 → 1456）
+
+这一笔先于上面那一步落在同一个分支上（`c41ada3`，`refactor: share HTTP body guards and isolate relay transfer handlers`），此前没有入账；这一节按提交内容补记。
+
+- 新增 `internal/httpbody`：Relay 与 Agent 共用一份「读请求体的进度 + 空闲超时 + 未读请求体的限时替读」（`httpbody.Body` / `httpbody.BoundDrain`，默认空闲超时仍是 30 秒），替代第四十五、四十六批里两边各一份的 `idleBody` / `drainBound`。
+- Relay 的中继上传 / 下载处理从 `router.go` 拆到 `transfer_http.go`；`bodylimit.go` 收拢各类请求的大小上限、错误响应与审计。
+- 测试：`internal/httpbody/body_test.go` 带来 8 条（全仓 +8）；relay / agent 里原有的请求体用例照旧通过。
+
 ## [未发布] — 2026-12-29 Agent 侧直连监听读请求体等多久：停住的请求体 30 秒断开（1441 → 1448）
 
 第五轮第四十六批，接第四十五批（PR #69）。Relay 侧的「读多少」（第四十四批）与「等多久」（第四十五批）都有了边界；这一批把 Agent 自己的两个 HTTP 监听补齐。

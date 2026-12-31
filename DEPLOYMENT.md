@@ -273,7 +273,7 @@ curl -k https://your-domain.com/rmm/healthz
 | 命令 | 策略拦截 | 自动(Format-Volume/rm -rf 拦截) |
 | 录屏 | Session 记录 | 自动(asciinema v2) |
 | 请求体 | 读 JSON 的入口读之前就限(413 + 审计 `request_oversized`) | 自动:小请求 1 MiB、任务类 17 MiB、编排 64 MiB、注册 / 续签 64 KiB |
-| 请求体停住 | 两次读到数据之间最多等 30 秒,到点 408 并关连接(一直在发的不受影响) | 自动;`drainBound` 网关整个生效——401 / 404 / 503 / 413 这些不读请求体就应答的入口也一样。更新包上限 512 MiB(Content-Length 超了不读就拒) |
+| 请求体停住 | 读取请求体时，两次收到数据之间最多等 30 秒，超时返回 408 并关闭连接。持续传输不受影响。 | `httpbody.BoundDrain` 也限制服务端等待未读请求体的时间，提前拒绝时保留原有的 401、404、503 或 413。更新包上限为 512 MiB，Content-Length 超限时直接拒绝。 |
 | Agent 直连请求体 | Agent 侧 `/xfer/*` 与 metrics 同一种边界:停住的请求体 30 秒断开(data 400、401 / metrics 200 照发),部分上传留 `.part` 续传 | 自动(`xfer_listen` 开了就生效) |
 
 ### 多凭据与租户隔离
