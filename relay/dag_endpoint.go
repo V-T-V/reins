@@ -477,10 +477,7 @@ func (r *Relay) failUndeliveredDagTask(task proto.TaskRequest, reason string) {
 	if r.store == nil {
 		return
 	}
-	cur, _ := r.store.GetTask(task.TaskID)
-	if cur == nil {
-		return
-	}
+	cur, _ := r.store.GetTask(task.TaskID) // 存储里已经没有这条记录时,FailPending 自己是空操作
 	if _, err := r.lifecycle().FailPending(cur, proto.TaskResult{TaskID: task.TaskID, Success: false, Error: reason}); err != nil {
 		log.Printf("[dag] 任务 %s 没投出去,转 failed 也没写成: %v", task.TaskID, err)
 	}

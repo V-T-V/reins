@@ -260,8 +260,9 @@ func puWant2xx(t *testing.T, res isoResult, what string) {
 
 // TestEveryProducerRecordsTheTenantAndTheSubmitter 每个入口走真实入口提交之后,存储里的任务记录带着提交者的租户与
 // 身份——租户在自己的任务列表里查得到、投递受中央闸约束、回流帧的归属校验有依据、审计里记在谁名下。
-// 单发 / 同步批量 / 异步批量三条已有用例钉着(task_lifecycle_wiring_test.go / tenant_hardening2_test.go),这里补其余六个:
-// 此前它们各抄一份创建规则,谁漏了租户 / 提交者都没有用例看得到。
+// 单发(Agent 在线)/ 同步批量 / 异步批量三条已有用例钉着(task_lifecycle_wiring_test.go / tenant_hardening2_test.go),这里补其余的:
+// 流式(离线 / 在线两处)/ 编排 / 定时 / 脚本库 / 电源 / 自更新,外加单发的离线分支(变异体第一轮活下来才看出它没人盯——
+// 在线分支有、离线分支没有)。此前这些入口各抄一份创建规则,谁漏了租户 / 提交者都没有用例看得到。
 func TestEveryProducerRecordsTheTenantAndTheSubmitter(t *testing.T) {
 	hcorp := "hcorp" // 电源与自更新是高危动作,operator 做不了——这两条用租户级 admin 的凭据
 	cases := []struct {
@@ -283,6 +284,11 @@ func TestEveryProducerRecordsTheTenantAndTheSubmitter(t *testing.T) {
 				isoWaitOnline(t, r, "globex-p6-stream-on", true)
 				body, _ := json.Marshal(isoTaskBody("p6-stream-2", "globex-p6-stream-on"))
 				puWant2xx(t, isoResult{code: puStreamHeads(t, srv, isoGlobOp, body)}, "流式提交（Agent 在线）")
+			}},
+		{"单发（Agent 离线）", isoGlobOp, "globex", "globex/operator", "p6-single-off-",
+			func(t *testing.T, r *Relay, srv *httptest.Server) {
+				b40OfflineBoundAgent(t, r, srv, isoGlobOp, "globex-p6-single-off") // 离线:建好记录就排队,等 Agent 上线补投
+				isoWantCode(t, isoRequest(t, srv, "POST", "/api/tasks", isoGlobOp, isoTaskBody("p6-single-off-1", "globex-p6-single-off")), http.StatusAccepted, "单发提交（Agent 离线）")
 			}},
 		{"编排", isoGlobOp, "globex", "globex/operator", "dag-",
 			func(t *testing.T, r *Relay, srv *httptest.Server) {
