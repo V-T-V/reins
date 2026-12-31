@@ -18,7 +18,7 @@ import (
 // Scheduler 定时任务调度器。
 //
 // 用 robfig/cron/v3 做调度引擎，规则持久化到 bbolt。
-// 到点时生成 TaskRequest 经 dispatchTask 投递（复用现有任务链路）。
+// 到点时生成 TaskRequest 经 Deliver 投递（复用现有任务链路）。
 type Scheduler struct {
 	mu       sync.Mutex
 	store    *Store
@@ -325,12 +325,12 @@ func (s *Scheduler) executeRule(rule CronRule) {
 		})
 	}
 
-	// 投递（复用 dispatchTask）
+	// 投递（复用 Deliver）
 	if s.relay != nil {
 		conn := s.relay.agents.Conn(rule.AgentID)
 		if conn == nil {
 			log.Printf("[scheduler] Agent %s 离线，任务 %s 缓存 pending", rule.AgentID, task.TaskID)
-		} else if err := s.relay.dispatchTask(conn, task); err != nil {
+		} else if _, err := s.relay.dispatcher().Deliver(conn, task); err != nil {
 			log.Printf("[scheduler] 投递失败: %v", err)
 		}
 	}

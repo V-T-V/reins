@@ -1,8 +1,8 @@
 package main
 
-// 投递一条任务(deliverTask):租户中央闸、单帧上限、投递次数兜底、占坑(pending → dispatched)、
+// 投递一条任务(投递模块的 Deliver):租户中央闸、单帧上限、投递次数兜底、占坑(pending → dispatched)、
 // 在途计数、写帧,以及帧没写出去时的回退。各条投递路径(直接下发 / 上线补投 / 被拒后的补投 /
-// reaper 重投 / 批量重试 / DAG / cron)都经过这里。
+// reaper 重投 / 批量重试 / DAG / cron)都经过这里——别的文件只调 taskDispatcher 的方法(task_dispatcher.go)。
 
 import (
 	"context"
@@ -22,12 +22,13 @@ var dispatchWritten func(taskID string)
 // 测试用它确定性地模拟写失败——真把连接弄断的话,断开与补投谁先谁后要看调度。
 var dispatchWrite func(conn *wsConn, ctx context.Context, env proto.Envelope) error
 
-// deliverTask 投递一条任务,返回这次调用是不是真的把它投出去了(false + nil = 别的路径刚好抢先
+// Deliver 投递一条任务,返回这次调用是不是真的把它投出去了(false + nil = 别的路径刚好抢先
 // 投了同一条任务——它在路上,不算失败;补投据此知道自己的凭据没花出去)。
 //
 // P0-C3 修复:投递前 CAS 占坑(CASDispatchToPending),只允许 pending→dispatched。
-// 防止 reaper.tryRedispatch 与 dispatchPendingTasks 并发向 Agent 发同一任务两次。
-func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) {
+// 防止 reaper 的重投与上线补投并发向 Agent 发同一任务两次。
+func (d taskDispatcher) Deliver(conn *wsConn, task proto.TaskRequest) (bool, error) {
+	r := d.r
 	// 信封先于一切构造:构造失败时任务还留在 pending,不占坑、不计在途
 	env, err := proto.NewEnvelope(proto.TypeTaskRequest, "relay", task.AgentID, task)
 	if err != nil {
@@ -122,7 +123,7 @@ func (r *Relay) deliverTask(conn *wsConn, task proto.TaskRequest) (bool, error) 
 		// WS 写失败:这次投递不算。回退与在途都按生命周期模块的结果来——只回退还在 dispatched 的任务;
 		// 帧其实到了、Agent 已经 ACK / 回了结果的,不拖回 pending、在途也不动。
 		// 错误带着「没写出去」的标记——补投据此停下等重连;别的失败(这一条任务过不了这条连接)是跳过去看下一个
-		r.undoDispatch(task)
+		d.undoDispatch(task)
 		return false, fmt.Errorf("%w: %w", errTaskNotWritten, werr)
 	}
 	if dispatchWritten != nil {
@@ -160,6 +161,12 @@ func (r *Relay) agentSupports(agentID, taskType string) bool {
 // agentCapabilities 返回 Agent 能力列表。
 func (r *Relay) agentCapabilities(agentID string) []string {
 	return r.agents.Capabilities(agentID)
+}
+
+// undoDispatch 帧没写出去:这次投递不算。回退与在途都按生命周期模块的结果来——只回退还在 dispatched 的任务
+// (在途是在写帧之前加的,跟着减回去);任务已被 Agent 认领 / 已出结果 / 已被别的路径回退的什么都不动。
+func (d taskDispatcher) undoDispatch(task proto.TaskRequest) {
+	d.r.applyInFlight(d.r.lifecycle().RollbackDispatch(task))
 }
 
 // errTaskNotWritten 任务帧没写出去(连接不行了)。补投据此区分两种失败:这种该停下等重连

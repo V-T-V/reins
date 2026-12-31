@@ -173,7 +173,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 
 	taskIDs := make(map[string]string)
 	dispatched := []string{}
-	// D2 优化:并行投递(当前串行 dispatchTask → 并行 goroutine)
+	// D2 优化:并行投递(当前串行 Deliver → 并行 goroutine)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, aid := range agentIDs {
@@ -199,7 +199,7 @@ func (r *Relay) handleBatchTask(w http.ResponseWriter, req *http.Request) {
 			defer wg.Done()
 			conn := r.agents.Conn(agentID)
 			if conn != nil {
-				if err := r.dispatchTask(conn, t); err == nil {
+				if _, err := r.dispatcher().Deliver(conn, t); err == nil {
 					mu.Lock()
 					dispatched = append(dispatched, agentID)
 					taskIDs[agentID] = tid
@@ -338,8 +338,7 @@ func (r *Relay) handleCancelTask(w http.ResponseWriter, req *http.Request) {
 			metrics.Inc("cancelled") // D7
 			r.applyInFlight(tr)      // 转换之前在途的才减:结果抢在前面的话那一头已经减过
 			// Agent 停掉这条任务后会空出一个位置:留给被拒的任务(位置还没真的空出来也只是被再拒一次)
-			r.backlog.slotFreed(agentID)
-			r.pumpIfRefused(agentID)
+			r.dispatcher().SlotFreed(agentID)
 		}
 	}
 	// 异步批次里的任务被取消:批次别再等它的结果(2026-12-26 第五轮第三十一批;不是批次里的任务什么也不做;

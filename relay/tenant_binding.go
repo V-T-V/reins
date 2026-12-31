@@ -19,7 +19,7 @@ package main
 //
 // 离线归属:绑定离线后仍可查,租户可对自己离线的 Agent 缓存任务;重新上线的连接
 // 必须仍是同一租户(见上),所以缓存任务不会被别的租户接走。投递层另有一道中央闸
-// (dispatchTask):租户任务只经同租户连接投递。
+// (Deliver):租户任务只经同租户连接投递。
 //
 // 纠错出口:绑定只增不删曾意味着 ID 一旦被错绑(或机器转手)只能停机手改 bbolt;
 // 现在全局 admin 有解绑接口(POST /api/agents/unbind)与枚举接口(GET /api/agents/bindings)。

@@ -356,7 +356,7 @@ func (id Identity) CanAccessAgent(agentTenant string) bool {
 
 // canAccessAgent 对象级授权:admin 全量;租户凭据仅本租户 Agent。
 // 归属取服务端绑定(在线取注册表,离线回落持久绑定)——租户可对自己**离线**的
-// Agent 缓存任务(上线补投时仍只经同租户连接,见 dispatchTask)。
+// Agent 缓存任务(上线补投时仍只经同租户连接,见 Deliver)。
 // 未知 Agent(不在线且从未绑定)对非 admin 一律拒绝(fail-closed,防跨租户探测)。
 func (r *Relay) canAccessAgent(id Identity, agentID string) bool {
 	if id.Tenant == "" {

@@ -47,7 +47,7 @@ func TestBatchProgressSSEDone(t *testing.T) {
 
 // TestBatchEndpointLifecycle 异步批次端点全生命周期:
 // 提交(202+batch_id) → 轮询快照(running→finished) → SSE 收到 done 事件。
-// 用真 Relay + 注册 2 个带 tag 的假 Agent;dispatchTask 对假 conn 投递
+// 用真 Relay + 注册 2 个带 tag 的假 Agent;Deliver 对假 conn 投递
 // 失败或成功取决于 wsConn——此处直接验证注册表/快照/SSE 的编排层,
 // 投递结果无论如何,批次必然终态(成功或失败都是终态)。
 func TestBatchEndpointLifecycle(t *testing.T) {

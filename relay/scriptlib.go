@@ -537,7 +537,7 @@ func (r *Relay) handleScriptRun(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		writeJSON(w, http.StatusBadGateway, errMap(fmt.Errorf("下发失败: %w", err)))
 		return
 	}

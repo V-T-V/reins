@@ -1,8 +1,9 @@
 package main
 
-// 投递一条任务的契约(deliverTask)——Relay 架构优化 PR 4(2026-12-31)把投递收进投递模块之前先钉住的行为锚。
-// 每一行 = 投递之前任务的一种处境 → 这次调用的结果、任务之后的样子、Agent 收到几帧。
-// 把投递收进投递模块(taskDispatcher.Deliver)时这张表要原样绿;改了其中任何一格都得是有意的。
+// 投递一条任务的契约(taskDispatcher.Deliver)——Relay 架构优化 PR 4(2026-12-31)。
+// 这张表先在重构之前写好、按当时的投递原语跑绿(行为锚),投递收进模块之后原样绿;
+// 其中「超过单帧上限、但已被别的路径投出去」一行是同一批里修掉的(修前会被判成失败,见 task_delivery_lastattempt_test.go)。
+// 每一行 = 投递之前任务的一种处境 → 这次调用的结果、任务之后的样子、Agent 收到几帧。改了其中任何一格都得是有意的。
 
 import (
 	"context"
@@ -90,7 +91,8 @@ func TestDeliverContract(t *testing.T) {
 		wantAttempt   int    // 之后的投递次数
 		wantInFlight  int64  // 之后的在途计数
 		wantFrames    int    // Agent 收到几帧
-		wantResult    string // 存下来的结果里应当含这句话("" = 不查)
+		wantResult    string // 存下来的结果里应当含这句话("" = 不该有结果)
+		wantFailed    int64  // failed 指标多了几(真判成失败才记)
 	}{
 		{
 			name: "排队中的任务:投出去", task: dcTask,
@@ -111,7 +113,7 @@ func TestDeliverContract(t *testing.T) {
 			name: "超过单帧上限:不发帧,转 failed 并写明原因", task: bigTask,
 			before:  func(t *testing.T, s *Store, task proto.TaskRequest) { dcCreate(t, s, task, StatusPending, 0, "") },
 			wantErr: "超过单帧上限", wantStatus: StatusFailed, wantAttempt: 0, wantInFlight: 0, wantFrames: 0,
-			wantResult: "任务体过大",
+			wantResult: "任务体过大", wantFailed: 1,
 		},
 		{
 			name: "超过单帧上限、但已被别的路径投出去:不碰,按「在路上」的说", task: bigTask,
@@ -124,7 +126,7 @@ func TestDeliverContract(t *testing.T) {
 				dcCreate(t, s, task, StatusPending, MaxTaskAttempts, "")
 			},
 			wantErr: "最大投递次数", wantStatus: StatusFailed, wantAttempt: MaxTaskAttempts, wantInFlight: 0, wantFrames: 0,
-			wantResult: "达到最大投递次数",
+			wantResult: "达到最大投递次数", wantFailed: 1,
 		},
 		{
 			name: "已是终态(已完成):报错、不改状态",
@@ -165,10 +167,11 @@ func TestDeliverContract(t *testing.T) {
 				calls = 1
 			}
 			conn := r.agents.Conn("dc-agent")
+			failedBefore := lcMetric("tasks_failed")
 			var delivered bool
 			var derr error
 			for i := 1; i <= calls; i++ {
-				delivered, derr = r.deliverTask(conn, task)
+				delivered, derr = r.dispatcher().Deliver(conn, task)
 				if i < calls && (!delivered || derr != nil) {
 					t.Fatalf("第 %d 次应当投出去,实际 投出=%v 错误=%v", i, delivered, derr)
 				}
@@ -181,18 +184,20 @@ func TestDeliverContract(t *testing.T) {
 				time.Sleep(200 * time.Millisecond)
 			}
 			st, attempt := taskStatus(s, task.TaskID)
-			got := fmt.Sprintf("投出=%t 错误=%q 状态=%s/%d 次 在途=%d 帧=%d",
-				delivered, deliverErrKind(derr), st, attempt, r.agents.InFlight("dc-agent"), a.received(task.TaskID))
-			want := fmt.Sprintf("投出=%t 错误=%q 状态=%s/%d 次 在途=%d 帧=%d",
-				row.wantDelivered, row.wantErr, row.wantStatus, row.wantAttempt, row.wantInFlight, row.wantFrames)
+			got := fmt.Sprintf("投出=%t 错误=%q 状态=%s/%d 次 在途=%d 帧=%d failed+%d",
+				delivered, deliverErrKind(derr), st, attempt, r.agents.InFlight("dc-agent"), a.received(task.TaskID), lcMetric("tasks_failed")-failedBefore)
+			want := fmt.Sprintf("投出=%t 错误=%q 状态=%s/%d 次 在途=%d 帧=%d failed+%d",
+				row.wantDelivered, row.wantErr, row.wantStatus, row.wantAttempt, row.wantInFlight, row.wantFrames, row.wantFailed)
 			if got != want {
 				t.Errorf("投递的结果与契约不符\n应 %s\n实 %s", want, got)
 			}
-			if row.wantResult != "" {
-				res, err := s.GetResult(task.TaskID)
-				if err != nil || res == nil || !strings.Contains(res.Error, row.wantResult) {
-					t.Errorf("结果里应写明「%s」,实际 %+v(err %v)", row.wantResult, res, err)
+			res, err := s.GetResult(task.TaskID)
+			if row.wantResult == "" {
+				if err != nil || res != nil {
+					t.Errorf("没有被判失败的任务不该有结果,实际 %+v(err %v)", res, err)
 				}
+			} else if err != nil || res == nil || !strings.Contains(res.Error, row.wantResult) {
+				t.Errorf("结果里应写明「%s」,实际 %+v(err %v)", row.wantResult, res, err)
 			}
 		})
 	}

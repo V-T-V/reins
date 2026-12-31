@@ -284,7 +284,7 @@ func TestAnAckThatArrivesAfterTheDeliveryWasRolledBackCountsTheTaskAsInFlight(t 
 	}
 	t.Cleanup(func() { dispatchWrite = nil })
 
-	if _, err := r.deliverTask(r.agents.Conn("rc-late-ack"), task); !errors.Is(err, errTaskNotWritten) {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("rc-late-ack"), task); !errors.Is(err, errTaskNotWritten) {
 		t.Fatalf("写失败应当作投递失败回报,实际 %v", err)
 	}
 	if st, _ := taskStatus(s, task.TaskID); st != StatusPending {

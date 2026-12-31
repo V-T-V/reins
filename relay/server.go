@@ -931,7 +931,7 @@ func (r *Relay) serveAgent(ctx context.Context, wc *wsConn) {
 			})
 			log.Printf("[agent] %s 上线 (hostname=%s caps=%v 重连=%v)", agentID, reg.Hostname, reg.Capabilities, was)
 			// C4：Agent 上线后补投 pending 任务
-			r.dispatchPendingTasks(agentID)
+			r.dispatcher().OnConnect(agentID)
 
 		case proto.TypeHeartbeat:
 			var hb proto.Heartbeat

@@ -324,7 +324,7 @@ func TestTaskAPayloadThatCannotBeMarshalledIsNotDispatched(t *testing.T) {
 	a := lcOnline(t, srv, r, "lc-badpayload", func(string) {})
 	task := proto.TaskRequest{TaskID: "lc-bad-json", Type: proto.TaskPowerShell, AgentID: "lc-badpayload", Timeout: 30, Payload: json.RawMessage(`{"command": `)}
 
-	if err := r.dispatchTask(r.agents.Conn("lc-badpayload"), task); err == nil {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("lc-badpayload"), task); err == nil {
 		t.Fatalf("载荷不是合法 JSON 的任务不该投出去")
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -350,7 +350,7 @@ func TestDeliveryOfATaskThatWasNeverStoredRecordsItAsDispatched(t *testing.T) {
 		t.Fatalf("前置:存储里不该有这条任务,实际 %s", st)
 	}
 
-	if err := r.dispatchTask(r.agents.Conn("lc-unstored"), task); err != nil {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("lc-unstored"), task); err != nil {
 		t.Fatalf("不经存储的投递失败: %v", err)
 	}
 	waitBacklog(t, "帧写出去之后没有补记录", 3*time.Second, func() bool {
@@ -379,7 +379,7 @@ func TestPendingTasksAreNotPumpedForAnAgentThatIsOffline(t *testing.T) {
 	r, _, s := newBacklogRelay(t)
 	savePendingTask(t, s, "lc-offline", "lc-pending-offline", 0)
 
-	r.dispatchPendingTasks("lc-offline")
+	r.dispatcher().OnConnect("lc-offline")
 
 	if st, attempt := taskStatus(s, "lc-pending-offline"); st != StatusPending || attempt != 0 {
 		t.Errorf("离线时不该补投:应为 pending / 0 次,实际 %s / %d 次", st, attempt)

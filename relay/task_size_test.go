@@ -286,7 +286,7 @@ func TestQueuedOversizedTaskFailsInsteadOfBeingDispatched(t *testing.T) {
 		t.Fatalf("写进存储: %v", err)
 	}
 
-	r.dispatchPendingTasks(agent)
+	r.dispatcher().OnConnect(agent)
 
 	if b41SawTask(tp, "b41-queued-big") {
 		t.Errorf("超大的任务不该被投出去")
@@ -322,7 +322,7 @@ func TestQueuedOversizedTaskFailsInsteadOfBeingDispatched(t *testing.T) {
 	if conn == nil {
 		t.Fatal("Agent 不在线")
 	}
-	if sent, err := r.deliverTask(conn, done); err == nil || sent {
+	if sent, err := r.dispatcher().Deliver(conn, done); err == nil || sent {
 		t.Errorf("已完成的任务不该再投:sent=%v err=%v", sent, err)
 	}
 	if cur, _ := r.store.GetTask("b41-queued-done"); cur == nil || cur.Status != StatusCompleted {
@@ -354,7 +354,7 @@ func TestOversizedTaskIsNotWrittenToTheConnectionWithoutAStore(t *testing.T) {
 	}
 	bare := &Relay{agents: r.agents}
 
-	sent, err := bare.deliverTask(conn, proto.TaskRequest{TaskID: "b41-direct-big", Type: proto.TaskScript, AgentID: agent, Payload: payload, Timeout: 30})
+	sent, err := bare.dispatcher().Deliver(conn, proto.TaskRequest{TaskID: "b41-direct-big", Type: proto.TaskScript, AgentID: agent, Payload: payload, Timeout: 30})
 	if err == nil || !strings.Contains(err.Error(), "上限") {
 		t.Errorf("超大的任务应当被拒并说明原因,得到 sent=%v err=%v", sent, err)
 	}
@@ -371,7 +371,7 @@ func TestOversizedTaskIsNotWrittenToTheConnectionWithoutAStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sent, err = bare.deliverTask(conn, proto.TaskRequest{TaskID: "b41-direct-small", Type: proto.TaskScript, AgentID: agent, Payload: small, Timeout: 30})
+	sent, err = bare.dispatcher().Deliver(conn, proto.TaskRequest{TaskID: "b41-direct-small", Type: proto.TaskScript, AgentID: agent, Payload: small, Timeout: 30})
 	if err != nil || !sent {
 		t.Fatalf("正常大小的任务应当投出:sent=%v err=%v", sent, err)
 	}

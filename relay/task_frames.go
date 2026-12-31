@@ -59,9 +59,8 @@ func (r *Relay) onTaskNack(agentID string, env *proto.Envelope) {
 		}
 		log.Printf("[task] 收到 NACK task=%s reason=%s，回退 pending",
 			nack.TaskID, nack.Reason)
-		r.applyInFlight(tr) // 这一个不在途了
-		r.backlog.poolFull(agentID, func() { r.retryPending(agentID) })
-		r.pumpPending(agentID)
+		r.applyInFlight(tr)             // 这一个不在途了
+		r.dispatcher().Refused(agentID) // 池满:进入被拒状态,等空位 / 探测再补投
 	}
 }
 

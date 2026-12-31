@@ -459,7 +459,7 @@ func TestWithoutAStoreTheLifecycleChangesNothing(t *testing.T) {
 	}
 }
 
-// TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot 不经持久化的调用方(deliverTask 直接被调、存储里
+// TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot 不经持久化的调用方(Deliver 直接被调、存储里
 // 没有这条记录):帧没写出去,占坑时记上的在途要原样减回去,也不给它补记录。
 func TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
@@ -473,7 +473,7 @@ func TestAWriteFailureForATaskThatWasNeverStoredFreesTheInFlightSlot(t *testing.
 	}
 	t.Cleanup(func() { dispatchWrite = nil })
 
-	if _, err := r.deliverTask(r.agents.Conn("rb-nostore"), task); !errors.Is(err, errTaskNotWritten) {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("rb-nostore"), task); !errors.Is(err, errTaskNotWritten) {
 		t.Fatalf("没写出去应带「没写出去」的标记,实际 %v", err)
 	}
 	if got := r.agents.InFlight("rb-nostore"); got != 0 {

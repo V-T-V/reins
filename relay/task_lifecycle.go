@@ -161,7 +161,7 @@ func (l taskLifecycle) AcquireDispatch(cur *StoredTask, task proto.TaskRequest) 
 // RollbackDispatch 帧没写出去:这次投递不算——还在 dispatched 的退回 pending(次数不退:那一次确实记了)、
 // 在途减回去。任务已经被 Agent 认领(ACK)、已经出了结果、或者已被别的路径回退 / 取消:什么都不改、在途不动——
 // 帧其实到了,Agent 已经在跑的任务拖回 pending 会再投一次、重复执行;结果那次已经减过的在途再减会算少。
-// 只在 deliverTask 的写失败路径上调用(占坑一定刚发生过)。
+// 只在 Deliver 的写失败路径上调用(占坑一定刚发生过)。
 func (l taskLifecycle) RollbackDispatch(task proto.TaskRequest) Transition {
 	tr := Transition{TaskID: task.TaskID, AgentID: task.AgentID}
 	if l.r.store == nil {

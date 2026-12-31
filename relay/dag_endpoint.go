@@ -9,7 +9,7 @@
 //	GET  /api/dag/{id} → 单次编排的状态快照(逐节点状态/错误/task_ids)
 //
 // 节点执行体:每个节点解析目标(agent_id 直指或 tag 扇出),复用既有任务
-// 投递链路(store 持久化 + WS dispatchTask),然后轮询任务终态
+// 投递链路(store 持久化 + WS Deliver),然后轮询任务终态
 // (completed/failed/cancelled)——节点成败完全由 Agent 回流的真实任务结果
 // 决定,与 goroutine 调度解耦(dagflow 的确定性语义)。下游节点在失败
 // 上游后由调度核心级联跳过(未投递任何任务)。
@@ -282,7 +282,7 @@ func (r *Relay) dagResolveTargets(n *dagSubmitNode, tenant string) []string {
 
 // executeDAGNode 节点执行体:对全部目标投递任务并轮询终态。
 //
-// 投递:store 持久化(pending) → dispatchTask(WS);投递失败即节点失败
+// 投递:store 持久化(pending) → Deliver(WS);投递失败即节点失败
 // (任务标 failed 终态,防 reaper 重投)。
 // 轮询:100ms 粒度查 store,全部 completed → 成功;任一 failed/cancelled
 // → 失败;超过 timeout+宽限仍非终态 → 失败(防无限等待)。
@@ -315,7 +315,7 @@ func (r *Relay) executeDAGNode(ctx context.Context, td *trackedDAG, sn *dagSubmi
 			continue
 		}
 		metrics.Inc("submitted")
-		if err := r.dispatchTask(conn, task); err != nil {
+		if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 			if r.store != nil {
 				_ = r.store.UpdateTaskStatus(taskID, StatusFailed)
 			}

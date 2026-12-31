@@ -18,7 +18,7 @@ import (
 func TestADeliveryThatLosesTheRaceOnTheLastAttemptDoesNotFailTheRunningTask(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	audit := lcAudit(t, r)
-	failedBefore := lcMetric("failed")
+	failedBefore := lcMetric("tasks_failed")
 	a := lcOnline(t, srv, r, "dc-last", func(string) {})
 	task := proto.TaskRequest{TaskID: "dc-last", Type: proto.TaskPowerShell, AgentID: "dc-last", Timeout: 30}
 	dcCreate(t, s, task, StatusPending, MaxTaskAttempts-1, "") // 前几次都被拒 / 回退过(次数不退):这是最后一次
@@ -34,7 +34,7 @@ func TestADeliveryThatLosesTheRaceOnTheLastAttemptDoesNotFailTheRunningTask(t *t
 	conn := r.agents.Conn("dc-last")
 	first := make(chan error, 1)
 	go func() {
-		_, err := r.deliverTask(conn, task)
+		_, err := r.dispatcher().Deliver(conn, task)
 		first <- err
 	}()
 	select {
@@ -46,7 +46,7 @@ func TestADeliveryThatLosesTheRaceOnTheLastAttemptDoesNotFailTheRunningTask(t *t
 		t.Fatalf("占坑之后应是 dispatched / %d 次,实际 %s / %d 次", MaxTaskAttempts, st, attempt)
 	}
 
-	delivered, err := r.deliverTask(conn, task) // 另一条路径:同一条任务又递了一次
+	delivered, err := r.dispatcher().Deliver(conn, task) // 另一条路径:同一条任务又递了一次
 	close(release)
 	select {
 	case ferr := <-first:
@@ -70,7 +70,7 @@ func TestADeliveryThatLosesTheRaceOnTheLastAttemptDoesNotFailTheRunningTask(t *t
 	if res, _ := s.GetResult(task.TaskID); res != nil {
 		t.Errorf("没有结局的任务不该有结果,实际 %+v", res)
 	}
-	if got := lcMetric("failed") - failedBefore; got != 0 {
+	if got := lcMetric("tasks_failed") - failedBefore; got != 0 {
 		t.Errorf("没有任务失败,不该记 failed 指标,实际多了 %d", got)
 	}
 	if n := lcAuditCount(audit(), "task_max_attempts", task.TaskID); n != 0 {

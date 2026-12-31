@@ -192,7 +192,7 @@ func submitBacklogTask(t *testing.T, r *Relay, s *Store, agentID, taskID string)
 	if conn == nil {
 		t.Fatalf("Agent %s 没有注册", agentID)
 	}
-	if err := r.dispatchTask(conn, task); err != nil {
+	if _, err := r.dispatcher().Deliver(conn, task); err != nil {
 		t.Fatalf("下发 %s: %v", taskID, err)
 	}
 	return task
@@ -286,7 +286,7 @@ func TestBacklogPoolFullRetriesOnItsOwnWithoutStorm(t *testing.T) {
 // TestBacklogPoolFullNackDoesNotExhaustAttempts 等空位的任务被拒 6 次(超过 MaxTaskAttempts)
 // 之后,Agent 终于收下时它不能已经被判成「达到最大投递次数」。
 //
-// 每次被拒之后用 dispatchPendingTasks(修前唯一的补投途径:Agent 重连)再投一次。
+// 每次被拒之后用 OnConnect(修前唯一的补投途径:Agent 重连)再投一次。
 func TestBacklogPoolFullNackDoesNotExhaustAttempts(t *testing.T) {
 	r, srv, s := newBacklogRelay(t)
 	var round int
@@ -307,7 +307,7 @@ func TestBacklogPoolFullNackDoesNotExhaustAttempts(t *testing.T) {
 			st, _ := taskStatus(s, "t1")
 			return st == StatusPending
 		})
-		r.dispatchPendingTasks("slow-agent")
+		r.dispatcher().OnConnect("slow-agent")
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -334,7 +334,7 @@ func TestBacklogDispatchCountsOneAttemptPerDelivery(t *testing.T) {
 		if i == 1 {
 			submitBacklogTask(t, r, s, "count-agent", "t1")
 		} else {
-			r.dispatchPendingTasks("count-agent") // reaper 回退 pending 之后的补投
+			r.dispatcher().OnConnect("count-agent") // reaper 回退 pending 之后的补投
 		}
 		waitBacklog(t, fmt.Sprintf("第 %d 次投递没到", i), 3*time.Second, func() bool { return a.received("t1") == i })
 		st, attempt := taskStatus(s, "t1")
@@ -426,10 +426,10 @@ func TestBacklogSelectBestIgnoresFinishedTasks(t *testing.T) {
 	}
 }
 
-// TestBacklogReplyThatBeatsTheBookkeepingIsKept Agent 的回帧(ACK / NACK / result)比 dispatchTask 的
+// TestBacklogReplyThatBeatsTheBookkeepingIsKept Agent 的回帧(ACK / NACK / result)比 Deliver 的
 // 收尾先到时,收尾不能把它盖掉。
 //
-// dispatchTask 写完 WS 之后曾经还会 SaveTask 一份 dispatched 快照:夹在中间到达的回帧被盖回 dispatched——
+// Deliver 写完 WS 之后曾经还会 SaveTask 一份 dispatched 快照:夹在中间到达的回帧被盖回 dispatched——
 // ACK 丢了(执行中的任务显示成「已下发未受理」)、NACK 丢了(被拒的任务要等 reaper 超时才重投)、
 // result 丢了(调用方等到 reaper 重投,任务被执行第二次)。这个窗口只有一个读事务那么宽,靠等是撞不上
 // 的(300 个任务的压测一次都没碰上);用接缝把收尾挡住,确定性地排出这个先后。
@@ -467,7 +467,7 @@ func TestBacklogReplyThatBeatsTheBookkeepingIsKept(t *testing.T) {
 					t.Errorf("保存任务: %v", err)
 					return
 				}
-				if err := r.dispatchTask(r.agents.Conn("quick-agent"), task); err != nil {
+				if _, err := r.dispatcher().Deliver(r.agents.Conn("quick-agent"), task); err != nil {
 					t.Errorf("下发: %v", err)
 				}
 			}()
@@ -486,7 +486,7 @@ func TestBacklogReplyThatBeatsTheBookkeepingIsKept(t *testing.T) {
 				return st == tc.after
 			})
 			close(release)
-			waitBacklog(t, "dispatchTask 没有返回", 3*time.Second, func() bool {
+			waitBacklog(t, "Deliver 没有返回", 3*time.Second, func() bool {
 				select {
 				case <-done:
 					return true
@@ -510,8 +510,8 @@ func TestBacklogDispatchRacingAnotherPathReportsDelivered(t *testing.T) {
 	a := dialBacklogAgent(t, srv, "race-agent", func(string) {})
 	waitBacklog(t, "Agent 没注册上", 3*time.Second, func() bool { return r.agents.Conn("race-agent") != nil })
 
-	task := submitBacklogTask(t, r, s, "race-agent", "r1")                    // 抢先的那条路径
-	if err := r.dispatchTask(r.agents.Conn("race-agent"), task); err != nil { // 提交路径慢了一步
+	task := submitBacklogTask(t, r, s, "race-agent", "r1")                               // 抢先的那条路径
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("race-agent"), task); err != nil { // 提交路径慢了一步
 		t.Fatalf("被别的路径抢先投递之后,后到的下发应返回 nil(任务已在路上),实际 %v", err)
 	}
 	if n := a.received("r1"); n != 1 {
@@ -528,7 +528,7 @@ func TestBacklogDispatchRacingAnotherPathReportsDelivered(t *testing.T) {
 	if err := s.UpdateTaskStatus("r1", StatusCancelled); err != nil {
 		t.Fatalf("取消: %v", err)
 	}
-	if err := r.dispatchTask(r.agents.Conn("race-agent"), task); err == nil {
+	if _, err := r.dispatcher().Deliver(r.agents.Conn("race-agent"), task); err == nil {
 		t.Fatal("已取消的任务不该被当成已投递")
 	}
 	if n := a.received("r1"); n != 1 {
@@ -621,7 +621,7 @@ func TestBacklogReconnectRedispatchesEverything(t *testing.T) {
 	waitBacklog(t, "三个任务没有都被拒", 3*time.Second, func() bool { return countStatus(s, StatusPending) == 3 })
 
 	// serveAgent 在 Agent 注册时调用的就是它
-	r.dispatchPendingTasks("reconnect-agent")
+	r.dispatcher().OnConnect("reconnect-agent")
 	waitBacklog(t, "重连之后没有全部补投", 3*time.Second, func() bool {
 		return a.received("t1") == 2 && a.received("t2") == 2 && a.received("t3") == 2
 	})
@@ -790,7 +790,7 @@ func TestBacklogInFlightIsCountedBeforeTheFrameGoesOut(t *testing.T) {
 		}
 	})
 	close(release)
-	waitBacklog(t, "dispatchTask 没有返回", 3*time.Second, func() bool {
+	waitBacklog(t, "Deliver 没有返回", 3*time.Second, func() bool {
 		select {
 		case <-done:
 			return true
@@ -1005,7 +1005,7 @@ func TestBacklogLostRaceKeepsTheCredit(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.pumpPending("race-agent")
+			r.dispatcher().Pump("race-agent")
 		}()
 	}
 	wg.Wait()
@@ -1059,7 +1059,7 @@ func TestBacklogStopsPumpingWhenTheFrameIsNotWritten(t *testing.T) {
 	}
 	t.Cleanup(func() { dispatchWrite = nil })
 
-	r.pumpPending("write-agent")
+	r.dispatcher().Pump("write-agent")
 	if n := writes.Load(); n != 1 {
 		t.Fatalf("帧没写出去之后不该接着往下写(试了 %d 次)", n)
 	}
@@ -1120,7 +1120,7 @@ func TestBacklogMaxAttemptsTaskDoesNotBlockTheRest(t *testing.T) {
 	}
 	r.backlog.probe("max-agent")
 
-	r.pumpPending("max-agent")
+	r.dispatcher().Pump("max-agent")
 	if st, _ := taskStatus(s, "a-burned"); st != StatusFailed {
 		t.Fatalf("投够次数的 a-burned 应被判成 failed,实际 %s", st)
 	}

@@ -241,7 +241,7 @@ func TestDispatchTaskTenantGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, connTenant := range []string{"globex", ""} {
-		if err := r.dispatchTask(&wsConn{tenant: connTenant}, task); err == nil {
+		if _, err := r.dispatcher().Deliver(&wsConn{tenant: connTenant}, task); err == nil {
 			t.Errorf("租户任务经租户 %q 的连接投递应被拒", connTenant)
 		}
 	}
