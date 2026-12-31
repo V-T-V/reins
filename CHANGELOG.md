@@ -2,6 +2,36 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2026-12-31 Relay 结果处理模块：四种回流帧只在这里处理，修掉「认领 / 拒收的计数器从没进过指标快照」（+7 测；架构优化 PR 5 / 7）
+
+Relay 架构优化的第五步。方案要求「Result Handler 独占回流帧的处理」——Agent 回来的 task_result / task_ack / task_nack / task_progress 只在一个地方处理：归属校验、经生命周期模块提交、提交之后的对外效果。重构之前先把契约钉成一张表（19 种处境，每行核对状态与次数、结果落没落、四个计数、审计〔含租户〕、webhook、广播、在途、被拒状态），钉的时候逮到一个真缺陷。
+
+### 修掉的（先红后绿）
+
+- **认领 / 拒收的两个计数器从没进过指标快照**。`Inc("acked")` / `Inc("nacked")` 从 D7 起就在加，`Metrics.Snapshot()` 的映射里却没有 `tasks_acked` / `tasks_nacked`：`/api/metrics` 的 JSON 里没有这两项，`/metrics` 的 `reins_tasks_acked_total` / `reins_tasks_nacked_total` 读的是不存在的键，恒为 0——CHANGELOG 里「tasks_acked/nacked 进 /metrics」那一条其实只做了一半。
+  - ★既有的「完成后的 ACK 不计数」用例读的正是这个不存在的键，「前后差 0」恒真，一直是绿的。补了前置（活着的任务认领之后计数要真的动）。
+  - 红测试：契约表里认领 / 拒收五行（修前 `认领+0` / `拒收+0`）；在两个指标端点的输出上量差值的用例（四条断言修前全红）。
+- 新守卫 `TestEveryCounterIsInTheSnapshot`：`Inc` 的每个 case 都要在快照里有一项、加一次涨 1；清单从源文件里读——以后往 `Inc` 里加计数器，这里不跟着写就红。
+
+### 改了什么
+
+- **结果处理模块**（`relay/task_result.go` + `relay/task_frames.go` + `relay/task_ownership.go`）：`r.results()` 的 `OnResult / OnAck / OnNack / OnProgress` 是四种回流帧仅有的处理入口（serveAgent 的分发各调一次）；归属校验（`owns / owned / rejectForeign`）收成模块私有。函数体逐行不变；Relay 上的旧名字（`onTaskResult` 等、`taskBelongsTo / ownedTask / rejectForeignTaskFrame`）删掉，测试与注释里的调用一并改名。
+- **接线守卫**（读源文件，四条）：入口在模块之外恰好各一处、都在 serveAgent；结果 / 认领 / 拒收的提交（`Complete / Fail / Acknowledge / Reject`）与提交之后的效果（三个计数、失败告警、结果帧的广播）只在模块里；归属校验不许在别处自己判；模块的方法不挂回 Relay。重构前第一条 8 处红。
+- **回流帧契约表**（`TestResultContract`，19 行）：结果帧九行（成功 / 失败 / 取消之后才到 / 完成之后的第二个 / 写不进存储 / 回收之后迟到 / 别的 Agent 的任务 / 存储里没有的任务 / 解不开的帧）、认领四行（含回退之后迟到的、别的 Agent 的）、拒收五行（含重复的、结束之后才到的、别的 Agent 的）、进度帧两行。每一行直接调处理函数（帧的归属只看 agent_id，处理不依赖连接）。
+
+### 行为变化（可见的）
+
+- `/api/metrics` 多两项 `tasks_acked` / `tasks_nacked`；`/metrics` 的 `reins_tasks_acked_total` / `reins_tasks_nacked_total` 从恒为 0 变成真实计数。只增不改：既有的键、类型、HELP 文本都没动。
+
+### 没改的
+
+- 进度帧的归属校验每一帧都整条读一次任务记录（bbolt 上是一次整条 JSON 解码，任务体大时可观；Agent 每 150 毫秒送一块 stdout）——记下，量了再定（PR 7）。
+- 结果处理仍在 Agent 的读循环里同步做（审计 / 批次进度 / 广播；webhook 本来就是排队的），与修前一样。
+
+### 验证
+
+全仓测试 1511 → 1518（新增 7：relay 582 → 589），Go 文件 485 → 487。本地门禁全绿：gofmt、build（默认 + browse）、vet（Windows + linux/amd64）、golangci-lint 2.12.2 零告警、Windows 全量 `go test ./...` 1502 PASS + 4 SKIP、本机 `-race` relay 包零条数据竞争报告、零失败。**变异体 39 个全被杀**（结果处理模块 30 + 指标 5 + 接线守卫自己的对照 4）：第一轮 36 个；★真存活 1 个——「丢弃的帧不查受害任务的租户」：契约表新加的租户两列在比较函数里被两侧抹掉、谁都没比（打印出来期望与实际一模一样），修完比较函数同一变异体四行红；另有 2 个变异体自己有问题（改完变量没人用，编译不过）不算数，修了重跑。红证据三处：契约表的认领 / 拒收五行、两个指标端点上量差值的用例（四条断言）、补了前置的既有用例；接线守卫重构前 8 处红。Linux 原生测试与 CI 的竞态检测以 PR 的 CI 为准。
+
 ## [未发布] — 2026-12-31 Relay 投递模块：任务帧只从投递模块写出去，修掉「最后一次投递在路上时被别的路径判成失败」（+9 测；架构优化 PR 4 / 7）
 
 Relay 架构优化的第四步（前三步已随 v5.1.0 发布）。方案要求「Dispatcher 独占投递」——任务帧只在一个地方构造和写出，投递的各条路径只在一个地方编排。重构之前先把投递的契约钉成一张表（九种处境），钉的时候逮到一个真缺陷。对外可见的变化只有下面「行为变化」那两条。
