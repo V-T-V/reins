@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -57,6 +59,54 @@ func TestMetricsSnapshotContainsXferKeys(t *testing.T) {
 		if _, ok := snap[k]; !ok {
 			t.Errorf("Snapshot 缺少 key: %s", k)
 		}
+	}
+}
+
+// TestEveryCounterIsInTheSnapshot Inc 能加的每一个计数器都要在快照里有一项,而且加一次那一项就涨 1——
+// 两个指标端点都从快照取数,漏了的那项 JSON 里没有、Prometheus 那条恒为 0(2026-12-31 PR 5:tasks_acked /
+// tasks_nacked 从 D7 起就漏着;此前的用例读这个不存在的键做「前后差 0」的断言,恒真)。
+// 清单从源文件里 Inc 的每个 case 读出来:以后往 Inc 里加计数器,这里不跟着写就红。
+func TestEveryCounterIsInTheSnapshot(t *testing.T) {
+	keys := map[string]string{ // Inc 的字段 → 快照里的键
+		"submitted": "tasks_submitted", "dispatched": "tasks_dispatched", "completed": "tasks_completed",
+		"failed": "tasks_failed", "blocked": "tasks_blocked", "cancelled": "tasks_cancelled",
+		"acked": "tasks_acked", "nacked": "tasks_nacked", "reaped": "tasks_reaped",
+		"audit_dropped": "audit_dropped",
+		"webhook_sent":  "webhook_sent_total", "webhook_failed": "webhook_failed_total", "webhook_dropped": "webhook_dropped_total",
+	}
+	src, err := os.ReadFile("metrics.go")
+	if err != nil {
+		t.Fatalf("读 metrics.go: %v", err)
+	}
+	inc := regexp.MustCompile(`(?s)func \(m \*Metrics\) Inc\(field string\) \{(.*?)\n\}\n`).FindSubmatch(src)
+	if inc == nil {
+		t.Fatal("在 metrics.go 里没找到 Metrics.Inc 的函数体")
+	}
+	fields := regexp.MustCompile(`case "([a-z_]+)":`).FindAllSubmatch(inc[1], -1)
+	if len(fields) == 0 {
+		t.Fatal("Metrics.Inc 里一个 case 都没读到")
+	}
+	m := &Metrics{StartedAt: time.Now()}
+	for _, f := range fields {
+		field := string(f[1])
+		key, listed := keys[field]
+		if !listed {
+			t.Errorf("Inc(%q) 不在清单里——它加的是哪个计数器、快照里该叫什么,要在这里写明", field)
+			continue
+		}
+		delete(keys, field)
+		before, ok := m.Snapshot()[key].(int64)
+		if !ok {
+			t.Errorf("Inc(%q) 加的计数器在快照里没有(或不是 int64):缺 %s", field, key)
+			continue
+		}
+		m.Inc(field)
+		if after := m.Snapshot()[key].(int64); after-before != 1 {
+			t.Errorf("Inc(%q) 一次,%s 应涨 1:%d → %d", field, key, before, after)
+		}
+	}
+	for field := range keys {
+		t.Errorf("清单里的 %q 在 Metrics.Inc 里已经没有这个 case了", field)
 	}
 }
 
