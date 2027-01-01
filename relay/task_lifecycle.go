@@ -19,7 +19,7 @@ package main
 //	已在终态的任务收到结果:状态不动;结果只在它还没有结果时落(取消之后才回来的输出留得住)
 //
 // 这里只管存储与计数,不做网络、通知、审计——那些在调用方按 Transition 的结果做,不夹在存储操作前后。
-// 没开持久化(r.store == nil)时:创建不落盘、占坑不计次数不计在途、其余转换都是空操作。
+// 没开持久化(存储为 nil)时:创建不落盘、占坑不计次数不计在途、其余转换都是空操作。
 //
 // 写:结果 / 取消 / 认领各是一个写事务(存储的 RecordResult / CancelTask / MarkAcknowledged),「转换之前的状态」
 // 由存储在同一事务里报出来——在途该不该动只看它,不拿进门时读到的记录当准(那可能已经过时)。
@@ -75,8 +75,14 @@ type Submission struct {
 // errTaskAlreadyDispatched 占坑时发现任务已经在路上(别的路径抢先投了)——不是失败,调用方当作投递成功。
 var errTaskAlreadyDispatched = errors.New("任务已被投递")
 
-// taskLifecycle Relay 上的生命周期模块。值类型、零值可用:测试里有直接拿字面量构造的 Relay。
-type taskLifecycle struct{ r *Relay }
+// lifecycleHost 生命周期模块对 Relay 的依赖:只有任务存储(只列它真用到的;2027-01-01 下一轮 P2:依赖收窄)。
+// 存储每次经 taskStore() 现取,不缓存。
+type lifecycleHost interface {
+	taskStore() TaskStore
+}
+
+// taskLifecycle 生命周期模块。值类型、零值可用:测试里有直接拿字面量构造的 Relay。
+type taskLifecycle struct{ r lifecycleHost }
 
 // lifecycle 每次按 Relay 当下的存储算,不缓存(WithStore 可能在 NewRelay 之后才调)。
 func (r *Relay) lifecycle() taskLifecycle { return taskLifecycle{r} }
@@ -109,7 +115,7 @@ func snapshot(cur *StoredTask, taskID, agentID string) Transition {
 
 // current 模块自己读任务当下的样子(存储里没有时 nil)。
 func (l taskLifecycle) current(taskID string) *StoredTask {
-	cur, _ := l.r.store.GetTask(taskID)
+	cur, _ := l.r.taskStore().GetTask(taskID)
 	return cur
 }
 
@@ -120,10 +126,10 @@ func (l taskLifecycle) current(taskID string) *StoredTask {
 // 创建规则只有 createTaskRecord 这一份(2026-12-31 Relay 架构优化 PR 6;接线守卫:task_producer_wiring_test.go)。
 func (l taskLifecycle) Create(sub Submission) (Transition, error) {
 	tr := Transition{TaskID: sub.Request.TaskID, AgentID: sub.Request.AgentID, Tenant: sub.Tenant, To: StatusPending}
-	if l.r.store == nil {
+	if l.r.taskStore() == nil {
 		return tr, nil
 	}
-	changed, err := createTaskRecord(l.r.store, sub)
+	changed, err := createTaskRecord(l.r.taskStore(), sub)
 	tr.Changed = changed
 	return tr, err
 }
@@ -155,13 +161,13 @@ func createTaskRecord(st TaskStore, sub Submission) (bool, error) {
 //   - 没开持久化:不计次数不计在途,Changed=true(照旧允许投递)。
 func (l taskLifecycle) AcquireDispatch(cur *StoredTask, task proto.TaskRequest) (Transition, error) {
 	tr := snapshot(cur, task.TaskID, task.AgentID)
-	if l.r.store == nil {
+	if l.r.taskStore() == nil {
 		tr.To, tr.Changed = StatusDispatched, true
 		return tr, nil
 	}
-	if err := l.r.store.CASDispatchToPending(task.TaskID); err != nil {
+	if err := l.r.taskStore().CASDispatchToPending(task.TaskID); err != nil {
 		// 没占到:看它当下的状态——在路上不算失败,终态 / 没有记录才是(GetTask 对不存在的任务回 nil、nil)
-		if now, gerr := l.r.store.GetTask(task.TaskID); gerr == nil && now != nil && inFlightStatus(now.Status) {
+		if now, gerr := l.r.taskStore().GetTask(task.TaskID); gerr == nil && now != nil && inFlightStatus(now.Status) {
 			tr.From, tr.To = now.Status, now.Status
 			return tr, errTaskAlreadyDispatched
 		}
@@ -179,11 +185,11 @@ func (l taskLifecycle) AcquireDispatch(cur *StoredTask, task proto.TaskRequest) 
 // 只在 Deliver 的写失败路径上调用(占坑一定刚发生过)。
 func (l taskLifecycle) RollbackDispatch(task proto.TaskRequest) Transition {
 	tr := Transition{TaskID: task.TaskID, AgentID: task.AgentID}
-	if l.r.store == nil {
+	if l.r.taskStore() == nil {
 		return tr // 没开持久化:占坑时没计在途,没什么可退
 	}
 	tr = snapshot(l.current(task.TaskID), task.TaskID, task.AgentID)
-	if done, err := l.r.store.RollbackDispatch(task.TaskID); err == nil && done {
+	if done, err := l.r.taskStore().RollbackDispatch(task.TaskID); err == nil && done {
 		tr.To, tr.Changed, tr.InFlightDelta = StatusPending, true, -1
 	}
 	return tr
@@ -195,10 +201,10 @@ func (l taskLifecycle) RollbackDispatch(task proto.TaskRequest) Transition {
 // (投递被回退成 pending、在途减了回去),ACK 随后才到——任务确实在跑,把减掉的那一下补回来(+1)。
 func (l taskLifecycle) Acknowledge(agentID string, cur *StoredTask) (Transition, error) {
 	tr := snapshot(cur, "", agentID)
-	if l.r.store == nil || cur == nil {
+	if l.r.taskStore() == nil || cur == nil {
 		return tr, nil
 	}
-	prev, changed, err := l.r.store.MarkAcknowledged(cur.Request.TaskID)
+	prev, changed, err := l.r.taskStore().MarkAcknowledged(cur.Request.TaskID)
 	tr.From = prev
 	if err != nil || !changed {
 		return tr, err
@@ -214,10 +220,10 @@ func (l taskLifecycle) Acknowledge(agentID string, cur *StoredTask) (Transition,
 // 回收)不动;终态不动、报错。拒收是背压不是投递失败——次数不退的话,等空位的任务重投几次就被判成 poison。
 func (l taskLifecycle) Reject(agentID string, cur *StoredTask) (Transition, error) {
 	tr := snapshot(cur, "", agentID)
-	if l.r.store == nil || cur == nil {
+	if l.r.taskStore() == nil || cur == nil {
 		return tr, nil
 	}
-	moved, err := l.r.store.NackToPending(cur.Request.TaskID)
+	moved, err := l.r.taskStore().NackToPending(cur.Request.TaskID)
 	if err != nil || !moved {
 		return tr, err
 	}
@@ -240,10 +246,10 @@ func (l taskLifecycle) Reject(agentID string, cur *StoredTask) (Transition, erro
 func (l taskLifecycle) Reap(listed StoredTask) (Transition, error) {
 	id := listed.Request.TaskID
 	tr := Transition{TaskID: id, AgentID: listed.Request.AgentID}
-	if l.r.store == nil {
+	if l.r.taskStore() == nil {
 		return tr, nil
 	}
-	moved, err := l.r.store.ReapIfStale(id, listed.Status, listed.UpdatedAt)
+	moved, err := l.r.taskStore().ReapIfStale(id, listed.Status, listed.UpdatedAt)
 	if !moved {
 		if cur := l.current(id); cur != nil {
 			tr = snapshot(cur, id, listed.Request.AgentID) // 没动:转换前后都是它当下的样子(快照可能已经过时)
@@ -270,10 +276,10 @@ func (l taskLifecycle) Reap(listed StoredTask) (Transition, error) {
 //   - 存储报错:什么都不算——调用方不得把它当成「结果到了」对外说(没写成就是没写成,任务留在原状态等 reaper 回收重投)。
 func (l taskLifecycle) finish(agentID string, cur *StoredTask, res proto.TaskResult, status string) (Transition, error) {
 	tr := snapshot(cur, "", agentID)
-	if l.r.store == nil || cur == nil {
+	if l.r.taskStore() == nil || cur == nil {
 		return tr, nil
 	}
-	out, err := l.r.store.RecordResult(cur.Request.TaskID, res, status)
+	out, err := l.r.taskStore().RecordResult(cur.Request.TaskID, res, status)
 	tr.From = out.Prev
 	if err != nil {
 		return tr, err
@@ -308,10 +314,10 @@ func (l taskLifecycle) Fail(agentID string, cur *StoredTask, res proto.TaskResul
 // 存储报错:什么都不算(带 err)——调用方不得把它当成「已判失败」对外说。
 func (l taskLifecycle) FailPending(cur *StoredTask, res proto.TaskResult) (Transition, error) {
 	tr := snapshot(cur, "", "")
-	if l.r.store == nil || cur == nil {
+	if l.r.taskStore() == nil || cur == nil {
 		return tr, nil
 	}
-	out, err := l.r.store.FailPending(res.TaskID, res)
+	out, err := l.r.taskStore().FailPending(res.TaskID, res)
 	tr.From = out.Prev
 	if err != nil {
 		return tr, err
@@ -329,11 +335,11 @@ func (l taskLifecycle) FailPending(cur *StoredTask, res proto.TaskResult) (Trans
 // 次数不动(它们确实投过);更新时间也保留(补投的先后与重启前一致);acknowledged 的不归这里(重投会重复执行)。
 // 进程内存里的在途计数在重启后本来就是空的,所以不动计数。
 func (l taskLifecycle) Recover(t StoredTask) error {
-	if l.r.store == nil {
+	if l.r.taskStore() == nil {
 		return nil
 	}
 	t.Status = StatusPending
-	return l.r.store.SaveTask(t)
+	return l.r.taskStore().SaveTask(t)
 }
 
 // CancelQueued 排队中(pending)的任务由 Relay 直接作废:→ cancelled,在途不变(没投出去过)。
@@ -341,10 +347,10 @@ func (l taskLifecycle) Recover(t StoredTask) error {
 // CancelIfPending 的返回值(它和投递抢同一个前置状态),记录只用来看转换前的样子。
 func (l taskLifecycle) CancelQueued(cur *StoredTask) (Transition, error) {
 	tr := snapshot(cur, "", "")
-	if l.r.store == nil || cur == nil {
+	if l.r.taskStore() == nil || cur == nil {
 		return tr, nil
 	}
-	done, err := l.r.store.CancelIfPending(cur.Request.TaskID)
+	done, err := l.r.taskStore().CancelIfPending(cur.Request.TaskID)
 	if err != nil || !done {
 		return tr, err
 	}
@@ -358,10 +364,10 @@ func (l taskLifecycle) CancelQueued(cur *StoredTask) (Transition, error) {
 // 取消帧写出去要等 Agent 那头的这一步,这中间任务可能已经离场。
 func (l taskLifecycle) Cancel(cur *StoredTask) (Transition, error) {
 	tr := snapshot(cur, "", "")
-	if l.r.store == nil || cur == nil {
+	if l.r.taskStore() == nil || cur == nil {
 		return tr, nil
 	}
-	prev, changed, err := l.r.store.CancelTask(cur.Request.TaskID)
+	prev, changed, err := l.r.taskStore().CancelTask(cur.Request.TaskID)
 	tr.From = prev
 	if err != nil || !changed {
 		return tr, err

@@ -34,10 +34,10 @@ func (d taskDispatcher) Deliver(conn *wsConn, task proto.TaskRequest) (bool, err
 	if err != nil {
 		return false, err
 	}
-	if r.store != nil {
+	if r.taskStore() != nil {
 		// 开了持久化,投递的每一条任务都要先有记录(生产方都走 lifecycle().Create):租户中央闸与回流帧的归属校验
 		// 都看记录里的归属。修前存储里没有也照发,帧写出去之后补一条不带租户、不带提交者的记录(2026-12-31 PR 6)。
-		existing, _ := r.store.GetTask(task.TaskID)
+		existing, _ := r.taskStore().GetTask(task.TaskID)
 		if existing == nil {
 			return false, fmt.Errorf("任务 %s 不在存储里:开了持久化,投递之前要先建记录", task.TaskID)
 		}
@@ -82,8 +82,8 @@ func (d taskDispatcher) Deliver(conn *wsConn, task proto.TaskRequest) (bool, err
 			if tr.Changed {
 				log.Printf("[task] task=%s 达到最大投递次数 %d,转 failed", task.TaskID, MaxTaskAttempts)
 				metrics.Inc("failed")
-				if r.audit != nil {
-					r.audit.Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
+				if r.auditLog() != nil {
+					r.auditLog().Log(AuditEntry{Event: "task_max_attempts", TaskID: task.TaskID, Detail: fmt.Sprintf("超过 %d 次", MaxTaskAttempts)})
 				}
 				return false, fmt.Errorf("任务 %s 超过最大投递次数", task.TaskID)
 			}
@@ -134,9 +134,9 @@ func (d taskDispatcher) Deliver(conn *wsConn, task proto.TaskRequest) (bool, err
 	// dispatched 快照——Attempt 被记两次(MaxTaskAttempts=5 实际只允许投 3 次),夹在写帧与回写之间
 	// 到达的 ACK / NACK / result 还会被盖回 dispatched(任务被执行第二次、被拒的任务要等 reaper 超时才重投)。
 	// 「存储里没有这条任务就在帧写出去之后补一条」那一段删了(2026-12-31 PR 6):开了持久化,没有记录的任务在上面就不投。
-	if r.store != nil {
+	if r.taskStore() != nil {
 		metrics.Inc("dispatched")
-		if cur, _ := r.store.GetTask(task.TaskID); cur != nil {
+		if cur, _ := r.taskStore().GetTask(task.TaskID); cur != nil {
 			log.Printf("[task] 下发 task=%s type=%s → agent=%s (attempt=%d)", task.TaskID, task.Type, task.AgentID, cur.Attempt)
 		} else {
 			log.Printf("[task] 下发 task=%s type=%s → agent=%s", task.TaskID, task.Type, task.AgentID)

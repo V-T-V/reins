@@ -19,7 +19,7 @@ import (
 func (h taskResultHandler) OnAck(agentID string, env *proto.Envelope) {
 	r := h.r
 	var ack proto.TaskAck
-	if err := env.Decode(&ack); err == nil && r.store != nil {
+	if err := env.Decode(&ack); err == nil && r.taskStore() != nil {
 		cur := h.owned(agentID, ack.TaskID) // 归属校验,顺手拿到记录:转换接着用,不再读
 		if cur == nil {
 			h.rejectForeign(agentID, "task_ack", ack.TaskID)
@@ -43,7 +43,7 @@ func (h taskResultHandler) OnAck(agentID string, env *proto.Envelope) {
 func (h taskResultHandler) OnNack(agentID string, env *proto.Envelope) {
 	r := h.r
 	var nack proto.TaskNack
-	if err := env.Decode(&nack); err == nil && r.store != nil {
+	if err := env.Decode(&nack); err == nil && r.taskStore() != nil {
 		cur := h.owned(agentID, nack.TaskID) // 归属校验,顺手拿到记录:转换接着用,不再读
 		if cur == nil {
 			h.rejectForeign(agentID, "task_nack", nack.TaskID)
@@ -78,10 +78,10 @@ func (h taskResultHandler) OnProgress(agentID string, env *proto.Envelope) {
 		// XL6:monitor 采样回流 → 更新 Registry 负载缓存(供 SelectBestAgent 评分)
 		if p.Step == "monitor" {
 			if cpu, memPct, ok := parseMonitorLoad(p.Message); ok {
-				r.agents.UpdateLoad(agentID, cpu, memPct)
+				r.agentRegistry().UpdateLoad(agentID, cpu, memPct)
 			}
 		}
-		r.console.Broadcast(Event{
+		r.eventBus().Broadcast(Event{
 			Kind:    proto.TypeTaskProgress,
 			AgentID: agentID,
 			TaskID:  p.TaskID, // 按任务订阅的(单任务实时流)照它投递,订阅者不必再解码载荷
