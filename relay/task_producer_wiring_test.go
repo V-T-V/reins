@@ -31,8 +31,10 @@ import (
 
 // taskStoreReadOnly TaskStore 接口里不写任务记录的方法:读任务 / 读结果、Agent 归属绑定、关库。
 // 其余都算「写任务记录」——接口里加了新方法又没归到这里,就按写处理(只有生命周期模块能调)。
+// TaskOwner 读任务的归属 Agent:不解码任务体,查归属索引;加索引之前写下的记录第一次查到时它会补一条索引,
+// 但从不写任务记录(2027-01-01 下一轮 P1 第一项;加进来之前这条守卫按写处理、报红——守卫在按设计工作)。
 var taskStoreReadOnly = map[string]bool{
-	"GetTask": true, "GetResult": true, "ListTasksByStatus": true, "ListTasks": true, "ListTasksQuery": true,
+	"GetTask": true, "GetResult": true, "ListTasksByStatus": true, "ListTasks": true, "ListTasksQuery": true, "TaskOwner": true,
 	"AgentTenant": true, "BindAgentTenant": true, "UnbindAgentTenant": true, "ListAgentTenants": true, "Close": true,
 }
 
