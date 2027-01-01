@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sort"
 	"sync/atomic"
@@ -45,8 +47,8 @@ func pendingIDsOf(t *testing.T, s TaskStore, agentID string) []string {
 	return ids
 }
 
-// TestBacklogSelectionForOneAgentDoesNotReadTheWholeQueue 一个 Agent 名下 3 条排队中、别的 Agent 名下 300 条:给它挑任务
-// 只挑出那 3 条,过程中不把全部 pending 列一遍;挑出来的和「列全部再筛」的一样。
+// TestBacklogSelectionForOneAgentDoesNotReadTheWholeQueue 一个 Agent 名下 3 条排队中、别的 Agent 名下 301 条(其中一个的
+// Agent 号以它的为前缀):给它挑任务只挑出那 3 条,过程中不把全部 pending 列一遍;挑出来的和「列全部再筛」的一样。
 func TestBacklogSelectionForOneAgentDoesNotReadTheWholeQueue(t *testing.T) {
 	s, err := OpenStore(filepath.Join(t.TempDir(), "pending.db"))
 	if err != nil {
@@ -56,10 +58,13 @@ func TestBacklogSelectionForOneAgentDoesNotReadTheWholeQueue(t *testing.T) {
 	counting := &listCountingStore{TaskStore: s}
 	r := lcRelay(counting, "mine")
 	now := time.Now().UnixMilli()
-	for i := 0; i < 303; i++ {
+	for i := 0; i < 304; i++ {
 		agent := fmt.Sprintf("other-%03d", i)
-		if i < 3 {
+		switch {
+		case i < 3:
 			agent = "mine"
+		case i == 3:
+			agent = "mine2" // Agent 号以 mine 为前缀:按前缀扫不能把它名下的也算进来
 		}
 		task := proto.TaskRequest{TaskID: fmt.Sprintf("p-%03d", i), Type: proto.TaskPowerShell, AgentID: agent, Timeout: 30}
 		if err := s.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now}); err != nil {
@@ -73,7 +78,7 @@ func TestBacklogSelectionForOneAgentDoesNotReadTheWholeQueue(t *testing.T) {
 	if n := counting.lists.Load(); n != 0 {
 		t.Fatalf("给一个 Agent 挑排队中的任务不该把全部 pending 列一遍(1 万条队列时约 55 毫秒):ListTasksByStatus 被调了 %d 次", n)
 	}
-	var gotIDs []string
+	gotIDs := make([]string, 0, len(got))
 	for _, task := range got {
 		gotIDs = append(gotIDs, task.Request.TaskID)
 	}
@@ -82,5 +87,34 @@ func TestBacklogSelectionForOneAgentDoesNotReadTheWholeQueue(t *testing.T) {
 	}
 	if len(got) != 3 {
 		t.Fatalf("应挑出 3 条,实际 %d 条", len(got))
+	}
+}
+
+// TestTheHealthProbeDoesNotReadTheWholeQueue /healthz 探测「存储还能不能查」时只取 1 条:此前把全部排队中的任务读出来
+// 解码了一遍(注释还写着「不实际读数据」),队列 1 万条时每次健康检查约 55 毫秒。
+func TestTheHealthProbeDoesNotReadTheWholeQueue(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "health.db"))
+	if err != nil {
+		t.Fatalf("打开 bbolt: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	counting := &listCountingStore{TaskStore: s}
+	r := lcRelay(counting, "mine")
+	now := time.Now().UnixMilli()
+	for i := 0; i < 5; i++ {
+		task := proto.TaskRequest{TaskID: fmt.Sprintf("h-%d", i), Type: proto.TaskPowerShell, AgentID: "mine", Timeout: 30}
+		if err := s.CreateTask(StoredTask{Request: task, Status: StatusPending, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("新建 %s: %v", task.TaskID, err)
+		}
+	}
+
+	counting.lists.Store(0)
+	rec := httptest.NewRecorder()
+	r.handleHealthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/healthz 状态码 %d: %s", rec.Code, rec.Body.String())
+	}
+	if n := counting.lists.Load(); n != 0 {
+		t.Fatalf("健康检查不该把全部排队中的任务读出来:ListTasksByStatus 被调了 %d 次", n)
 	}
 }

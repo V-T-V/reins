@@ -10,6 +10,7 @@ package taskstore
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -130,6 +131,20 @@ func (s *MemoryStore) ListTasksByStatus(statuses ...string) ([]StoredTask, error
 			}
 		}
 	}
+	return out, nil
+}
+
+// PendingTasksForAgent 与 Store 同语义:某个 Agent 名下排队中的任务,按任务号排好序(Store 那头按键的顺序 natural 就是这样)。
+func (s *MemoryStore) PendingTasksForAgent(agentID string) ([]StoredTask, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []StoredTask
+	for _, t := range s.tasks {
+		if t.Status == StatusPending && t.Request.AgentID == agentID {
+			out = append(out, *t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Request.TaskID < out[j].Request.TaskID })
 	return out, nil
 }
 

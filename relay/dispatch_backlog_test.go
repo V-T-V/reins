@@ -801,19 +801,18 @@ func TestBacklogInFlightIsCountedBeforeTheFrameGoesOut(t *testing.T) {
 	waitInFlight(t, r, "quick-nack-agent", 0, "帧刚写出去就被拒的任务")
 }
 
-// pumpSignalStore 补投挑任务(列 pending)的时候发个信号——拒收处理里这一步在减在途之后。
+// pumpSignalStore 补投挑任务(PendingTasksForAgent)的时候发个信号——拒收处理里这一步在减在途之后。
+// (挑任务 2027-01-01 起走 PendingTasksForAgent、不再 ListTasksByStatus(pending),接缝跟着挪。)
 type pumpSignalStore struct {
 	TaskStore
 	ch chan struct{}
 }
 
-func (d *pumpSignalStore) ListTasksByStatus(statuses ...string) ([]StoredTask, error) {
-	out, err := d.TaskStore.ListTasksByStatus(statuses...)
-	if len(statuses) == 1 && statuses[0] == StatusPending {
-		select {
-		case d.ch <- struct{}{}:
-		default:
-		}
+func (d *pumpSignalStore) PendingTasksForAgent(agentID string) ([]StoredTask, error) {
+	out, err := d.TaskStore.PendingTasksForAgent(agentID)
+	select {
+	case d.ch <- struct{}{}:
+	default:
 	}
 	return out, err
 }
@@ -950,8 +949,8 @@ func TestBacklogTaskThatCannotPassTheGateDoesNotBlockTheRest(t *testing.T) {
 	waitInFlight(t, r, "gate-agent", 2, "t2 t5 完成之后") // t3 t4
 }
 
-// racingListStore 让两个并发的补投同时拿到 pending 清单(都还没来得及 CAS),
-// 确定性地排出「两条补投抢同一条任务」。
+// racingListStore 让两个并发的补投同时拿到挑出来的排队任务(都还没来得及 CAS),
+// 确定性地排出「两条补投抢同一条任务」。(挑任务走 PendingTasksForAgent,接缝挂在它上面。)
 type racingListStore struct {
 	TaskStore
 	armed atomic.Bool
@@ -959,8 +958,8 @@ type racingListStore struct {
 	gate  chan struct{}
 }
 
-func (d *racingListStore) ListTasksByStatus(statuses ...string) ([]StoredTask, error) {
-	out, err := d.TaskStore.ListTasksByStatus(statuses...)
+func (d *racingListStore) PendingTasksForAgent(agentID string) ([]StoredTask, error) {
+	out, err := d.TaskStore.PendingTasksForAgent(agentID)
 	if d.armed.Load() {
 		if d.calls.Add(1) == 2 {
 			close(d.gate)
@@ -1010,6 +1009,9 @@ func TestBacklogLostRaceKeepsTheCredit(t *testing.T) {
 	}
 	wg.Wait()
 	d.armed.Store(false)
+	if got := d.calls.Load(); got != 2 {
+		t.Fatalf("两条补投都该走到挑任务那一步(接缝是通的),实际 %d 次", got)
+	}
 
 	waitBacklog(t, "两条待补的任务没有都投出去", 2*time.Second, func() bool {
 		return a.received("t5") == 1 && a.received("t6") == 1

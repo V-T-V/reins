@@ -11,23 +11,23 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
-// 规模化的两个候选点的基线(2027-01-01 Relay 架构优化 PR 7 收尾时加的,只量不改——要不要做、怎么做看数):
+// 规模化的两个候选点(2027-01-01 Relay 架构优化 PR 7 收尾时加的基线,只量不改;同一天下一轮 P1 的一、二两项照着数做了):
 //
-//   - BenchmarkPendingTasksFor:上线补投挑任务。每个 Agent 上线 / 补投,都把全部 pending 任务读出来(bbolt 上每条一次
-//     整条 JSON 解码)再筛出自己的——同时重连的 Agent 越多、队列越长,扫描量越是成倍地涨。
-//   - BenchmarkProgressOwnership:进度帧的归属校验。Agent 每送一块 stdout(约 150 毫秒一块)就整条读一次任务记录;
-//     任务体大时每帧一次整条 JSON 解码,解码出来的东西只用到一个 agent_id。
+//   - BenchmarkPendingTasksFor:上线补投挑任务。此前每个 Agent 上线 / 补投,都把全部 pending 任务读出来(bbolt 上每条一次
+//     整条 JSON 解码)再筛出自己的——同时重连的 Agent 越多、队列越长,扫描量越是成倍地涨。现在走存储的「排队中」按 Agent 索引。
+//   - BenchmarkHealthProbe:/healthz 的存储探测。此前同样是整条列 pending;现在只取 1 条。
+//   - BenchmarkProgressOwnership:进度帧的归属校验。此前 Agent 每送一块 stdout(约 150 毫秒一块)就整条读一次任务记录;
+//     任务体大时每帧一次整条 JSON 解码。现在走「任务 → 归属 Agent」索引。
 //
-// 数记在 CHANGELOG 对应那一节;改了存储布局 / 加了索引之后拿同一组基准对照(B/op 与 allocs/op 最直白)。
+// 数记在 CHANGELOG 对应的那几节;改了存储布局 / 加了索引之后拿同一组基准对照(B/op 与 allocs/op 最直白)。
 
-// benchPendingTasksFor 存储里 total 条 pending,其中 10 条属于 agent mine,其余属于别的 Agent;量一次「挑出 mine 的」。
-func benchPendingTasksFor(b *testing.B, total int) {
+// seedPendingQueue 存储里 total 条 pending,其中前 10 条属于 agent mine,其余属于别的 Agent。
+func seedPendingQueue(b *testing.B, total int) *Store {
+	b.Helper()
 	s, err := OpenStore(filepath.Join(b.TempDir(), "bench.db"))
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer s.Close()
-	r := NewRelay(Config{Dev: true}).WithStore(s)
 	now := time.Now().UnixMilli()
 	for i := 0; i < total; i++ {
 		agent := "other-" + strconv.Itoa(i)
@@ -40,6 +40,14 @@ func benchPendingTasksFor(b *testing.B, total int) {
 			b.Fatal(err)
 		}
 	}
+	return s
+}
+
+// benchPendingTasksFor 量一次「挑出 mine 的」。
+func benchPendingTasksFor(b *testing.B, total int) {
+	s := seedPendingQueue(b, total)
+	defer s.Close()
+	r := NewRelay(Config{Dev: true}).WithStore(s)
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -55,6 +63,22 @@ func BenchmarkPendingTasksFor1k(b *testing.B) { benchPendingTasksFor(b, 1_000) }
 
 // BenchmarkPendingTasksFor10k 队列里 1 万条 pending。
 func BenchmarkPendingTasksFor10k(b *testing.B) { benchPendingTasksFor(b, 10_000) }
+
+// BenchmarkHealthProbe10k /healthz 的一次存储探测,队列 1 万条 pending。加索引之前它调的是 ListTasksByStatus(pending)——
+// 和 BenchmarkPendingTasksFor10k 修前是同一个调用;现在只取 1 条。
+func BenchmarkHealthProbe10k(b *testing.B) {
+	s := seedPendingQueue(b, 10_000)
+	defer s.Close()
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		got, err := s.ListTasksQuery(TaskQuery{Statuses: []string{StatusPending}, Limit: 1})
+		if err != nil || len(got) != 1 {
+			b.Fatalf("探测应取到 1 条,实际 %d err=%v", len(got), err)
+		}
+	}
+}
 
 // benchProgressOwnership 八条任务体一样大的在途任务轮流校验归属(每轮一条新的,不撞上同一条)。
 func benchProgressOwnership(b *testing.B, payloadBytes int) {

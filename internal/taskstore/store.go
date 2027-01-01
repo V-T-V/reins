@@ -25,6 +25,10 @@ type TaskStore interface {
 	// 就回一帧进度,每帧都要校验一次,整条读的话任务体 1 MiB 时每帧约 6 毫秒(2027-01-01 下一轮 P1 第一项)。
 	// 任务不存在返回 ok=false。两个实现(bbolt / 内存)都必须实现——归属校验不允许只修一份。
 	TaskOwner(taskID string) (agentID string, ok bool, err error)
+	// PendingTasksForAgent 某个 Agent 名下排队中的任务(上线补投 / 被拒后的补投挑任务用),按任务号排好序。
+	// 只读这个 Agent 的那几条——此前把全部 pending 读出来再筛自己的,队列 1 万条时每次约 55 毫秒 / 18 MB / 16 万次分配
+	// (2027-01-01 下一轮 P1 第二项)。两个实现(bbolt / 内存)都必须实现——补投挑出来的必须一样。
+	PendingTasksForAgent(agentID string) ([]StoredTask, error)
 	UpdateTaskStatus(taskID, newStatus string) error
 	SaveResult(taskID string, r proto.TaskResult) error
 	GetResult(taskID string) (*proto.TaskResult, error)
@@ -135,6 +139,10 @@ const (
 	// 任务 → 归属 Agent 的索引(2027-01-01 下一轮 P1 第一项),key=taskID,value=ownerValue(agentID)。
 	// 回流帧的归属校验走它,不解码任务体;加索引之前写下的记录第一次查到时补上(见 TaskOwner)。
 	bucketTaskOwner = "task_owner"
+	// 「排队中」的按 Agent 索引(2027-01-01 下一轮 P1 第二项),key=agentID+"\x00"+taskID,value 空。
+	// 给某个 Agent 挑排队中的任务(上线补投 / 被拒后的补投)按前缀扫它,只读这个 Agent 的那几条;进 / 出排队中
+	// 都经 leaveTaskStatus / enterTaskStatus 记这一笔。每次打开库按排队中的记录整个重建一遍(见 OpenStore)。
+	bucketTasksPendingByAgent = "tasks_pending_by_agent"
 )
 
 // ownerValue 归属索引的值:头一个字节只是为了让值不为空(别依赖 bbolt 对「键在、值空」回什么)。
@@ -143,6 +151,74 @@ func ownerValue(agentID string) []byte { return append([]byte{1}, agentID...) }
 // statusKey 构造状态索引 key："status\x00taskID"。
 func statusKey(status, taskID string) []byte {
 	return []byte(status + "\x00" + taskID)
+}
+
+// pendingAgentKey 「排队中」的按 Agent 索引的 key："agentID\x00taskID"。
+func pendingAgentKey(agentID, taskID string) []byte {
+	return []byte(agentID + "\x00" + taskID)
+}
+
+// leaveTaskStatus 任务离开某个状态(写事务里):从状态索引里拿掉;离开的是排队中,再从「排队中」的按 Agent 索引里拿掉。
+// agentID 是它在这个状态期间的归属(覆盖保存改了归属时,是旧记录里的那个)。
+func leaveTaskStatus(tx *bolt.Tx, taskID, status, agentID string) error {
+	if err := tx.Bucket([]byte(bucketTasksByStatus)).Delete(statusKey(status, taskID)); err != nil {
+		return err
+	}
+	if status == StatusPending {
+		return tx.Bucket([]byte(bucketTasksPendingByAgent)).Delete(pendingAgentKey(agentID, taskID))
+	}
+	return nil
+}
+
+// enterTaskStatus 任务进入某个状态(写事务里):记进状态索引;进入的是排队中,再记进「排队中」的按 Agent 索引。
+func enterTaskStatus(tx *bolt.Tx, taskID, status, agentID string) error {
+	if status == StatusPending {
+		if err := tx.Bucket([]byte(bucketTasksPendingByAgent)).Put(pendingAgentKey(agentID, taskID), []byte{}); err != nil {
+			return err
+		}
+	}
+	return tx.Bucket([]byte(bucketTasksByStatus)).Put(statusKey(status, taskID), []byte{})
+}
+
+// moveTaskStatus 同一个 Agent 名下的任务从 from 转到 to:离开 from、进入 to。改任务状态的各条路径都走它——
+// 各写各的索引代码时,加一个索引就要改十余处,漏一处就和状态索引对不上。
+func moveTaskStatus(tx *bolt.Tx, taskID, agentID, from, to string) error {
+	if err := leaveTaskStatus(tx, taskID, from, agentID); err != nil {
+		return err
+	}
+	return enterTaskStatus(tx, taskID, to, agentID)
+}
+
+// rebuildPendingByAgent 把「排队中」的按 Agent 索引整个重建一遍(只扫排队中的那些),每次打开库都做。
+// 不靠「已经建过」的记号:加索引之前写下的记录在索引里没有;回退过旧版本再升回来,旧版本新建的排队任务也没有——
+// 记号在、记录却是旧版本写的,那些任务就永远挑不出来。代价是排队中的条数 × 一次解码(1 万条约 55 毫秒)。
+func rebuildPendingByAgent(tx *bolt.Tx) error {
+	idx := tx.Bucket([]byte(bucketTasksByStatus))
+	byAgent := tx.Bucket([]byte(bucketTasksPendingByAgent))
+	tasks := tx.Bucket([]byte(bucketTasks))
+	// 先清空:删掉之后不能再 Next(当前这一条已经没了,Next 会跳过一条),从刚删掉的键再定位
+	c := byAgent.Cursor()
+	for k, _ := c.First(); k != nil; k, _ = c.Seek(k) {
+		if err := c.Delete(); err != nil {
+			return err
+		}
+	}
+	prefix := []byte(StatusPending + "\x00")
+	c = idx.Cursor()
+	for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+		raw := tasks.Get(k[len(prefix):])
+		if raw == nil {
+			continue
+		}
+		var t StoredTask
+		if json.Unmarshal(raw, &t) != nil {
+			continue
+		}
+		if err := byAgent.Put(pendingAgentKey(t.Request.AgentID, t.Request.TaskID), []byte{}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StoredTask 持久化的任务记录。
@@ -219,9 +295,7 @@ func (s *Store) UpdateTaskStatus(taskID, newStatus string) error {
 		id := []byte(taskID)
 		// F1：更新状态索引（删旧加新）
 		if oldStatus != newStatus {
-			idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-			idxBucket.Delete(statusKey(oldStatus, taskID))
-			if err := idxBucket.Put(statusKey(newStatus, taskID), []byte{}); err != nil {
+			if err := moveTaskStatus(tx, taskID, current.Request.AgentID, oldStatus, newStatus); err != nil {
 				return err
 			}
 		}
@@ -268,9 +342,7 @@ func (s *Store) CASDispatchToPending(taskID string) error {
 			return err
 		}
 		id := []byte(taskID)
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(StatusPending, taskID))
-		if err := idxBucket.Put(statusKey(StatusDispatched, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, StatusPending, StatusDispatched); err != nil {
 			return err
 		}
 		return bucket.Put(id, data)
@@ -321,9 +393,7 @@ func (s *Store) ReapIfStale(taskID, expectStatus string, notAfter int64) (bool, 
 			return err
 		}
 		if oldStatus != StatusPending {
-			idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-			idxBucket.Delete(statusKey(oldStatus, taskID))
-			if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
+			if err := moveTaskStatus(tx, taskID, current.Request.AgentID, oldStatus, StatusPending); err != nil {
 				return err
 			}
 		}
@@ -378,9 +448,7 @@ func (s *Store) CancelIfPending(taskID string) (bool, error) {
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(StatusPending, taskID))
-		if err := idxBucket.Put(statusKey(StatusCancelled, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, StatusPending, StatusCancelled); err != nil {
 			return err
 		}
 		return bucket.Put([]byte(taskID), data)
@@ -436,9 +504,7 @@ func (s *Store) NackToPending(taskID string) (bool, error) {
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(oldStatus, taskID))
-		if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, oldStatus, StatusPending); err != nil {
 			return err
 		}
 		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
@@ -489,9 +555,7 @@ func (s *Store) RollbackDispatch(taskID string) (bool, error) {
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(StatusDispatched, taskID))
-		if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, StatusDispatched, StatusPending); err != nil {
 			return err
 		}
 		return bucket.Put([]byte(taskID), data)
@@ -527,14 +591,14 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开 bbolt 失败: %w", err)
 	}
-	// 初始化 buckets
+	// 初始化 buckets;「排队中」的按 Agent 索引每次打开都重建一遍(理由见 rebuildPendingByAgent)
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range []string{bucketTasks, bucketResults, bucketTasksByStatus, bucketTaskOwner} {
+		for _, b := range []string{bucketTasks, bucketResults, bucketTasksByStatus, bucketTaskOwner, bucketTasksPendingByAgent} {
 			if _, err := tx.CreateBucketIfNotExists([]byte(b)); err != nil {
 				return err
 			}
 		}
-		return nil
+		return rebuildPendingByAgent(tx)
 	})
 	if err != nil {
 		return nil, err
@@ -577,11 +641,14 @@ func (s *Store) SaveTask(t StoredTask) error {
 	}
 	return s.db.Batch(func(tx *bolt.Tx) error {
 		taskID := []byte(t.Request.TaskID)
-		// 若已有旧记录，先清理旧状态索引
+		// 若已有旧记录,先让旧记录从它的旧状态里离开(状态索引;旧状态是排队中的,还有旧归属名下的按 Agent 索引——
+		// 归属可能也变了)。解不开的旧记录不动索引(与修前同)
 		if old := tx.Bucket([]byte(bucketTasks)).Get(taskID); old != nil {
 			var prev StoredTask
-			if json.Unmarshal(old, &prev) == nil && prev.Status != t.Status {
-				tx.Bucket([]byte(bucketTasksByStatus)).Delete(statusKey(prev.Status, t.Request.TaskID))
+			if json.Unmarshal(old, &prev) == nil {
+				if err := leaveTaskStatus(tx, t.Request.TaskID, prev.Status, prev.Request.AgentID); err != nil {
+					return err
+				}
 			}
 		}
 		// 写任务记录与它的归属
@@ -591,8 +658,8 @@ func (s *Store) SaveTask(t StoredTask) error {
 		if err := tx.Bucket([]byte(bucketTaskOwner)).Put(taskID, ownerValue(t.Request.AgentID)); err != nil {
 			return err
 		}
-		// 写新状态索引
-		return tx.Bucket([]byte(bucketTasksByStatus)).Put(statusKey(t.Status, t.Request.TaskID), []byte{})
+		// 进新状态(状态索引;排队中的话还有按 Agent 索引)
+		return enterTaskStatus(tx, t.Request.TaskID, t.Status, t.Request.AgentID)
 	})
 }
 
@@ -622,7 +689,8 @@ func (s *Store) CreateTask(t StoredTask) error {
 		if err := tx.Bucket([]byte(bucketTaskOwner)).Put(id, ownerValue(t.Request.AgentID)); err != nil {
 			return err
 		}
-		return tx.Bucket([]byte(bucketTasksByStatus)).Put(statusKey(t.Status, t.Request.TaskID), []byte{})
+		// 进初始状态(状态索引;一开始就排队中的话还有按 Agent 索引)
+		return enterTaskStatus(tx, t.Request.TaskID, t.Status, t.Request.AgentID)
 	})
 }
 
@@ -688,6 +756,37 @@ func (s *Store) backfillOwner(taskID string) (string, bool, error) {
 		return tx.Bucket([]byte(bucketTaskOwner)).Put([]byte(taskID), ownerValue(t.Request.AgentID))
 	})
 	return owner, found, err
+}
+
+// PendingTasksForAgent 某个 Agent 名下排队中的任务:按前缀扫「排队中」的按 Agent 索引,只读这个 Agent 的那几条
+// (键是 agentID + 任务号,所以结果按任务号排好序,与 ListTasksByStatus 再筛的顺序一样)。
+// 记录已经不在了的、或者读出来已经不是「这个 Agent 名下排队中」了的,跳过——索引和记录在同一个写事务里改,后一种
+// 只在索引维护有错时出现;挑任务的这一头不把「已经投出去的」当成排队中的交出去(那会白占一次投递)。
+func (s *Store) PendingTasksForAgent(agentID string) ([]StoredTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, nil
+	}
+	var out []StoredTask
+	prefix := pendingAgentKey(agentID, "")
+	err := s.db.View(func(tx *bolt.Tx) error {
+		byAgent := tx.Bucket([]byte(bucketTasksPendingByAgent))
+		tasks := tx.Bucket([]byte(bucketTasks))
+		c := byAgent.Cursor()
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			raw := tasks.Get(k[len(prefix):])
+			if raw == nil {
+				continue // 索引里有、记录已经不在了:跳过
+			}
+			var t StoredTask
+			if json.Unmarshal(raw, &t) == nil && t.Status == StatusPending && t.Request.AgentID == agentID {
+				out = append(out, t)
+			}
+		}
+		return nil
+	})
+	return out, err
 }
 
 // afterReadView 测试接缝:GetTask / GetResult 的读事务结束之后调用(测试里在这里让库扩容、重新映射;生产里是 nil)。
@@ -942,11 +1041,13 @@ func (s *Store) DeleteTask(taskID string) error {
 	}
 	return s.db.Batch(func(tx *bolt.Tx) error {
 		id := []byte(taskID)
-		// 先读当前状态以清理索引
+		// 先读当前记录,让它从它的状态里离开(状态索引;排队中的话还有按 Agent 索引)
 		if raw := tx.Bucket([]byte(bucketTasks)).Get(id); raw != nil {
 			var t StoredTask
 			if json.Unmarshal(raw, &t) == nil {
-				tx.Bucket([]byte(bucketTasksByStatus)).Delete(statusKey(t.Status, taskID))
+				if err := leaveTaskStatus(tx, taskID, t.Status, t.Request.AgentID); err != nil {
+					return err
+				}
 			}
 		}
 		// 归属索引跟着记录一起走(不管记录还在不在,索引里的这一条都清掉)
