@@ -31,7 +31,13 @@ type TaskStore interface {
 	ListTasksQuery(q TaskQuery) ([]StoredTask, error)
 	DeleteTask(taskID string) error
 	CASDispatchToPending(taskID string) error
-	ReapToPending(taskID string) error
+	// ReapIfStale 超时回收:任务还是 expectStatus、更新时间不晚于 notAfter(reaper 列任务之后没被动过)才退回 pending、
+	// 刷新更新时间,返回 true。列完之后被动过的(状态变了 / 时间变了):什么都不改、返回 false。
+	// 已是终态返回 error(拒绝回退);不存在 / 读不出来返回 error。
+	// 判断与回退在同一个事务里——调用方拿着的只是列任务时的快照,分两步(先读再回退)的话两步之间任务会被别的路径动过
+	// (2027-01-01 下一轮第二批;修前 ReapToPending 不看快照,对已经被拒收 / 又投出去的任务照样回退)。
+	// 两个实现(bbolt / 内存)都必须实现——回收不允许只修一份。
+	ReapIfStale(taskID, expectStatus string, notAfter int64) (bool, error)
 	// NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去
 	// (拒收是背压不是投递失败——不退次数,等空位的任务重投几次就被 MaxTaskAttempts 判成 poison)。
 	// 返回 true = 这次调用真的退回了;已是 pending 的不改、返回 false;终态 / 不存在返回 error。
@@ -261,16 +267,27 @@ func (s *Store) CASDispatchToPending(taskID string) error {
 	})
 }
 
-// ReapToPending reaper 专用:原子校验非终态 + 回退 pending + 刷新 UpdatedAt。
-// P0-C2 修复:reaper 用此方法替代裸 SaveTask,防止覆盖终态导致重复执行。
-// 若任务已是终态(completed/failed/cancelled),返回 error 不修改。
-func (s *Store) ReapToPending(taskID string) error {
+// errTaskMovedSinceListing ReapIfStale 的内部信号:reaper 列任务之后这条任务被动过(状态 / 更新时间变了),
+// 对外是「没改 + nil」。
+var errTaskMovedSinceListing = errors.New("列任务之后任务被动过")
+
+// ReapIfStale 超时回收(reaper 专用):任务还是 expectStatus、更新时间不晚于 notAfter(reaper 列任务之后没被动过)
+// 才回退 pending、刷新 UpdatedAt(m3 修复:刷新避免下轮立即回收)。
+//
+// P0-C2:reaper 用它替代裸 SaveTask——终态任务拒绝回退、返回 error,防止覆盖终态导致重复执行。
+// 列完之后被动过的(被拒收 / 又投出去 / 已认领 / 已被别的路径回收)什么都不改:reaper 手里只是列任务时的快照。
+// 修前不看快照,判断与回退在 Relay 那头分两步(先读当前状态、再回退):两步之间任务被拒收的话,回退对排队中的任务
+// 照样「成功」,在途却按读到的旧状态再减一次,回收之后的那次补投把刚被拒收的又投出去;被拒收之后又投出去的会被拖回排队、
+// 再补投一次(2027-01-01 下一轮第二批)。
+//
+// 结果只看 Batch 返回的 error,不在闭包里记(闭包重跑时中间结果不能带过来,同 CancelIfPending)。
+func (s *Store) ReapIfStale(taskID, expectStatus string, notAfter int64) (bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
-		return ErrStoreClosed
+		return false, ErrStoreClosed
 	}
-	return s.db.Batch(func(tx *bolt.Tx) error {
+	err := s.db.Batch(func(tx *bolt.Tx) error {
 		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
 		if raw == nil {
 			return fmt.Errorf("任务 %s 不存在", taskID)
@@ -283,9 +300,12 @@ func (s *Store) ReapToPending(taskID string) error {
 		if isTerminal(current.Status) {
 			return fmt.Errorf("任务 %s 已是终态 %s,拒绝回退", taskID, current.Status)
 		}
+		if current.Status != expectStatus || current.UpdatedAt > notAfter {
+			return errTaskMovedSinceListing // 列任务之后被动过:不是这一轮要回收的那一眼
+		}
 		oldStatus := current.Status
 		current.Status = StatusPending
-		current.UpdatedAt = time.Now().UnixMilli() // m3 修复:刷新避免下轮立即回收
+		current.UpdatedAt = time.Now().UnixMilli()
 		data, err := json.Marshal(current)
 		if err != nil {
 			return err
@@ -299,6 +319,13 @@ func (s *Store) ReapToPending(taskID string) error {
 		}
 		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
 	})
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, errTaskMovedSinceListing) {
+		return false, nil
+	}
+	return false, err
 }
 
 // errTaskNotPending CancelIfPending / FailPending 的内部信号:任务不在排队中(已投递 / 已是终态),对外是「没改 + nil」。
@@ -357,16 +384,23 @@ func (s *Store) CancelIfPending(taskID string) (bool, error) {
 	return false, err
 }
 
+// errAlreadyPending NackToPending 的内部信号:任务已经在排队中(重复的拒收帧 / 已被回退),对外是「false + nil」。
+var errAlreadyPending = errors.New("任务已在排队中")
+
 // NackToPending Agent 拒收(pool_full)专用:非终态 → pending,并把这次投递记的 Attempt 退回去。
 // 已经是 pending 的(重复的拒收帧、reaper 已经回退过)什么都不改——不然同一条任务每收到一帧就多退一次。
 // 已是终态的返回 error,不修改。
+//
+// 结果只看 Batch 返回的 error,不在闭包里记(2027-01-01 下一轮第二批):修前在闭包里给 `moved` 赋值——
+// bbolt 的 Batch 在同一批里别的调用报错时会把整批回滚、重跑闭包,上一次运行记下的「退回了」会带过来
+// (第一次运行改成了、事务却被回滚;重跑时任务已被别的路径退回,走了「已是 pending」那条、没有重新赋值)——
+// 调用方据此把在途再减一次。同文件的 CancelIfPending / RollbackDispatch 与 commit.go 里的四个都是按信号传的。
 func (s *Store) NackToPending(taskID string) (bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
 		return false, ErrStoreClosed
 	}
-	var moved bool
 	err := s.db.Batch(func(tx *bolt.Tx) error {
 		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
 		if raw == nil {
@@ -381,7 +415,7 @@ func (s *Store) NackToPending(taskID string) (bool, error) {
 		}
 		oldStatus := current.Status
 		if oldStatus == StatusPending {
-			return nil
+			return errAlreadyPending
 		}
 		current.Status = StatusPending
 		if current.Attempt > 0 {
@@ -397,10 +431,15 @@ func (s *Store) NackToPending(taskID string) (bool, error) {
 		if err := idxBucket.Put(statusKey(StatusPending, taskID), []byte{}); err != nil {
 			return err
 		}
-		moved = true
 		return tx.Bucket([]byte(bucketTasks)).Put([]byte(taskID), data)
 	})
-	return moved, err
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, errAlreadyPending) {
+		return false, nil
+	}
+	return false, err
 }
 
 // errTaskNotDispatched RollbackDispatch 的内部信号:任务不在 dispatched(没投出去过 / 已被 Agent 认领 / 已终态),

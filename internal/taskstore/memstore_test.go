@@ -31,8 +31,8 @@ func TestMemoryStoreTerminalLock(t *testing.T) {
 		Status:  StatusCompleted,
 	})
 	// 终态不应能回退
-	if err := s.ReapToPending("t2"); err == nil {
-		t.Error("终态 ReapToPending 应失败")
+	if _, err := s.ReapIfStale("t2", StatusCompleted, farFuture); err == nil {
+		t.Error("终态 ReapIfStale 应失败")
 	}
 	if err := s.UpdateTaskStatus("t2", StatusPending); err == nil {
 		t.Error("终态 UpdateTaskStatus 应失败")
@@ -57,15 +57,15 @@ func TestMemoryStoreCAS(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreReapToPending(t *testing.T) {
+func TestMemoryStoreReapIfStale(t *testing.T) {
 	s := NewMemoryStore()
 	s.SaveTask(StoredTask{
 		Request: proto.TaskRequest{TaskID: "t4"},
 		Status:  StatusDispatched,
 	})
 	// dispatched → pending 应通过
-	if err := s.ReapToPending("t4"); err != nil {
-		t.Errorf("dispatched ReapToPending 应通过: %v", err)
+	if moved, err := s.ReapIfStale("t4", StatusDispatched, farFuture); err != nil || !moved {
+		t.Errorf("dispatched ReapIfStale 应通过: moved=%v err=%v", moved, err)
 	}
 	got, _ := s.GetTask("t4")
 	if got.Status != StatusPending {

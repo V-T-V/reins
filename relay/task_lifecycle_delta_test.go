@@ -422,9 +422,10 @@ func TestRestartRecoveryPutsUnacknowledgedTasksBackAndLeavesTheRest(t *testing.T
 }
 
 // TestReapingWithAStaleSnapshotDoesNotCountTheTaskAsInFlight reaper 拿的是列任务时的快照。列完之后任务被拒收
-// 退回了 pending,回收对它照样「成功」(只刷新时间)——在途不能跟着再减一次:另一条还在途的任务会被算少。
+// 退回了 pending——这一轮不该回收它(2027-01-01 下一轮第二批起:Changed=false、在途不动)。
 //
-// 修前(2026-12-30)Reap 不看任务当下的状态,回退成功就 −1。
+// 历史:2026-12-30 之前 Reap 不看任务当下的状态,回退成功就 −1;之后改成按当下状态算在途,回收本身却照样「成功」
+// (只刷新时间)。「读完之后才被拒收」的那个窗口由 TestAReapDoesNotTouchATaskThatMovedAfterTheReaperReadIt 守。
 func TestReapingWithAStaleSnapshotDoesNotCountTheTaskAsInFlight(t *testing.T) {
 	eachLifecycleStore(t, func(t *testing.T, r *Relay, name string) {
 		lc := r.lifecycle()
@@ -453,6 +454,9 @@ func TestReapingWithAStaleSnapshotDoesNotCountTheTaskAsInFlight(t *testing.T) {
 		tr, err = lc.Reap(listed) // reaper 拿旧快照回收
 		if err != nil {
 			t.Fatalf("%s: 回收: %v", name, err)
+		}
+		if tr.Changed {
+			t.Errorf("%s: 列完之后被拒收的任务不该再被回收: %+v", name, tr)
 		}
 		if tr.InFlightDelta != 0 {
 			t.Errorf("%s: 任务已经不在途,回收不该再减在途:InFlightDelta=%+d", name, tr.InFlightDelta)

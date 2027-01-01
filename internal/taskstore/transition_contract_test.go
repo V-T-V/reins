@@ -47,8 +47,9 @@ func TestBothStoresReportTheSameTransitions(t *testing.T) {
 		step("ack-from-pending", err == nil, err)
 		done, err = s.RollbackDispatch("t")
 		step("rollback-acknowledged", done, err)
-		err = s.ReapToPending("t")
-		step("reap", err == nil, err)
+		var reaped bool
+		reaped, err = s.ReapIfStale("t", StatusAcknowledged, farFuture)
+		step("reap", reaped, err)
 		cancelled, err := s.CancelIfPending("t")
 		step("cancel-queued", cancelled, err)
 		moved, err = s.NackToPending("t")

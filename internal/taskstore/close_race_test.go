@@ -29,7 +29,7 @@ func storeOps(s *Store) map[string]func() error {
 		"CreateTask":           func() error { return s.CreateTask(StoredTask{Request: task, Status: StatusPending}) },
 		"UpdateTaskStatus":     func() error { return s.UpdateTaskStatus("c1", StatusDispatched) },
 		"CASDispatchToPending": func() error { return s.CASDispatchToPending("c1") },
-		"ReapToPending":        func() error { return s.ReapToPending("c1") },
+		"ReapIfStale":          func() error { _, err := s.ReapIfStale("c1", StatusDispatched, farFuture); return err },
 		"NackToPending":        func() error { _, err := s.NackToPending("c1"); return err },
 		"CancelIfPending":      func() error { _, err := s.CancelIfPending("c1"); return err },
 		"GetTask":              func() error { _, err := s.GetTask("c1"); return err },

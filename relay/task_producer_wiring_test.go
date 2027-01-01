@@ -81,7 +81,7 @@ func taskStoreWriters(t *testing.T) []string {
 // 按调用点的接收者认:生命周期模块的方法与存储的同名(FailPending / RollbackDispatch),`x.lifecycle().FailPending(…)` 是模块、不算。
 func TestOnlyTheLifecycleModuleWritesTaskRecords(t *testing.T) {
 	writers := taskStoreWriters(t)
-	if len(writers) != 14 { //nolint:mnd // CreateTask / CancelIfPending / CancelTask / CASDispatchToPending / DeleteTask / FailPending / MarkAcknowledged / NackToPending / ReapToPending / RecordResult / RollbackDispatch / SaveResult / SaveTask / UpdateTaskStatus
+	if len(writers) != 14 { //nolint:mnd // CreateTask / CancelIfPending / CancelTask / CASDispatchToPending / DeleteTask / FailPending / MarkAcknowledged / NackToPending / ReapIfStale / RecordResult / RollbackDispatch / SaveResult / SaveTask / UpdateTaskStatus
 		t.Fatalf("TaskStore 里写任务记录的方法应是 14 个,读到了 %d 个:%v——接口变了要先在这里登记", len(writers), writers)
 	}
 	isWriter := make(map[string]bool, len(writers))
