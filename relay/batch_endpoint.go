@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/V-T-V/reins/internal/taskstore"
 	"github.com/V-T-V/reins/proto"
 )
 
@@ -210,6 +212,8 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 			}
 			return taskID, err
 		})
+		// 批次放弃的目标(没开重试 / 重试用尽):没投出去的任务记录作废,不留在队列里等 Agent 上线补投
+		d.abandonFn = r.abandonBatchTarget
 		br := d.dispatchWithRetryTracked(context.Background(), BatchRequest{
 			BatchID:    batchID,
 			AgentIDs:   agentIDs,
@@ -242,8 +246,11 @@ func (r *Relay) handleBatchStart(w http.ResponseWriter, req *http.Request) {
 func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto.TaskRequest, tenant, submitted string) (string, error) {
 	_ = ctx
 	if r.store != nil {
-		// 新建:每次尝试的 ID 都不同(带尝试序号);ID 已存在时不覆盖。创建规则只有一份(生命周期模块的 Create)
-		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: tenant, Operator: submitted, Source: "batch"}); err != nil {
+		// 新建规则只有一份(生命周期模块的 Create)。任务号只由〔批次, Agent〕决定,同一个目标重试时任务号不变——
+		// 同 ID 已存在 = 这个目标上一次尝试建的记录:帧没写出去 / Agent 离线,投递回退成了排队中;或者那次的帧其实到了、
+		// 任务正在路上。都不覆盖,交给 Deliver 按记录当下的状态说(排队中的照常投;已在路上的当作已被投递)。
+		// 别的错误照旧报(2027-01-01 下一轮第一批;修前每次重试新建一条记录,上一次没投出去的那条留在排队里)。
+		if _, err := r.lifecycle().Create(Submission{Request: task, Tenant: tenant, Operator: submitted, Source: "batch"}); err != nil && !errors.Is(err, taskstore.ErrTaskExists) {
 			return "", fmt.Errorf("任务落盘失败: %w", err)
 		}
 	}
@@ -256,6 +263,43 @@ func (r *Relay) dispatchForBatch(ctx context.Context, agentID string, task proto
 		return "", err
 	}
 	return task.TaskID, nil
+}
+
+// abandonBatchTarget 批次放弃了一个目标(投递失败:没开重试 / 重试用尽——批量引擎在不再重试时调,给它的任务与最后一次
+// 投递是同一条)。它的任务记录还排在队列里:帧没写出去 / Agent 离线,投递回退成了 pending。经生命周期模块判失败,把最后一次
+// 的报错落成结果。不作废的话,这条记录一直排在队列里,Agent 下次上线补投时被再投一次——批次已经报了失败的目标,命令又执行
+// 一遍(2027-01-01 下一轮第一批;修前每次重试都新建一条记录,重试 N 次留下 N + 1 条)。
+//
+// 记录已经在路上(帧其实到了、Relay 这头却报了写失败,Agent 已认领)/ 已终态(投递次数用尽时 Deliver 自己判过失败)的不碰:
+// FailPending 只动排队中的。没开持久化 / 记录没建成(落盘失败):没有记录可作废。
+func (r *Relay) abandonBatchTarget(task proto.TaskRequest, reason string) {
+	if r.store == nil {
+		return
+	}
+	cur, _ := r.store.GetTask(task.TaskID)
+	if cur == nil {
+		return
+	}
+	msg := "批量投递失败:没有投出去"
+	if reason != "" {
+		msg += "(" + reason + ")"
+	}
+	tr, err := r.lifecycle().FailPending(cur, proto.TaskResult{TaskID: task.TaskID, Success: false, Error: msg})
+	if err != nil {
+		log.Printf("[batch] 任务 %s 放弃后转 failed 没写成: %v", task.TaskID, err)
+		return
+	}
+	if !tr.Changed {
+		return
+	}
+	metrics.Inc("failed")
+	log.Printf("[batch] task=%s 批次放弃,转 failed:%s", task.TaskID, msg)
+	if r.audit != nil {
+		r.audit.Log(AuditEntry{
+			Event: "task_abandoned", AgentID: task.AgentID, TaskID: task.TaskID, Type: task.Type,
+			Operator: cur.Submitted, Detail: msg, Tenant: cur.Tenant,
+		})
+	}
 }
 
 // handleBatchStatus GET /api/batch/{id} —— 进度快照(轮询用)。
