@@ -36,12 +36,13 @@ type reapWindowStore struct {
 
 func (w *reapWindowStore) ListTasksByStatus(statuses ...string) ([]StoredTask, error) {
 	out, err := w.TaskStore.ListTasksByStatus(statuses...)
-	if w.armed.CompareAndSwap(true, false) {
-		for i := range out {
-			if out[i].Request.TaskID == w.target {
-				w.hook(w.target)
-				break
-			}
+	if !w.armed.Load() {
+		return out, err
+	}
+	for i := range out { // 只在清单里真有它的那一次触发(reaper 先列 dispatched 再列 acknowledged)
+		if out[i].Request.TaskID == w.target && w.armed.CompareAndSwap(true, false) {
+			w.hook(w.target)
+			break
 		}
 	}
 	return out, err
@@ -151,6 +152,44 @@ func TestAReapDoesNotTouchATaskThatMovedAfterTheReaperListedIt(t *testing.T) {
 		}
 		if got := a.received("rw-redeliver-x"); got != 2 {
 			t.Errorf("Agent 应只收到 2 次(首次 + 拒收后的补投),回收不该再投一次:实际 %d 次", got)
+		}
+	})
+
+	// 已认领(在跑)的任务走另一个扫描(超时阈值 ×3):列完之后被动过,同样不回收、不补投
+	t.Run("已认领的任务列完之后被拒收:不回收、不补投", func(t *testing.T) {
+		r, _, s, w, a := reapWindowRelay(t, "rw-acked")
+		submitBacklogTask(t, r, s, "rw-acked", "rw-acked-x")
+		lcWaitReceived(t, a, "rw-acked-x", 1, "首次下发")
+		a.send(proto.TypeTaskAck, proto.TaskAck{TaskID: "rw-acked-x"})
+		waitBacklog(t, "X 没有被认领", 3*time.Second, func() bool {
+			st, _ := taskStatus(s, "rw-acked-x")
+			return st == StatusAcknowledged
+		})
+		waitInFlight(t, r, "rw-acked", 1, "在途")
+		ageTask(t, s, "rw-acked-x") // 十分钟前:超过已认领任务的阈值(最小 300 秒)
+		reapedBefore := lcMetric("tasks_reaped")
+
+		w.target, w.hook = "rw-acked-x", func(string) {
+			a.nackFull("rw-acked-x")
+			waitBacklog(t, "拒收之后没有回到排队中", 3*time.Second, func() bool {
+				st, _ := taskStatus(s, "rw-acked-x")
+				return st == StatusPending
+			})
+		}
+		w.armed.Store(true)
+		r.reapStaleTasks()
+
+		if got := lcMetric("tasks_reaped") - reapedBefore; got != 0 {
+			t.Errorf("快照已经过时(列完之后被拒收),不该算回收了一次,实际 +%d", got)
+		}
+		if st, _ := taskStatus(s, "rw-acked-x"); st != StatusPending {
+			t.Errorf("被拒收的 X 应留在排队中等被拒后的补投,实际 %s", st)
+		}
+		if got := a.received("rw-acked-x"); got != 1 {
+			t.Errorf("Agent 应只收到 1 次,回收不该补投:实际 %d 次", got)
+		}
+		if inFlight := r.agents.InFlight("rw-acked"); inFlight != 0 {
+			t.Errorf("拒收之后不在途,在途应为 0,实际 %d", inFlight)
 		}
 	})
 }

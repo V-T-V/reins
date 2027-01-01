@@ -12,20 +12,28 @@ const farFuture = int64(1) << 62
 // 修前 ReapToPending 不看快照:被拒收之后(已在排队中)照样回退「成功」,只刷新时间。
 func TestBothStoresReapOnlyWhatHasNotMovedSinceListing(t *testing.T) {
 	eachStore(t, func(t *testing.T, s TaskStore, name string) {
-		for _, id := range []string{"rs-kept", "rs-touched", "rs-acked"} {
+		for _, id := range []string{"rs-kept", "rs-touched", "rs-acked", "rs-again"} {
 			putTask(t, s, id, StatusDispatched, 1)
 			setUpdatedAt(t, s, id, 1000)
 		}
 		putTask(t, s, "rs-done", StatusCompleted, 0)
 
-		// reaper 列任务(拿到三张快照)之后、动手之前:一条被拒收(回退排队中、更新时间刷新),一条被认领(状态变了)
+		// reaper 列任务(拿到四张快照)之后、动手之前:一条被拒收(回退排队中、更新时间刷新),一条被认领(状态变了),
+		// 一条被拒收之后又投出去(状态还是 dispatched,只有更新时间变了)
 		if moved, err := s.NackToPending("rs-touched"); err != nil || !moved {
 			t.Fatalf("%s: 拒收 rs-touched: moved=%v err=%v", name, moved, err)
 		}
 		if err := s.UpdateTaskStatus("rs-acked", StatusAcknowledged); err != nil {
 			t.Fatalf("%s: 认领 rs-acked: %v", name, err)
 		}
+		if moved, err := s.NackToPending("rs-again"); err != nil || !moved {
+			t.Fatalf("%s: 拒收 rs-again: moved=%v err=%v", name, moved, err)
+		}
+		if err := s.CASDispatchToPending("rs-again"); err != nil {
+			t.Fatalf("%s: rs-again 再投出去: %v", name, err)
+		}
 		touchedBefore := updatedAtOf(t, s, "rs-touched")
+		againBefore := updatedAtOf(t, s, "rs-again")
 
 		// 还是列出来的那一眼:回收,更新时间刷新
 		if moved, err := s.ReapIfStale("rs-kept", StatusDispatched, 1000); err != nil || !moved {
@@ -47,6 +55,12 @@ func TestBothStoresReapOnlyWhatHasNotMovedSinceListing(t *testing.T) {
 		}
 		if st, _, _ := stateOf(t, s, "rs-acked"); st != StatusAcknowledged {
 			t.Errorf("%s: 已认领的那条应还在 acknowledged,实际 %s", name, st)
+		}
+		if moved, err := s.ReapIfStale("rs-again", StatusDispatched, 1000); err != nil || moved {
+			t.Errorf("%s: 列完之后被拒收又投出去的不该按旧快照回收(状态一样、更新时间变了): moved=%v err=%v", name, moved, err)
+		}
+		if st, _, upd := stateOf(t, s, "rs-again"); st != StatusDispatched || upd != againBefore {
+			t.Errorf("%s: 刚投出去的那条不该被动:状态 %s 更新时间 %d(投出去时是 %d)", name, st, upd, againBefore)
 		}
 
 		// 终态:拒绝回退;不存在:报错
