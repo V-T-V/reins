@@ -222,7 +222,7 @@ Automation guardrail — `.reins/rules.md` lives in the *managed project's* repo
 
 | | |
 |---|---|
-| Go files / LOC | 495 / 45,800+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-31) |
+| Go files / LOC | 496 / 45,800+ (all Go files incl. tests / non-test Go, `wc -l`, measured 2026-12-31) |
 | Tests / benchmarks | 1535 / 44 (`^func Test` / `^func Benchmark`, measured 2026-12-31) |
 | CLI commands / REST endpoints / executors | 50+ / 40+ / 9 |
 | CI | build + `go test -race` + golangci-lint + 3-platform compile gate |

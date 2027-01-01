@@ -167,19 +167,11 @@ func TestTunnelManagerCancelNonExist(t *testing.T) {
 
 // === Agent queue 测试深化 ===
 
-func TestQueuePeekHeadEmpty(t *testing.T) {
+// TestQueueTakeHeadEmpty 空队列 takeHead 返回 nil(没有要发的),不 panic。
+func TestQueueTakeHeadEmpty(t *testing.T) {
 	q := &rQueue{}
-	_, ok := q.peekHead()
-	if ok {
-		t.Error("空 queue peekHead 应返回 false")
-	}
-}
-
-func TestQueuePopHeadEmpty(t *testing.T) {
-	q := &rQueue{}
-	item := q.popHead()
-	if item.env.ID != "" {
-		t.Error("空 queue popHead 应返回零值")
+	if item := q.takeHead(); item != nil {
+		t.Error("空 queue takeHead 应返回 nil")
 	}
 }
 

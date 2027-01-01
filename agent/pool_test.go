@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -125,7 +126,7 @@ func TestTrySubmitReturnsFalseWhenFull(t *testing.T) {
 }
 
 // TestFlushToCommitOnSuccess 验证 P1-4 修复：flushTo 逐条发送成功才出队。
-// 用 nil wc 模拟发送失败——结果应留在队列。
+// 用写失败的假连接模拟断线——结果应留在队列；换一条能写的连接才出队。
 func TestFlushToCommitOnSuccess(t *testing.T) {
 	q := &rQueue{}
 	env, _ := proto.NewEnvelope(proto.TypeTaskResult, "a", "r", proto.TaskResult{TaskID: "t1"})
@@ -134,14 +135,21 @@ func TestFlushToCommitOnSuccess(t *testing.T) {
 		t.Fatal("入队后应有 1 项")
 	}
 
-	// flushTo 用 nil wc 会 panic（writeBytes 解引用 nil），
-	// 所以这里只验证 peek/popHead 的逐条逻辑
-	item, ok := q.peekHead()
-	if !ok || item.env.ID == "" {
-		t.Fatal("peekHead 应返回队首")
+	// 写失败(假连接):结果留着——它正在「发送中」的位置上,下次接着写
+	q.flushTo(newScriptedWriter(func(string) error { return errors.New("连接已断") }))
+	if q.len() != 1 {
+		t.Fatal("写失败后结果应留着")
 	}
-	q.popHead()
+	// 写成功:出队。假连接写够 20 帧就报错——写成功却没出队(同一条被反复写)时 flush 停得下来,下面的断言报得出来
+	var written int
+	q.flushTo(newScriptedWriter(func(string) error {
+		written++
+		if written > 20 {
+			return errors.New("测试:写够 20 帧还没发完")
+		}
+		return nil
+	}))
 	if q.len() != 0 {
-		t.Fatal("popHead 后应清空")
+		t.Fatal("写成功后应清空")
 	}
 }
