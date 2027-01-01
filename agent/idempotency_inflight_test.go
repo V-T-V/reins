@@ -207,6 +207,12 @@ func TestASecondFrameRunsItselfWhenTheFirstRunPanics(t *testing.T) {
 	done1 := runFrame(a, wc, env)
 	waitFor(t, "第一份开始执行", func() bool { return first.calls.Load() == 1 })
 	done2 := runFrame(a, wc, env)
+	// 第二份先走到「等」上再放开闸门:它回过 ACK 之后认领(300 毫秒足够)。不等的活第一份可能在第二份认领之前就 panic 完了,
+	// 第二份拿到的就是「没有这一条」、自己执行——走的不是「等的那份被叫醒」这条路。
+	time.Sleep(300 * time.Millisecond)
+	if n := first.calls.Load(); n != 1 {
+		t.Fatalf("第一份还在执行,第二份帧不该执行:执行器被调用了 %d 次", n)
+	}
 	close(first.release)
 	waitRun(t, done1, "第一份")
 	waitRun(t, done2, "第二份")
