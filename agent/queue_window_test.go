@@ -61,11 +61,26 @@ func fillQueue(q *rQueue) {
 	}
 }
 
-// TestAResultIsGivenUpOnlyAfterItsOwnTenFailedWrites 写队首的期间队列满了(上限丢掉一条)、这一帧又写失败了:
-// 之后没有哪条结果替别人背失败次数——队列里的每一条都只在「它自己连续写失败 10 次」时被放弃。
+// TestQueueOverflowDropsTheOldestQueued 队列满了再入队:丢掉排队中最旧的一条,总数还是上限那一条。
+func TestQueueOverflowDropsTheOldestQueued(t *testing.T) {
+	q := newQueue()
+	fillQueue(q)
+	q.enqueue(mkEnv("late"))
+	if got := q.len(); got != maxQueueSize {
+		t.Fatalf("满了之后再入队,总数应还是 %d,实际 %d", maxQueueSize, got)
+	}
+	ids := q.taskIDs()
+	if first, last := ids[0], ids[len(ids)-1]; first != queueID(1) || last != "late" {
+		t.Fatalf("丢了最旧的一条之后队首应是 %s、队尾是 late,实际 [%s … %s]", queueID(1), first, last)
+	}
+}
+
+// TestAResultIsGivenUpOnlyAfterItsOwnTenFailedWrites 写队首的期间队列又满了(上限丢掉一条)、这一帧又写失败了:
+// 正在写的那一条留在队首;上限丢掉的是排队中最旧的一条;之后没有哪条结果替别人背失败次数——
+// 队列里的每一条都只在「它自己连续写失败 10 次」时被放弃。
 //
-// 修前:上限丢掉的是正在写的 q0000,写失败的次数记到了下一条 q0001 头上(它自己一次都没发过);
-// q0001 之后自己只失败 9 次就被放弃了。
+// 修前:上限丢掉的是正在写的 q0000,写失败的次数记到了此刻的队首头上(它自己一次都没发过);
+// 那一条之后自己只失败 9 次就被放弃了。
 func TestAResultIsGivenUpOnlyAfterItsOwnTenFailedWrites(t *testing.T) {
 	q := newQueue()
 	fillQueue(q)
@@ -86,16 +101,19 @@ func TestAResultIsGivenUpOnlyAfterItsOwnTenFailedWrites(t *testing.T) {
 	if first := <-entered; first != queueID(0) {
 		t.Fatalf("先写的应是队首 %s,实际 %s", queueID(0), first)
 	}
-	q.enqueue(mkEnv("late"))      // 队列是满的:上限丢掉最旧的一条
+	q.enqueue(mkEnv("late1"))
+	q.enqueue(mkEnv("late2"))     // 队列是满的:上限丢掉排队中最旧的一条
 	verdict <- errors.New("连接已断") // 正在写的这一帧失败了
 	<-done
 
-	// 排队中的那一条自己一次都没写过:不该带着别人的失败次数
-	if head := q.taskIDs(); len(head) == 0 {
-		t.Fatal("上限只丢一条,队列里该还有结果")
+	// 正在写的 q0000 留在队首;上限丢掉的是排队中最旧的 q0001(它一次都没写过)
+	if got := strings.Join(q.taskIDs()[:4], ","); got != queueID(0)+","+queueID(2)+","+queueID(3)+","+queueID(4) {
+		t.Errorf("写失败之后队列开头是 [%s],期望 [%s %s %s %s]:正在写的留着,上限丢的是排队中最旧的",
+			got, queueID(0), queueID(2), queueID(3), queueID(4))
 	}
-	if q.results[0].attempt != 0 {
-		t.Errorf("队首 %s 自己一次都没写过,失败次数该是 0,实际 %d(替被丢掉的那条背了一次)", q.taskIDs()[0], q.results[0].attempt)
+	// 排队中的队首自己一次都没写过:不该带着别人的失败次数
+	if a := q.results[0].attempt; a != 0 {
+		t.Errorf("排队中的队首 %s 自己一次都没写过,失败次数该是 0,实际 %d(替别人背了一次)", q.taskIDs()[1], a)
 	}
 
 	// 之后每次 flush 写队首一次、都失败。数一数:不见了的那些结果,要么是上限丢的(只有 1 条),要么自己确实写失败了 10 次
@@ -105,7 +123,7 @@ func TestAResultIsGivenUpOnlyAfterItsOwnTenFailedWrites(t *testing.T) {
 	overflowDrops := 1
 	left := " " + strings.Join(q.taskIDs(), " ") + " "
 	unexplained := 0
-	for _, id := range append(idsInRange(maxQueueSize), "late") {
+	for _, id := range append(idsInRange(maxQueueSize), "late1", "late2") {
 		if strings.Contains(left, " "+id+" ") {
 			continue // 还在队列里
 		}

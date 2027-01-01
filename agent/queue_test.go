@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -22,26 +23,40 @@ func mkEnv(id string) proto.Envelope {
 	return env
 }
 
-// drain 取出全部待发送结果。只有用例用(用例之间清场);生产代码里发送走 flushTo,从来不整体取出——
+// drain 取出全部待发送结果(正在写的那一条在最前)。只有用例用(用例之间清场);生产代码里发送走 flushTo,从来不整体取出——
 // 整体取出再放回,半开连接上写不报错的话取出来的那批就永久丢了(P1-4)。
 func (q *rQueue) drain() []pendingResult {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	out := q.results
+	var out []pendingResult
+	if q.sending != nil {
+		out = append(out, *q.sending)
+		q.sending = nil
+	}
+	out = append(out, q.results...)
 	q.results = nil
 	return out
 }
 
-// taskIDs 按顺序列出队列里各条结果对应的任务 ID(只读)。
+// taskIDOf 一条结果对应的任务 ID(解不开时是空串)。
+func taskIDOf(env proto.Envelope) string {
+	var tr proto.TaskResult
+	if err := env.Decode(&tr); err != nil {
+		return ""
+	}
+	return tr.TaskID
+}
+
+// taskIDs 按顺序列出队列里各条结果对应的任务 ID(只读;正在写的那一条在最前)。
 func (q *rQueue) taskIDs() []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	out := make([]string, 0, len(q.results))
+	var out []string
+	if q.sending != nil {
+		out = append(out, taskIDOf(q.sending.env))
+	}
 	for _, it := range q.results {
-		var tr proto.TaskResult
-		if err := it.env.Decode(&tr); err == nil {
-			out = append(out, tr.TaskID)
-		}
+		out = append(out, taskIDOf(it.env))
 	}
 	return out
 }
@@ -89,37 +104,34 @@ func liveConn(t *testing.T) (*wsConn, <-chan string) {
 	return wc, got
 }
 
-// TestQueuePopHeadEmptyNoPanic 空队 popHead 不 panic,返回零值。
-func TestQueuePopHeadEmptyNoPanic(t *testing.T) {
+// TestQueueFlushToOnEmptyWritesNothing 空队列 flushTo 什么都不写、不 panic。
+func TestQueueFlushToOnEmptyWritesNothing(t *testing.T) {
 	q := newQueue()
-	item := q.popHead()
-	if item.env.ID != "" {
-		t.Fatalf("空队 popHead 应返回零值, got ID=%q", item.env.ID)
+	q.flushTo(newScriptedWriter(func(string) error {
+		t.Errorf("空队列不该写任何帧")
+		return nil
+	}))
+	if q.len() != 0 {
+		t.Errorf("len=%d 期望 0", q.len())
 	}
 }
 
-// TestQueuePeekHeadEmptyFalse 空队 peekHead 返回 false。
-func TestQueuePeekHeadEmptyFalse(t *testing.T) {
-	q := newQueue()
-	if _, ok := q.peekHead(); ok {
-		t.Fatal("空队 peekHead 应 false")
-	}
-}
-
-// TestQueuePopHeadOrder popHead 维持 FIFO。
-func TestQueuePopHeadOrder(t *testing.T) {
+// TestQueueKeepsFIFOOrder 按入队顺序发送,都发完队列为空。
+func TestQueueKeepsFIFOOrder(t *testing.T) {
 	q := newQueue()
 	for _, id := range []string{"h1", "h2"} {
 		q.enqueue(mkEnv(id))
 	}
-	first := q.popHead()
-	second := q.popHead()
-	var tr1, tr2 proto.TaskResult
-	if first.env.Decode(&tr1) != nil || tr1.TaskID != "h1" {
-		t.Errorf("first TaskID=%q 期望 h1", tr1.TaskID)
-	}
-	if second.env.Decode(&tr2) != nil || tr2.TaskID != "h2" {
-		t.Errorf("second TaskID=%q 期望 h2", tr2.TaskID)
+	var order []string // flushTo 在调用它的 goroutine 上同步地写
+	q.flushTo(newScriptedWriter(func(taskID string) error {
+		order = append(order, taskID)
+		if len(order) > 20 {
+			return errors.New("测试:写够 20 帧还没发完") // 同一条被反复写时让 flush 停下来,下面好报出顺序
+		}
+		return nil
+	}))
+	if got := strings.Join(order, ","); got != "h1,h2" {
+		t.Errorf("发送顺序是 [%s],期望 h1,h2(每条只写一次)", got)
 	}
 	if q.len() != 0 {
 		t.Errorf("len=%d 期望 0", q.len())
