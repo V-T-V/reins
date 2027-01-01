@@ -21,6 +21,10 @@ import (
 type TaskStore interface {
 	SaveTask(t StoredTask) error
 	GetTask(taskID string) (*StoredTask, error)
+	// TaskOwner 任务记录里写的归属 Agent(request.agent_id),不解码任务体——回流帧的归属校验用:Agent 每送一块 stdout
+	// 就回一帧进度,每帧都要校验一次,整条读的话任务体 1 MiB 时每帧约 6 毫秒(2027-01-01 下一轮 P1 第一项)。
+	// 任务不存在返回 ok=false。两个实现(bbolt / 内存)都必须实现——归属校验不允许只修一份。
+	TaskOwner(taskID string) (agentID string, ok bool, err error)
 	UpdateTaskStatus(taskID, newStatus string) error
 	SaveResult(taskID string, r proto.TaskResult) error
 	GetResult(taskID string) (*proto.TaskResult, error)
@@ -128,7 +132,13 @@ const (
 	// F1：状态索引 bucket，key="status\x00taskID"，value=nil。
 	// ListTasksByStatus 按前缀扫描，避免全表遍历 + 逐条 Unmarshal。
 	bucketTasksByStatus = "tasks_by_status"
+	// 任务 → 归属 Agent 的索引(2027-01-01 下一轮 P1 第一项),key=taskID,value=ownerValue(agentID)。
+	// 回流帧的归属校验走它,不解码任务体;加索引之前写下的记录第一次查到时补上(见 TaskOwner)。
+	bucketTaskOwner = "task_owner"
 )
+
+// ownerValue 归属索引的值:头一个字节只是为了让值不为空(别依赖 bbolt 对「键在、值空」回什么)。
+func ownerValue(agentID string) []byte { return append([]byte{1}, agentID...) }
 
 // statusKey 构造状态索引 key："status\x00taskID"。
 func statusKey(status, taskID string) []byte {
@@ -519,7 +529,7 @@ func OpenStore(path string) (*Store, error) {
 	}
 	// 初始化 buckets
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range []string{bucketTasks, bucketResults, bucketTasksByStatus} {
+		for _, b := range []string{bucketTasks, bucketResults, bucketTasksByStatus, bucketTaskOwner} {
 			if _, err := tx.CreateBucketIfNotExists([]byte(b)); err != nil {
 				return err
 			}
@@ -574,8 +584,11 @@ func (s *Store) SaveTask(t StoredTask) error {
 				tx.Bucket([]byte(bucketTasksByStatus)).Delete(statusKey(prev.Status, t.Request.TaskID))
 			}
 		}
-		// 写任务记录
+		// 写任务记录与它的归属
 		if err := tx.Bucket([]byte(bucketTasks)).Put(taskID, data); err != nil {
+			return err
+		}
+		if err := tx.Bucket([]byte(bucketTaskOwner)).Put(taskID, ownerValue(t.Request.AgentID)); err != nil {
 			return err
 		}
 		// 写新状态索引
@@ -584,7 +597,7 @@ func (s *Store) SaveTask(t StoredTask) error {
 }
 
 // CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改——「查有没有」与「写进去」
-// 在同一个写事务里。UpdatedAt 为 0 时填当前时间;同时写状态索引(与 SaveTask 同)。
+// 在同一个写事务里。UpdatedAt 为 0 时填当前时间;同时写状态索引与归属索引(与 SaveTask 同)。
 func (s *Store) CreateTask(t StoredTask) error {
 	if t.UpdatedAt == 0 {
 		t.UpdatedAt = time.Now().UnixMilli()
@@ -606,8 +619,75 @@ func (s *Store) CreateTask(t StoredTask) error {
 		if err := tx.Bucket([]byte(bucketTasks)).Put(id, data); err != nil {
 			return err
 		}
+		if err := tx.Bucket([]byte(bucketTaskOwner)).Put(id, ownerValue(t.Request.AgentID)); err != nil {
+			return err
+		}
 		return tx.Bucket([]byte(bucketTasksByStatus)).Put(statusKey(t.Status, t.Request.TaskID), []byte{})
 	})
+}
+
+// afterOwnerExistsView 测试接缝:TaskOwner 的慢路径里「看记录在不在」的读事务结束之后调用(生产里是 nil)。
+var afterOwnerExistsView func()
+
+// TaskOwner 任务记录里写的归属 Agent,不解码任务体:查归属索引。
+// 索引里没有的(加索引之前写下的记录)走慢路径——先只读地看记录在不在(乱写的任务号到此为止,不占写锁),
+// 在的话一个写事务里「重读记录 + 写索引」:看与补之间任务被删了 / 归属被改了,补进去的仍是它当下的归属,不会留下错的。
+func (s *Store) TaskOwner(taskID string) (string, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return "", false, nil
+	}
+	var owner string
+	found := false
+	err := s.db.View(func(tx *bolt.Tx) error {
+		raw := tx.Bucket([]byte(bucketTaskOwner)).Get([]byte(taskID))
+		if raw == nil {
+			return nil
+		}
+		owner, found = string(raw[1:]), true
+		return nil
+	})
+	if err != nil || found {
+		return owner, found, err
+	}
+	exists, err := s.taskRecordExists(taskID)
+	if afterOwnerExistsView != nil {
+		afterOwnerExistsView()
+	}
+	if err != nil || !exists {
+		return "", false, err
+	}
+	return s.backfillOwner(taskID)
+}
+
+// taskRecordExists 任务记录在不在(只读事务,不解码)。
+func (s *Store) taskRecordExists(taskID string) (bool, error) {
+	exists := false
+	err := s.db.View(func(tx *bolt.Tx) error {
+		exists = tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID)) != nil
+		return nil
+	})
+	return exists, err
+}
+
+// backfillOwner 一个写事务里重读任务记录、把它的归属写进索引。
+func (s *Store) backfillOwner(taskID string) (string, bool, error) {
+	var owner string
+	found := false
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		raw := tx.Bucket([]byte(bucketTasks)).Get([]byte(taskID))
+		if raw == nil {
+			return nil
+		}
+		var t StoredTask
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return err
+		}
+		owner, found = t.Request.AgentID, true
+		return tx.Bucket([]byte(bucketTaskOwner)).Put([]byte(taskID), ownerValue(t.Request.AgentID))
+	})
+	return owner, found, err
 }
 
 // afterReadView 测试接缝:GetTask / GetResult 的读事务结束之后调用(测试里在这里让库扩容、重新映射;生产里是 nil)。
@@ -868,6 +948,10 @@ func (s *Store) DeleteTask(taskID string) error {
 			if json.Unmarshal(raw, &t) == nil {
 				tx.Bucket([]byte(bucketTasksByStatus)).Delete(statusKey(t.Status, taskID))
 			}
+		}
+		// 归属索引跟着记录一起走(不管记录还在不在,索引里的这一条都清掉)
+		if err := tx.Bucket([]byte(bucketTaskOwner)).Delete(id); err != nil {
+			return err
 		}
 		return tx.Bucket([]byte(bucketTasks)).Delete(id)
 	})

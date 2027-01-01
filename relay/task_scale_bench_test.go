@@ -81,13 +81,14 @@ func benchProgressOwnership(b *testing.B, payloadBytes int) {
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if r.results().owned("a1", ids[i%n]) == nil {
+		if !r.results().owns("a1", ids[i%n]) {
 			b.Fatal("自己的任务应认得")
 		}
 	}
 }
 
 // BenchmarkProgressOwnershipSmall 常见大小(脚本 512 字节)的任务,一帧进度。
+// 量的是进度帧真正走的那一道(owns):加归属索引之前它就是 owned != nil,所以和此前记的数可以直接对照。
 func BenchmarkProgressOwnershipSmall(b *testing.B) { benchProgressOwnership(b, 512) }
 
 // BenchmarkProgressOwnershipMedium 大一点(脚本 64 KiB)的任务,一帧进度。
