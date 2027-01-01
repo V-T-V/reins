@@ -41,6 +41,21 @@ func progressBroadcasts(events <-chan Event, wait time.Duration) int {
 	}
 }
 
+// TestAProgressFramePassesWhenNothingIsPersisted 没开持久化时没有记录可查:进度帧照旧放行——归属校验只在开着持久化时做。
+func TestAProgressFramePassesWhenNothingIsPersisted(t *testing.T) {
+	r := NewRelay(Config{Dev: true})
+	events, unsubscribe := rcSubscribe(t, r)
+	defer unsubscribe()
+	env, err := proto.NewEnvelope(proto.TypeTaskProgress, rcOwner, "relay", proto.TaskProgress{TaskID: "nostore-1", Step: "run"})
+	if err != nil {
+		t.Fatalf("构造进度帧: %v", err)
+	}
+	r.results().OnProgress(rcOwner, &env)
+	if n := progressBroadcasts(events, 300*time.Millisecond); n != 1 {
+		t.Fatalf("没开持久化时进度帧该照旧广播 1 次,实际 %d 次", n)
+	}
+}
+
 // TestAProgressFrameChecksOwnershipWithoutReadingTheWholeTaskRecord 自己的任务回一帧进度:归属校验通过、控制台收到这一帧,
 // 过程中不整条读任务记录;别的 Agent 拿同一个任务号回进度照旧丢弃。
 func TestAProgressFrameChecksOwnershipWithoutReadingTheWholeTaskRecord(t *testing.T) {

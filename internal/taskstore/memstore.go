@@ -69,6 +69,17 @@ func (s *MemoryStore) GetTask(taskID string) (*StoredTask, error) {
 	return &cp, nil
 }
 
+// TaskOwner 与 Store 同语义:任务记录里写的归属 Agent;任务不存在返回 ok=false。
+func (s *MemoryStore) TaskOwner(taskID string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return "", false, nil
+	}
+	return t.Request.AgentID, true, nil
+}
+
 func (s *MemoryStore) UpdateTaskStatus(taskID, newStatus string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

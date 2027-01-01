@@ -8,11 +8,20 @@ import (
 	"log"
 )
 
-// owns 回流帧(task_result / ack / nack / progress)里的 task_id 是否属于本连接注册的 Agent。
+// owns 回流帧里的 task_id 是否属于本连接注册的 Agent——不解码任务体,查存储的归属索引(TaskOwner)。
+// 进度帧走这一道:Agent 每送一块 stdout 就回一帧,每帧都要校验,整条读任务记录的话任务体 1 MiB 时每帧约 6 毫秒
+// (2027-01-01 下一轮 P1 第一项;此前 owns 就是 owned != nil)。
 // 持久化未启用时无从校验(单信任域模式),放行;启用时未知任务一律视为不属于——
 // 所有投递路径都先落盘再投递,不存在"没记录却合法在跑"的任务。
 func (h taskResultHandler) owns(agentID, taskID string) bool {
-	return h.r.store == nil || h.owned(agentID, taskID) != nil
+	if h.r.store == nil {
+		return true
+	}
+	if agentID == "" || taskID == "" {
+		return false
+	}
+	owner, ok, err := h.r.store.TaskOwner(taskID)
+	return err == nil && ok && owner == agentID
 }
 
 // owned 同 owns,但把校验时读到的记录交给调用方——生命周期模块接着要用它(任务记录里带着
