@@ -10,15 +10,15 @@ import (
 
 // === 幂等缓存 ===
 
-func TestIdemCacheGetPut(t *testing.T) {
+func TestIdemCacheClaimAndPut(t *testing.T) {
 	c := &idemCache{ttl: time.Minute, m: make(map[string]idemEntry)}
-	if _, hit := c.get("missing"); hit {
-		t.Error("空 cache 不应命中")
+	if state, _, _ := c.claim("missing"); state != idemExecute {
+		t.Error("空 cache 不该有结果:认领的结论应是「由认领的那一帧执行」")
 	}
 	result := proto.TaskResult{TaskID: "t1", Success: true, Stdout: "done"}
 	c.put("key1", result)
-	got, hit := c.get("key1")
-	if !hit {
+	state, got, _ := c.claim("key1")
+	if state != idemReplay {
 		t.Error("应命中")
 	}
 	if got.TaskID != "t1" || !got.Success {
@@ -29,12 +29,12 @@ func TestIdemCacheGetPut(t *testing.T) {
 func TestIdemCacheTTL(t *testing.T) {
 	c := &idemCache{ttl: 50 * time.Millisecond, m: make(map[string]idemEntry)}
 	c.put("key1", proto.TaskResult{TaskID: "t1"})
-	if _, hit := c.get("key1"); !hit {
+	if state, _, _ := c.claim("key1"); state != idemReplay {
 		t.Error("应命中")
 	}
 	time.Sleep(60 * time.Millisecond)
-	if _, hit := c.get("key1"); hit {
-		t.Error("过期后不应命中")
+	if state, _, _ := c.claim("key1"); state != idemExecute {
+		t.Error("过期后不该命中:结论应是「由认领的那一帧执行」")
 	}
 }
 

@@ -587,8 +587,9 @@ func newTestWSConn(t *testing.T) *wsConn {
 	return wc
 }
 
-// TestFinishingOneRunOfATaskIDKeepsTheCancelHandleOfTheNext 同一个任务 ID 的两段执行重叠(断线时被打断的那段还没退出,
-// 重连后重投的那段已经开始):前一段结束时不该把后一段的取消句柄从表里摘掉——否则这条任务从此取消不了。
+// TestFinishingOneRunOfATaskIDKeepsTheCancelHandleOfTheNext 同一个任务 ID 的两段执行重叠:前一段结束时不该把后一段的
+// 取消句柄从表里摘掉——否则这条任务从此取消不了。重叠的两段在这里是带着不同幂等键的两份帧(等的那一份等不到、
+// 自己执行时也会重叠);同一个幂等键的两份帧不重叠——后来的一份在等,见 idempotency_inflight_test.go。
 func TestFinishingOneRunOfATaskIDKeepsTheCancelHandleOfTheNext(t *testing.T) {
 	wc := newTestWSConn(t)
 	defer resultQueue.drain()
@@ -596,14 +597,15 @@ func TestFinishingOneRunOfATaskIDKeepsTheCancelHandleOfTheNext(t *testing.T) {
 	block := &blockingExecutor{started: make(chan int64, 4), ended: make(chan int64, 4)}
 	disp.Register(block)
 	a := NewAgent(Config{AgentID: "overlap-agent"}, disp)
-	// 任务 ID 每次都要是新的:上一遍跑完的结果留在进程级的幂等缓存里(按任务 ID 取),
+	// 任务 ID 每次都要是新的:上一遍跑完的结果留在进程级的幂等缓存里(按幂等键取,没带键的按任务 ID 取),
 	// 用固定的 ID 时 -count=N 的第二遍起命中缓存、任务根本不执行(稳定性重复时撞到过)
-	taskID := fmt.Sprintf("t-overlap-%d", time.Now().UnixNano())
-	start := func() <-chan struct{} {
+	taskID := fmt.Sprintf("t-inflight-overlap-%d", time.Now().UnixNano())
+	start := func(key string) <-chan struct{} {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			a.runTask(context.Background(), wc, mustEnvelope(t, proto.TypeTaskRequest, proto.TaskRequest{TaskID: taskID, Type: "block"}))
+			a.runTask(context.Background(), wc, mustEnvelope(t, proto.TypeTaskRequest,
+				proto.TaskRequest{TaskID: taskID, Type: "block", IdempotencyKey: taskID + key}))
 		}()
 		return done
 	}
@@ -619,13 +621,13 @@ func TestFinishingOneRunOfATaskIDKeepsTheCancelHandleOfTheNext(t *testing.T) {
 		}
 	}
 
-	done1 := start()
+	done1 := start("first")
 	waitRun(block.started, 1, "第一段开始")
 	firstCancel, ok := activeTasks.load(taskID)
 	if !ok {
 		t.Fatal("第一段执行应在取消表里")
 	}
-	done2 := start()
+	done2 := start("second")
 	waitRun(block.started, 2, "第二段开始")
 
 	firstCancel() // 第一段被取消(Relay 的 task_cancel,或者断线):它走完收尾

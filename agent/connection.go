@@ -577,10 +577,24 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	})
 	ackCancel()
 
-	// 2. 幂等检查
+	// 任务超时(秒):执行的时限,也是「等正在执行的那一份」的时限
+	timeout := proto.DefaultTaskTimeout
+	if task.Timeout > 0 {
+		timeout = task.Timeout
+	}
+
+	// 2. 幂等:认领这个键——已有结果回放;正在执行就等它出结果(同一条任务不执行两遍);
+	//    等到任务时限还没结束的按修前的做法自己执行
 	idemKey := keyFor(task)
-	if cached, hit := idempotencyCache.get(idemKey); hit {
-		log.Printf("[agent] 任务 %s 命中幂等缓存，回放结果（不重复执行）", task.TaskID)
+	waitCtx, waitCancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
+	claim, cached, waited := idempotencyCache.await(idemKey, waitCtx.Done())
+	waitCancel()
+	if claim == idemReplay {
+		if waited {
+			log.Printf("[agent] 任务 %s 正在执行,等它的结果回放（不重复执行）", task.TaskID)
+		} else {
+			log.Printf("[agent] 任务 %s 命中幂等缓存，回放结果（不重复执行）", task.TaskID)
+		}
 		cached.TaskID = task.TaskID
 		a.sendResult(parent, wc, cached)
 		return
@@ -590,10 +604,6 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	start := time.Now()
 
 	// 3. 任务超时 ctx
-	timeout := proto.DefaultTaskTimeout
-	if task.Timeout > 0 {
-		timeout = task.Timeout
-	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
 	handle := activeTasks.store(task.TaskID, cancel)
@@ -633,9 +643,12 @@ func (a *Agent) runTask(parent context.Context, wc *wsConn, env proto.Envelope) 
 	result.Duration = int(time.Since(start) / time.Millisecond)
 	result.TaskID = task.TaskID
 
-	// 6. 存入幂等缓存。panic 出来的失败不存:它多半是偶发的,重投的任务该有机会成功。
+	// 6. 存入幂等缓存。panic 出来的失败不存:它多半是偶发的,重投的任务该有机会成功——位子让出来,
+	//    正在等这一份的那些帧醒来轮到自己执行。
 	if !panicked {
 		idempotencyCache.put(idemKey, result)
+	} else {
+		idempotencyCache.abandon(idemKey)
 	}
 
 	// 7. 发送结果（经队列，失败重投）
