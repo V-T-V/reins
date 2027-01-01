@@ -179,7 +179,7 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// 先订阅再投递:Agent 可能在投递后的几毫秒内就回结果,晚订阅会错过终态事件
-	subID, ch := r.console.Subscribe(128)
+	subID, ch := r.subscribeTaskStream(task.TaskID, task.AgentID)
 	defer r.console.Unsubscribe(subID)
 
 	startStream(w, flusher)
@@ -216,13 +216,7 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			if !ok {
 				return
 			}
-			// 只推当前 task 的事件,且上报者必须是该任务的目标 Agent:
-			// 只按 task_id 匹配的话,别人(别的连接)伪造的同 ID 事件会直接终止受害者的流。
-			var p struct {
-				TaskID string `json:"task_id"`
-			}
-			json.Unmarshal(ev.Payload, &p)
-			if p.TaskID != task.TaskID || ev.AgentID != task.AgentID {
+			if !taskStreamWants(ev, task.TaskID, task.AgentID) {
 				continue
 			}
 			// 推送
@@ -238,6 +232,23 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 	}
+}
+
+// subscribeTaskStream 给一条任务流订阅事件总线:之后 ch 上来的只该是「这条任务、且上报者是它的目标 Agent」的事件
+// (任务流的两个步骤——订阅、挑事件——单独成函数,基准 BenchmarkTaskStreamFanout / BenchmarkTaskStreamDiscard 量的就是这两步)。
+func (r *Relay) subscribeTaskStream(taskID, agentID string) (string, <-chan Event) {
+	_, _ = taskID, agentID // 还没按任务订阅:总线是全量广播,靠 taskStreamWants 在流的那一头挑
+	return r.console.Subscribe(128)
+}
+
+// taskStreamWants 一条任务流要不要推这个事件:只推当前 task 的,且上报者必须是该任务的目标 Agent——
+// 只按 task_id 匹配的话,别人(别的连接)伪造的同 ID 事件会直接终止受害者的流。
+func taskStreamWants(ev Event, taskID, agentID string) bool {
+	var p struct {
+		TaskID string `json:"task_id"`
+	}
+	json.Unmarshal(ev.Payload, &p)
+	return p.TaskID == taskID && ev.AgentID == agentID
 }
 
 // startStream 写出 SSE 响应头(状态码此时已定为 200)。
