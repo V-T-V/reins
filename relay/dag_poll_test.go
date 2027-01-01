@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,44 @@ func TestWaitingForADagStepDoesNotReadWholeTaskRecords(t *testing.T) {
 	_, _ = counting.GetTask(ids[0])
 	if n := counting.gets.Load(); n != 1 {
 		t.Fatalf("读一条任务记录之后应数到 1 次,实际 %d(接缝没通)", n)
+	}
+}
+
+// failingTerminalStore 查终态时报错的存储(别的照旧)。
+type failingTerminalStore struct {
+	TaskStore
+	err error
+}
+
+func (f failingTerminalStore) TerminalTaskStatuses([]string) (map[string]string, error) {
+	return nil, f.err
+}
+
+// TestDAGPollSurfacesAStoreError 查终态时存储报错,这一轮轮询回错(由 DAG 的等待循环回给调用方)——
+// 不能当成「都还没到终态」接着等:修前逐条读时读不出来就被吞掉,一直等到超时才报「等待超时」,原因看不出来。
+func TestDAGPollSurfacesAStoreError(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "dag.db"))
+	if err != nil {
+		t.Fatalf("打开 bbolt: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	boom := errors.New("库被锁了")
+	r := NewRelay(Config{Dev: true}).WithStore(failingTerminalStore{TaskStore: s, err: boom})
+	ids := dagRunningTasks(t, s, 2, 16)
+
+	done, err := r.pollDAGTasks(ids)
+	if !errors.Is(err, boom) || done {
+		t.Fatalf("存储报错应原样回上来,实际 (%t, %v)", done, err)
+	}
+}
+
+// TestDAGPollWithoutAStoreTreatsTheStepAsDone 没开持久化(测试 / 降级模式)时无从查终态,一步投出去就算完——
+// 这是改读法之前就有的口径,改读法时函数整个重写了,钉一下。
+func TestDAGPollWithoutAStoreTreatsTheStepAsDone(t *testing.T) {
+	r := NewRelay(Config{Dev: true})
+	done, err := r.pollDAGTasks([]string{"dag-poll-nostore-1", "dag-poll-nostore-2"})
+	if err != nil || !done {
+		t.Fatalf("没开持久化时应回 (true, nil),实际 (%t, %v)", done, err)
 	}
 }
 

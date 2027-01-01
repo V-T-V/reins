@@ -29,6 +29,10 @@ type TaskStore interface {
 	// 只读这个 Agent 的那几条——此前把全部 pending 读出来再筛自己的,队列 1 万条时每次约 55 毫秒 / 18 MB / 16 万次分配
 	// (2027-01-01 下一轮 P1 第二项)。两个实现(bbolt / 内存)都必须实现——补投挑出来的必须一样。
 	PendingTasksForAgent(agentID string) ([]StoredTask, error)
+	// TerminalTaskStatuses 这几条任务里已经到终态的:任务号 → 终态;没到终态的、没有记录的不在结果里。
+	// 只查状态索引里的三个终态键、一个读事务,不解码任务体——DAG 等终态每 100 毫秒查一遍,整条读的话任务体 1 MiB 的
+	// 10 条任务一次约 78 毫秒(2027-01-01 下一轮 P1 第五项)。两个实现(bbolt / 内存)都必须实现。
+	TerminalTaskStatuses(taskIDs []string) (map[string]string, error)
 	UpdateTaskStatus(taskID, newStatus string) error
 	SaveResult(taskID string, r proto.TaskResult) error
 	GetResult(taskID string) (*proto.TaskResult, error)
@@ -236,10 +240,19 @@ type StoredTask struct {
 // 超过后转 failed 终态，避免 poison task（永远失败）无限重投。
 const MaxTaskAttempts = 5
 
+// terminalStatuses 三种终态(不可再变更)。isTerminal 与 TerminalTaskStatuses(按状态索引探这三个键)共用这一份——
+// 多一种终态只改这里。
+var terminalStatuses = []string{StatusCompleted, StatusFailed, StatusCancelled}
+
 // isTerminal 判断状态是否为终态（不可再变更）。
 // P2-2 修复：终态一旦写入，拒绝后续变更，避免 cancel 与 result 竞态导致状态漂移。
 func isTerminal(status string) bool {
-	return status == StatusCompleted || status == StatusFailed || status == StatusCancelled
+	for _, terminal := range terminalStatuses {
+		if status == terminal {
+			return true
+		}
+	}
+	return false
 }
 
 // validTransition 校验从 from 到 to 的状态转换是否合法。
@@ -782,6 +795,33 @@ func (s *Store) PendingTasksForAgent(agentID string) ([]StoredTask, error) {
 			var t StoredTask
 			if json.Unmarshal(raw, &t) == nil && t.Status == StatusPending && t.Request.AgentID == agentID {
 				out = append(out, t)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// TerminalTaskStatuses 这几条任务里已经到终态的:任务号 → 终态;没到终态的、没有记录的不在结果里。
+// 只查状态索引里的三个终态键,一个读事务里查完,不解码任务体。关闭之后回空(没有一条算到终态)。
+func (s *Store) TerminalTaskStatuses(taskIDs []string) (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(taskIDs))
+	if s.db == nil {
+		return out, nil
+	}
+	err := s.db.View(func(tx *bolt.Tx) error {
+		idx := tx.Bucket([]byte(bucketTasksByStatus))
+		for _, id := range taskIDs {
+			if _, seen := out[id]; seen {
+				continue
+			}
+			for _, status := range terminalStatuses {
+				if idx.Get(statusKey(status, id)) != nil {
+					out[id] = status
+					break
+				}
 			}
 		}
 		return nil

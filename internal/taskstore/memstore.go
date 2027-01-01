@@ -148,6 +148,22 @@ func (s *MemoryStore) PendingTasksForAgent(agentID string) ([]StoredTask, error)
 	return out, nil
 }
 
+// TerminalTaskStatuses 与 Store 同语义:这几条任务里已经到终态的(任务号 → 终态)。
+func (s *MemoryStore) TerminalTaskStatuses(taskIDs []string) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(taskIDs))
+	for _, id := range taskIDs {
+		if _, seen := out[id]; seen {
+			continue
+		}
+		if t, ok := s.tasks[id]; ok && isTerminal(t.Status) {
+			out[id] = t.Status
+		}
+	}
+	return out, nil
+}
+
 func (s *MemoryStore) ListTasks(limit int) ([]StoredTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -353,17 +353,19 @@ func (r *Relay) executeDAGNode(ctx context.Context, td *trackedDAG, sn *dagSubmi
 
 // pollDAGTasks 检查任务终态:全部 completed → (true,nil);
 // 任一 failed/cancelled → (false, 点名错误);否则 (false,nil) 继续等。
+// 只问存储「哪几条到终态了、是什么终态」(TerminalTaskStatuses:查状态索引,不解码任务体)——每 100 毫秒一轮,
+// 整条读记录的话任务体大时可观(2027-01-01 下一轮 P1 第五项;基线见 dag_poll_bench_test.go)。没有记录的任务号不算到终态。
 func (r *Relay) pollDAGTasks(taskIDs []string) (bool, error) {
 	if r.store == nil {
 		return true, nil // 无持久化时无从判定——视为完成(测试/降级模式)
 	}
+	terminal, err := r.store.TerminalTaskStatuses(taskIDs)
+	if err != nil {
+		return false, err
+	}
 	completed := 0
 	for _, id := range taskIDs {
-		t, err := r.store.GetTask(id)
-		if err != nil || t == nil {
-			continue // 尚未可见(写入路径异步),继续等
-		}
-		switch t.Status {
+		switch terminal[id] {
 		case StatusCompleted:
 			completed++
 		case StatusFailed:
