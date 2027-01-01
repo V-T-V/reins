@@ -58,8 +58,8 @@ func TestBothStoresRefreshUpdatedAtTheSameWay(t *testing.T) {
 		putTask(t, s, "u1", StatusDispatched, 1)
 		time.Sleep(5 * time.Millisecond)
 		mark := time.Now().UnixMilli()
-		if err := s.ReapToPending("u1"); err != nil {
-			t.Fatalf("%s: 回收 u1: %v", name, err)
+		if moved, err := s.ReapIfStale("u1", StatusDispatched, mark); err != nil || !moved {
+			t.Fatalf("%s: 回收 u1: moved=%v err=%v", name, moved, err)
 		}
 		if st, _, upd := stateOf(t, s, "u1"); st != StatusPending || upd < mark {
 			t.Errorf("%s: 回收之后应是 pending 且更新时间刷新到现在:状态 %s,更新时间差 %d 毫秒", name, st, mark-upd)

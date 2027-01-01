@@ -56,8 +56,8 @@ func nackScenario(t *testing.T, s TaskStore) {
 			t.Fatalf("投递: %v", err)
 		}
 		if i == 0 {
-			if err := s.ReapToPending("n1"); err != nil {
-				t.Fatalf("reaper 回退: %v", err)
+			if moved, err := s.ReapIfStale("n1", StatusDispatched, farFuture); err != nil || !moved {
+				t.Fatalf("reaper 回退: moved=%v err=%v", moved, err)
 			}
 		}
 	}

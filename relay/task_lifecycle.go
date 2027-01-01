@@ -228,20 +228,31 @@ func (l taskLifecycle) Reject(agentID string, cur *StoredTask) (Transition, erro
 	return tr, nil
 }
 
-// Reap 超时回收:在途任务 → pending,在途 −1。终态不动(防「Agent 已回结果、reaper 又拿旧快照回退」重复执行)。
+// Reap 超时回收:在途任务 → pending,在途 −1。终态不动(防「Agent 已回结果、reaper 又拿旧快照回退」重复执行),带存储的错误。
 //
-// listed 是 reaper 列任务时拿到的快照,到这里可能已经过时:任务被拒收 / 被别的路径回收回 pending 之后,
-// ReapToPending 对它照样「成功」(pending 不是终态,只刷新时间)——在途只按它**当下**的状态减,不看快照。
+// listed 是 reaper 列任务时拿到的快照。只回收「列任务之后没被动过」的:判断与回退在存储的同一个事务里
+// (ReapIfStale:状态还是列出来的那个、更新时间没变)。列完之后被拒收 / 被别的路径回收 / 又投出去 / 已认领的不碰——
+// Changed=false、在途不动;这时 From / To 是它当下的样子(调用方只看 Changed 与 err)。
+//
+// 修前(2027-01-01 下一轮第二批)是两步:先读当前状态(在途按它算),再回退——两步之间任务被拒收的话,回退对排队中的
+// 任务照样「成功」(只刷新时间),在途却按读到的旧状态再减一次;回收之后 reaper 还会补投,把刚被拒收的又投出去、
+// 把被拒收之后刚投出去的拖回排队再投一次。
 func (l taskLifecycle) Reap(listed StoredTask) (Transition, error) {
 	id := listed.Request.TaskID
 	tr := Transition{TaskID: id, AgentID: listed.Request.AgentID}
 	if l.r.store == nil {
 		return tr, nil
 	}
-	tr = snapshot(l.current(id), id, listed.Request.AgentID)
-	if err := l.r.store.ReapToPending(id); err != nil {
+	moved, err := l.r.store.ReapIfStale(id, listed.Status, listed.UpdatedAt)
+	if !moved {
+		if cur := l.current(id); cur != nil {
+			tr = snapshot(cur, id, listed.Request.AgentID) // 没动:转换前后都是它当下的样子(快照可能已经过时)
+		} else {
+			tr = snapshot(&listed, id, listed.Request.AgentID)
+		}
 		return tr, err
 	}
+	tr = snapshot(&listed, id, listed.Request.AgentID)
 	tr.To, tr.Changed = StatusPending, true
 	if inFlightStatus(tr.From) {
 		tr.InFlightDelta = -1

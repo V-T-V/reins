@@ -51,7 +51,7 @@ func cancelPendingScenario(t *testing.T, s TaskStore) {
 	if err := s.CASDispatchToPending("q1"); err == nil {
 		t.Fatal("作废的任务不该还能投递(CASDispatchToPending 应报错)")
 	}
-	if err := s.ReapToPending("q1"); err == nil {
+	if _, err := s.ReapIfStale("q1", StatusCancelled, farFuture); err == nil {
 		t.Fatal("作废的任务不该被 reaper 回退")
 	}
 	if _, err := s.NackToPending("q1"); err == nil {
@@ -79,7 +79,7 @@ func cancelPendingScenario(t *testing.T, s TaskStore) {
 		}
 	}
 
-	// 不存在的任务:报错(与 UpdateTaskStatus / ReapToPending 同)
+	// 不存在的任务:报错(与 UpdateTaskStatus / ReapIfStale 同)
 	if done, err := s.CancelIfPending("nope"); err == nil || done {
 		t.Fatalf("不存在的任务应报错(done=%v err=%v)", done, err)
 	}

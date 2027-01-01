@@ -244,19 +244,24 @@ func (s *MemoryStore) CASDispatchToPending(taskID string) error {
 	return nil
 }
 
-func (s *MemoryStore) ReapToPending(taskID string) error {
+// ReapIfStale 与 Store 同语义:任务还是 expectStatus、更新时间不晚于 notAfter(列任务之后没被动过)才回退 pending、刷新更新时间,
+// 返回 true;列完之后被动过的什么都不改、返回 false;终态与不存在返回 error(2027-01-01 下一轮第二批)。
+func (s *MemoryStore) ReapIfStale(taskID, expectStatus string, notAfter int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.tasks[taskID]
 	if !ok {
-		return fmt.Errorf("任务 %s 不存在", taskID)
+		return false, fmt.Errorf("任务 %s 不存在", taskID)
 	}
 	if isTerminal(t.Status) {
-		return fmt.Errorf("任务 %s 终态 %s,拒绝回退", taskID, t.Status)
+		return false, fmt.Errorf("任务 %s 终态 %s,拒绝回退", taskID, t.Status)
+	}
+	if t.Status != expectStatus || t.UpdatedAt > notAfter {
+		return false, nil
 	}
 	t.Status = StatusPending
 	t.UpdatedAt = time.Now().UnixMilli() // 与 Store 同口径:刷新,下一轮不会立刻又回收(2026-12-30 修:此前不动)
-	return nil
+	return true, nil
 }
 
 // RollbackDispatch 与 Store 同语义:只把还在 dispatched 的退回 pending(次数不退、更新时间刷新),返回 true;

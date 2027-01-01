@@ -200,8 +200,8 @@ func TestAResultThatArrivesAfterTheTaskWasReapedIsStillRecorded(t *testing.T) {
 	waitInFlight(t, r, "lc-late", 2, "两条都下发之后")
 
 	// reaper 回收时的那两步:回退 pending、在途减掉(补投交给 reaper 的重投,这里不触发)
-	if err := s.ReapToPending(reaped.TaskID); err != nil {
-		t.Fatalf("回退 %s: %v", reaped.TaskID, err)
+	if moved, err := s.ReapIfStale(reaped.TaskID, StatusDispatched, reapFarFuture); err != nil || !moved {
+		t.Fatalf("回退 %s: moved=%v err=%v", reaped.TaskID, moved, err)
 	}
 	r.agents.DecInFlight("lc-late")
 	waitInFlight(t, r, "lc-late", 1, "回退之后")

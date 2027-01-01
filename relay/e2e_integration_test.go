@@ -223,7 +223,7 @@ func TestE2EMemoryStoreStateMachine(t *testing.T) {
 	}
 
 	// completed(终态) → pending 应失败
-	err := r.store.ReapToPending("sm-test")
+	_, err := r.store.ReapIfStale("sm-test", StatusCompleted, reapFarFuture)
 	if err == nil {
 		t.Error("终态不应能回退")
 	}
