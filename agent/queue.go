@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"sync"
 	"time"
@@ -56,7 +57,13 @@ func (q *rQueue) len() int {
 	return len(q.results)
 }
 
-// flushTo 把队列中结果尝试发送到 wc。
+// resultWriter 结果帧往哪儿写:flushTo 只用到连接的这一个方法。*wsConn 满足它;用例给一个可控的假连接
+// (写帧卡住 / 按次成败),确定性地排出「写一条的期间队列被别人动了」这类先后。
+type resultWriter interface {
+	writeBytes(ctx context.Context, data []byte) error
+}
+
+// flushTo 把队列中结果尝试发送到 w。
 //
 // P1-4 修复:改为"逐条发送成功才出队"(peek+commit),不再先 drain 再 requeue。
 // 原实现先 drain(取出全部),若 wc 在半开连接上 writeBytes 未立即报错,
@@ -64,7 +71,7 @@ func (q *rQueue) len() int {
 //
 // P2 修复:整个 flush 用 flushMu 串行化,防止 sendResult 和 connectAndServe
 // 并发调用时两者 peek 到同一 head 重复发送(SSE 收到重复 result)。
-func (q *rQueue) flushTo(wc *wsConn) {
+func (q *rQueue) flushTo(w resultWriter) {
 	q.flushMu.Lock()
 	defer q.flushMu.Unlock()
 	for {
@@ -79,7 +86,7 @@ func (q *rQueue) flushTo(wc *wsConn) {
 			q.popHead() // 序列化失败的无可救药,丢弃
 			continue
 		}
-		writeErr := wc.writeBytes(ctx, data)
+		writeErr := w.writeBytes(ctx, data)
 		cancel()
 		if writeErr != nil {
 			// 发送失败:留在队列,停止本次 flush(连接可能已断);累计到上限才丢掉队首
