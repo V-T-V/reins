@@ -84,6 +84,7 @@ func (h taskResultHandler) OnProgress(agentID string, env *proto.Envelope) {
 		r.console.Broadcast(Event{
 			Kind:    proto.TypeTaskProgress,
 			AgentID: agentID,
+			TaskID:  p.TaskID, // 按任务订阅的(单任务实时流)照它投递,订阅者不必再解码载荷
 			Payload: env.Payload,
 			TS:      time.Now().UnixMilli(),
 		})

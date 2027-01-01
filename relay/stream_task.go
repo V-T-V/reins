@@ -10,7 +10,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -216,9 +215,8 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 			if !ok {
 				return
 			}
-			if !taskStreamWants(ev, task.TaskID, task.AgentID) {
-				continue
-			}
+			// 能到这里的都是「这条任务、且上报者是它的目标 Agent」的事件:总线按订阅条件投的(见 subscribeTaskStream),
+			// 别的任务的进度、别人冒充这条任务号回的,不进这条 channel。
 			// 推送
 			writeSSE(w, flusher, ev.Kind, map[string]any{
 				"agent_id": ev.AgentID,
@@ -234,21 +232,18 @@ func (r *Relay) handleStreamTask(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// subscribeTaskStream 给一条任务流订阅事件总线:之后 ch 上来的只该是「这条任务、且上报者是它的目标 Agent」的事件
-// (任务流的两个步骤——订阅、挑事件——单独成函数,基准 BenchmarkTaskStreamFanout / BenchmarkTaskStreamDiscard 量的就是这两步)。
+// subscribeTaskStream 给一条任务流订阅事件总线:总线只把「这条任务、且上报者是它的目标 Agent」的事件投进来
+// (2027-01-01 下一轮 P1 第三项;此前全量订阅,每来一个事件这条流都要解码一次载荷才知道不是自己的——
+// 基准见 stream_fanout_bench_test.go)。
 func (r *Relay) subscribeTaskStream(taskID, agentID string) (string, <-chan Event) {
-	_, _ = taskID, agentID // 还没按任务订阅:总线是全量广播,靠 taskStreamWants 在流的那一头挑
-	return r.console.Subscribe(128)
+	return r.console.SubscribeWhere(128, func(ev Event) bool { return taskStreamWants(ev, taskID, agentID) })
 }
 
-// taskStreamWants 一条任务流要不要推这个事件:只推当前 task 的,且上报者必须是该任务的目标 Agent——
+// taskStreamWants 一条任务流的事件判据:是当前 task 的,且上报者是它的目标 Agent——
 // 只按 task_id 匹配的话,别人(别的连接)伪造的同 ID 事件会直接终止受害者的流。
+// 任务号取事件信封上的(广播那两头从回流帧上抄的),不解码载荷。
 func taskStreamWants(ev Event, taskID, agentID string) bool {
-	var p struct {
-		TaskID string `json:"task_id"`
-	}
-	json.Unmarshal(ev.Payload, &p)
-	return p.TaskID == taskID && ev.AgentID == agentID
+	return ev.TaskID == taskID && ev.AgentID == agentID
 }
 
 // startStream 写出 SSE 响应头(状态码此时已定为 200)。

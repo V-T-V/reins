@@ -99,6 +99,7 @@ func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
 		r.console.Broadcast(Event{
 			Kind:    proto.TypeTaskResult,
 			AgentID: agentID,
+			TaskID:  res.TaskID, // 按任务订阅的(单任务实时流)照它投递,订阅者不必再解码载荷
 			Payload: env.Payload,
 			TS:      time.Now().UnixMilli(),
 		})

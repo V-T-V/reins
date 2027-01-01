@@ -416,6 +416,7 @@ func (w *wsConn) close(code websocket.StatusCode, reason string) {
 type Event struct {
 	Kind    string          // agent_online / agent_offline / task_result / task_progress
 	AgentID string          // 相关 Agent
+	TaskID  string          // 相关任务(只有任务事件带;按任务订阅的照它投递——2027-01-01 下一轮 P1 第三项)
 	Payload json.RawMessage // 原始载荷
 	TS      int64
 }
@@ -425,24 +426,48 @@ type Event struct {
 // D7：慢消费者丢弃计数（atomic），通过 Dropped() 暴露，metrics 反映。
 type EventBus struct {
 	mu          sync.RWMutex
-	subscribers map[string]chan Event // subID → channel
-	dropped     int64                 // 累计丢弃事件数
+	subscribers map[string]chan Event     // 全量订阅 subID → channel
+	matched     map[string]*busSubscriber // 按条件订阅 subID → 订阅
+	dropped     int64                     // 累计丢弃事件数
+}
+
+// busSubscriber 一个按条件订阅:事件 channel,和「哪些事件要投给它」(match 不为 nil)。
+// 单独放一张表、不并进 subscribers:全量订阅的广播路径一个字节都不多花(通道还是直接存在 map 里),
+// 判条件的成本只落在用了条件的那几个订阅上。
+type busSubscriber struct {
+	ch    chan Event
+	match func(Event) bool
 }
 
 func NewEventBus() *EventBus {
-	return &EventBus{subscribers: make(map[string]chan Event)}
+	return &EventBus{
+		subscribers: make(map[string]chan Event),
+		matched:     make(map[string]*busSubscriber),
+	}
 }
 
 // Dropped 返回累计丢弃的事件数。
 func (b *EventBus) Dropped() int64 { return atomic.LoadInt64(&b.dropped) }
 
-// Subscribe 创建一个订阅，返回 subID 与只读 channel。
+// Subscribe 创建一个订阅，返回 subID 与只读 channel。所有事件都投给它。
 // buf 为 channel 缓冲大小；满则广播时丢弃该订阅的事件（避免慢消费者阻塞全局）。
 func (b *EventBus) Subscribe(buf int) (string, <-chan Event) {
+	return b.SubscribeWhere(buf, nil)
+}
+
+// SubscribeWhere 按条件订阅:只投递 match 回 true 的事件。match 在广播的那一头判——不要的事件不进 channel、
+// 不占订阅者那头的功夫(全量订阅的话,订阅者得自己把每个事件看一遍再丢掉:单任务实时流此前就是这样,
+// 每来一个事件解码一次载荷,见 stream_fanout_bench_test.go)。match 为 nil 等同 Subscribe。
+// buf 与丢弃口径同 Subscribe:满则广播时丢弃该订阅的事件(不投给它的不算丢)。
+func (b *EventBus) SubscribeWhere(buf int, match func(Event) bool) (string, <-chan Event) {
 	ch := make(chan Event, buf)
 	id := uuid.NewString()
 	b.mu.Lock()
-	b.subscribers[id] = ch
+	if match == nil {
+		b.subscribers[id] = ch
+	} else {
+		b.matched[id] = &busSubscriber{ch: ch, match: match}
+	}
 	b.mu.Unlock()
 	return id, ch
 }
@@ -452,6 +477,10 @@ func (b *EventBus) Unsubscribe(id string) {
 	if ch, ok := b.subscribers[id]; ok {
 		delete(b.subscribers, id)
 		close(ch)
+	}
+	if sub, ok := b.matched[id]; ok {
+		delete(b.matched, id)
+		close(sub.ch)
 	}
 	b.mu.Unlock()
 }
@@ -486,12 +515,25 @@ func (b *EventBus) SubscribeWithFilter(bufSize int, filter map[string]bool) (str
 }
 
 // Broadcast 向所有订阅者非阻塞投递。慢消费者丢事件并计数(D7)。
+// 按条件订阅的只收它要的:条件在第二遍里判(读锁内),不投给它的不算丢。两遍各写各的 select、不抽函数——
+// 这条路径每个事件都走,全量订阅的那一遍与加条件订阅之前逐字相同。
 func (b *EventBus) Broadcast(ev Event) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for _, ch := range b.subscribers {
 		select {
 		case ch <- ev:
+		default:
+			atomic.AddInt64(&b.dropped, 1)
+			logDropThrottled(ev.Kind)
+		}
+	}
+	for _, sub := range b.matched {
+		if !sub.match(ev) {
+			continue
+		}
+		select {
+		case sub.ch <- ev:
 		default:
 			atomic.AddInt64(&b.dropped, 1)
 			logDropThrottled(ev.Kind)
