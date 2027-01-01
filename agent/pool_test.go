@@ -140,8 +140,15 @@ func TestFlushToCommitOnSuccess(t *testing.T) {
 	if q.len() != 1 {
 		t.Fatal("写失败后结果应留着")
 	}
-	// 写成功:出队
-	q.flushTo(newScriptedWriter(func(string) error { return nil }))
+	// 写成功:出队。假连接写够 20 帧就报错——写成功却没出队(同一条被反复写)时 flush 停得下来,下面的断言报得出来
+	var written int
+	q.flushTo(newScriptedWriter(func(string) error {
+		written++
+		if written > 20 {
+			return errors.New("测试:写够 20 帧还没发完")
+		}
+		return nil
+	}))
 	if q.len() != 0 {
 		t.Fatal("写成功后应清空")
 	}

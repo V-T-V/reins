@@ -138,6 +138,22 @@ func TestQueueKeepsFIFOOrder(t *testing.T) {
 	}
 }
 
+// flushBounded 往能写通的连接上 flush:5 秒还没返回就让用例失败。写成功的结果没出队时 flushTo 会把同一条
+// 反复写下去不返回——要当场报出来,而不是等整个包的超时。
+func flushBounded(t *testing.T, q *rQueue, w resultWriter) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		q.flushTo(w)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flushTo 5 秒还没返回:写成功的结果没有出队,同一条被反复写")
+	}
+}
+
 // TestQueueFlushToDrainsOnSuccess flushTo 在 WS 可用时逐条发送成功后出队。
 func TestQueueFlushToDrainsOnSuccess(t *testing.T) {
 	var received int64
@@ -163,7 +179,7 @@ func TestQueueFlushToDrainsOnSuccess(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		q.enqueue(mkEnv("flush-" + strconv.Itoa(i)))
 	}
-	q.flushTo(wc)
+	flushBounded(t, q, wc)
 
 	// 等服务器收到全部
 	deadline := time.Now().Add(2 * time.Second)
@@ -229,7 +245,7 @@ func TestQueueGivesUpOnTheHeadAfterTenFailedAttempts(t *testing.T) {
 
 	// 连接恢复后,后面的照常按序送到
 	live, got := liveConn(t)
-	q.flushTo(live)
+	flushBounded(t, q, live)
 	for _, want := range []string{"next", "last"} {
 		select {
 		case id := <-got:
