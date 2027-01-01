@@ -33,8 +33,9 @@ import (
 // 其余都算「写任务记录」——接口里加了新方法又没归到这里,就按写处理(只有生命周期模块能调)。
 // TaskOwner 读任务的归属 Agent:不解码任务体,查归属索引;加索引之前写下的记录第一次查到时它会补一条索引,
 // 但从不写任务记录(2027-01-01 下一轮 P1 第一项;加进来之前这条守卫按写处理、报红——守卫在按设计工作)。
+// PendingTasksForAgent 读某个 Agent 名下排队中的任务(走「排队中」的按 Agent 索引;下一轮 P1 第二项),同样只读。
 var taskStoreReadOnly = map[string]bool{
-	"GetTask": true, "GetResult": true, "ListTasksByStatus": true, "ListTasks": true, "ListTasksQuery": true, "TaskOwner": true,
+	"GetTask": true, "GetResult": true, "ListTasksByStatus": true, "ListTasks": true, "ListTasksQuery": true, "TaskOwner": true, "PendingTasksForAgent": true,
 	"AgentTenant": true, "BindAgentTenant": true, "UnbindAgentTenant": true, "ListAgentTenants": true, "Close": true,
 }
 

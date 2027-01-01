@@ -150,8 +150,9 @@ func (r *Relay) handleHealthz(w http.ResponseWriter, req *http.Request) {
 	status["xfer_failures"] = snap["xfer_upload_failures"].(int64) + snap["xfer_download_failures"].(int64)
 	httpStatus := http.StatusOK
 	if r.store != nil {
-		// 探测 store：能否查询（不实际读数据）
-		if _, err := r.store.ListTasksByStatus(StatusPending); err != nil {
+		// 探测 store:能否查询。只取 1 条——此前调 ListTasksByStatus(pending),注释写着「不实际读数据」,实际把全部
+		// 排队中的任务读出来解码了一遍(队列 1 万条时每次健康检查约 55 毫秒;2027-01-01 下一轮 P1 第二项顺手改掉)。
+		if _, err := r.store.ListTasksQuery(TaskQuery{Statuses: []string{StatusPending}, Limit: 1}); err != nil {
 			status["store"] = "error: " + err.Error()
 			httpStatus = http.StatusServiceUnavailable
 		} else {

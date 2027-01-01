@@ -84,9 +84,7 @@ func (s *Store) RecordResult(taskID string, r proto.TaskResult, status string) (
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(oldStatus, taskID))
-		if err := idxBucket.Put(statusKey(status, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, oldStatus, status); err != nil {
 			return err
 		}
 		if err := bucket.Put([]byte(taskID), saved); err != nil {
@@ -138,9 +136,7 @@ func (s *Store) FailPending(taskID string, r proto.TaskResult) (ResultCommit, er
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(StatusPending, taskID))
-		if err := idxBucket.Put(statusKey(StatusFailed, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, StatusPending, StatusFailed); err != nil {
 			return err
 		}
 		if err := bucket.Put([]byte(taskID), saved); err != nil {
@@ -187,9 +183,7 @@ func (s *Store) CancelTask(taskID string) (string, bool, error) {
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(prev, taskID))
-		if err := idxBucket.Put(statusKey(StatusCancelled, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, prev, StatusCancelled); err != nil {
 			return err
 		}
 		return bucket.Put([]byte(taskID), data)
@@ -238,9 +232,7 @@ func (s *Store) MarkAcknowledged(taskID string) (string, bool, error) {
 		if err != nil {
 			return err
 		}
-		idxBucket := tx.Bucket([]byte(bucketTasksByStatus))
-		idxBucket.Delete(statusKey(prev, taskID))
-		if err := idxBucket.Put(statusKey(StatusAcknowledged, taskID), []byte{}); err != nil {
+		if err := moveTaskStatus(tx, taskID, current.Request.AgentID, prev, StatusAcknowledged); err != nil {
 			return err
 		}
 		return bucket.Put([]byte(taskID), data)

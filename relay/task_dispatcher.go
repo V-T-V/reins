@@ -44,22 +44,17 @@ func inFlightStatus(status string) bool {
 	return status == StatusDispatched || status == StatusAcknowledged
 }
 
-// pendingTasksFor 某 Agent 名下 pending 的任务。
+// pendingTasksFor 某 Agent 名下 pending 的任务:存储按「排队中」的按 Agent 索引只读这个 Agent 的那几条
+// (2027-01-01 下一轮 P1 第二项;此前把全部 pending 读出来再筛自己的,队列 1 万条时每次约 55 毫秒)。
 func (d taskDispatcher) pendingTasksFor(agentID string) []StoredTask {
 	r := d.r
 	if r.store == nil {
 		return nil
 	}
-	pending, err := r.store.ListTasksByStatus(StatusPending)
+	mine, err := r.store.PendingTasksForAgent(agentID)
 	if err != nil {
-		log.Printf("[task] 查询 pending 任务失败: %v", err)
+		log.Printf("[task] 查询 %s 的 pending 任务失败: %v", agentID, err)
 		return nil
-	}
-	var mine []StoredTask
-	for _, t := range pending {
-		if t.Request.AgentID == agentID {
-			mine = append(mine, t)
-		}
 	}
 	return mine
 }

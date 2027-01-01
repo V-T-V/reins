@@ -11,18 +11,20 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
-// countingStore 只数「翻排队清单」的次数,别的原样交给背后的存储。
+// countingStore 只数「给 Agent 挑排队任务」(补投挑任务)的次数,别的原样交给背后的存储。
+// 挑任务走 PendingTasksForAgent(2027-01-01 下一轮 P1 第二项;此前走 ListTasksByStatus(pending)——接缝跟着挪,
+// 不挪的话数不到补投,「不该翻清单」的断言空转成恒真)。
 type countingStore struct {
 	TaskStore
 	mu    sync.Mutex
 	scans int
 }
 
-func (c *countingStore) ListTasksByStatus(statuses ...string) ([]StoredTask, error) {
+func (c *countingStore) PendingTasksForAgent(agentID string) ([]StoredTask, error) {
 	c.mu.Lock()
 	c.scans++
 	c.mu.Unlock()
-	return c.TaskStore.ListTasksByStatus(statuses...)
+	return c.TaskStore.PendingTasksForAgent(agentID)
 }
 
 func (c *countingStore) scanCount() int {
@@ -111,4 +113,7 @@ func TestAResultForAnAgentThatWasNeverRefusedDoesNotScanTheQueue(t *testing.T) {
 	if got := cs.scanCount() - before; got != 0 {
 		t.Errorf("没被拒的 Agent 结束任务不该翻排队清单,翻了 %d 次", got)
 	}
+	// 对照:补投自己来挑的时候数得到——接缝是通的(挑任务换了调用之后,接缝没跟上的话上面那句是恒真的)
+	r.dispatcher().Pump("rc-calm")
+	waitBacklog(t, "补投挑任务没有被数到(接缝没通)", 3*time.Second, func() bool { return cs.scanCount()-before >= 1 })
 }

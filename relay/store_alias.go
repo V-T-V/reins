@@ -12,6 +12,7 @@ import (
 // 类型 alias。
 type (
 	TaskStore   = taskstore.TaskStore
+	TaskQuery   = taskstore.TaskQuery
 	StoredTask  = taskstore.StoredTask
 	Store       = taskstore.Store
 	MemoryStore = taskstore.MemoryStore
