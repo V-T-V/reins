@@ -419,6 +419,16 @@ type Event struct {
 	TaskID  string          // 相关任务(只有任务事件带;按任务订阅的照它投递——2027-01-01 下一轮 P1 第三项)
 	Payload json.RawMessage // 原始载荷
 	TS      int64
+
+	// frame 广播时附上的 SSE 帧缓存(有全量订阅者〔控制台连接〕才建,否则为 nil)——2027-01-02 下一轮第三批。
+	frame *eventFrame
+}
+
+// eventFrame 一条事件推给控制台的 SSE 帧:渲染一次、几条连接共用。Event 按值在通道里传,各份拷贝指向同一个缓存;
+// 谁先用谁渲染,其余的等它那一份(见 consoleEventFrame)。
+type eventFrame struct {
+	once sync.Once
+	b    []byte
 }
 
 // EventBus 订阅/广播模型。
@@ -485,41 +495,17 @@ func (b *EventBus) Unsubscribe(id string) {
 	b.mu.Unlock()
 }
 
-// SubscribeWithFilter 订阅指定类型的事件(D3:事件过滤,减少无关推送)。
-// 只投递 filter 中包含的事件类型。filter=nil 表示全量订阅(兼容旧接口)。
-func (b *EventBus) SubscribeWithFilter(bufSize int, filter map[string]bool) (string, <-chan Event) {
-	if bufSize <= 0 {
-		bufSize = 64
-	}
-	id := uuid.NewString()
-	// 用包装 channel 做过滤
-	rawCh := make(chan Event, bufSize)
-	filteredCh := make(chan Event, bufSize)
-	b.mu.Lock()
-	b.subscribers[id] = rawCh
-	b.mu.Unlock()
-	// 单 goroutine 做过滤(避免 Broadcast 中遍历 filter)
-	go func() {
-		for ev := range rawCh {
-			if filter == nil || filter[ev.Kind] {
-				select {
-				case filteredCh <- ev:
-				default:
-					atomic.AddInt64(&b.dropped, 1)
-				}
-			}
-		}
-		close(filteredCh)
-	}()
-	return id, filteredCh
-}
-
 // Broadcast 向所有订阅者非阻塞投递。慢消费者丢事件并计数(D7)。
 // 按条件订阅的只收它要的:条件在第二遍里判(读锁内),不投给它的不算丢。两遍各写各的 select、不抽函数——
 // 这条路径每个事件都走,全量订阅的那一遍与加条件订阅之前逐字相同。
+// 有全量订阅者(控制台连接)时给事件附一个帧缓存:同一条事件推给几条连接,SSE 帧只渲染一次(连接写的时候现取)。
+// 只开着按任务 / 按类型订阅的流时不附——它们不走这份帧,广播照旧一个字节都不分配。
 func (b *EventBus) Broadcast(ev Event) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	if len(b.subscribers) > 0 {
+		ev.frame = &eventFrame{}
+	}
 	for _, ch := range b.subscribers {
 		select {
 		case ch <- ev:

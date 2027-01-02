@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -258,20 +259,9 @@ func (r *Relay) handleSSE(w http.ResponseWriter, req *http.Request) {
 	rc := http.NewResponseController(w)
 	defer rc.SetWriteDeadline(time.Time{}) // 清除 deadline
 
-	// P1 集成 SubscribeWithFilter:支持 ?events= 过滤,减少无关事件推送
-	// 用法: GET /api/events?events=task_result,agent_online
+	// ?events=task_result,agent_online:只收列出的类型——建订阅的入口抽成 consoleSubscription(测试走同一条路)
 	eventsParam := req.URL.Query().Get("events")
-	var subID string
-	var ch <-chan Event
-	if eventsParam != "" {
-		filter := make(map[string]bool)
-		for _, e := range strings.Split(eventsParam, ",") {
-			filter[strings.TrimSpace(e)] = true
-		}
-		subID, ch = r.console.SubscribeWithFilter(64, filter)
-	} else {
-		subID, ch = r.console.Subscribe(64)
-	}
+	subID, ch := r.consoleSubscription(eventsParam)
 	defer r.console.Unsubscribe(subID)
 	log.Printf("[sse] 控制台订阅 %s 建立连接 (filter=%s)", subID, eventsParam)
 
@@ -306,30 +296,73 @@ func (r *Relay) handleSSE(w http.ResponseWriter, req *http.Request) {
 					continue
 				}
 			}
+			// 帧的字节:总线带下来缓存的那份几条连接共用(只渲染一次),没有缓存的现渲染(consoleEventFrame)。
+			// 渲染不出帧(载荷不是合法 JSON)的这一条跳过:不算写失败,连接不断。
+			frame := consoleEventFrame(ev)
+			if len(frame) == 0 {
+				continue
+			}
 			// P1-C4:每次写前重置 deadline(空闲超时,而非连接绝对超时)
 			rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if writeSSEErr(w, flusher, ev.Kind, map[string]any{
-				"agent_id": ev.AgentID,
-				"data":     ev.Payload,
-				"ts":       ev.TS,
-			}) {
-				return // 写失败,退出
+			if _, err := w.Write(frame); err != nil {
+				return // 写失败(客户端断开)
 			}
 			flusher.Flush()
 		}
 	}
 }
 
-// writeSSEErr 写 SSE 事件并返回是否出错(用于决定是否退出循环)。
-func writeSSEErr(w http.ResponseWriter, _ http.Flusher, event string, data any) bool {
-	payload, err := json.Marshal(data)
-	if err != nil {
-		return false // marshal 失败不算写失败
+// consoleSubscription 给一条控制台连接建订阅:?events= 列了类型就只收那几种,没列就全收。
+// 条件在总线那一头判(SubscribeWhere):没订的类型不进这条连接的通道,也不记进 dropped。
+func (r *Relay) consoleSubscription(eventsParam string) (string, <-chan Event) {
+	if eventsParam == "" {
+		return r.console.Subscribe(consoleEventBuffer)
 	}
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, payload); err != nil {
-		return true // 写失败(客户端断开)
+	filter := make(map[string]bool)
+	for _, e := range strings.Split(eventsParam, ",") {
+		if kind := strings.TrimSpace(e); kind != "" {
+			filter[kind] = true
+		}
 	}
-	return false
+	return r.console.SubscribeWhere(consoleEventBuffer, func(ev Event) bool { return filter[ev.Kind] })
+}
+
+// consoleEventBuffer 一条控制台连接的事件通道能积压几条;满了(客户端读得慢)再来的事件丢弃并计数。
+const consoleEventBuffer = 64
+
+// consoleEventFrame 一条控制台事件的 SSE 帧。总线广播下来的事件带一个缓存(Event.frame):同一条事件推给几条连接,
+// 帧只渲染一次——第一个用到的连接渲染,其余的等它那一份;不是从总线下来的事件(测试里直接调)没有缓存,现渲染。
+// 载荷不是合法 JSON 时返回 nil。
+func consoleEventFrame(ev Event) []byte {
+	if ev.frame == nil {
+		return renderConsoleEvent(ev)
+	}
+	ev.frame.once.Do(func() { ev.frame.b = renderConsoleEvent(ev) })
+	return ev.frame.b
+}
+
+// consoleEventEnvelope SSE 帧 data 行的信封:agent_id / data / ts。字段顺序就是输出顺序
+// (与此前按 map 编码、键排好序之后的顺序相同)。
+type consoleEventEnvelope struct {
+	AgentID string          `json:"agent_id"`
+	Data    json.RawMessage `json:"data"`
+	TS      int64           `json:"ts"`
+}
+
+// renderConsoleEvent 把一条事件渲染成一帧 SSE:event 行 + data 行(信封:agent_id / data / ts)+ 空行。
+// 字节与此前每条连接各写一遍的相同(event: <Kind>\ndata: <JSON>\n\n)。
+// 整帧装在一个缓冲里:前缀写进去,编码器把信封直接写进同一个缓冲(载荷不再多拷一份),末尾补空行。
+func renderConsoleEvent(ev Event) []byte {
+	buf := bytes.NewBuffer(make([]byte, 0, len("event: \ndata: \n\n")+len(ev.Kind)+len(ev.Payload)+64))
+	buf.WriteString("event: ")
+	buf.WriteString(ev.Kind)
+	buf.WriteString("\ndata: ")
+	if err := json.NewEncoder(buf).Encode(consoleEventEnvelope{AgentID: ev.AgentID, Data: ev.Payload, TS: ev.TS}); err != nil {
+		return nil
+	}
+	// 编码器在 JSON 后面补了一个换行,正好是 data 行的行尾;再补一个空行,这一帧才算完
+	buf.WriteByte('\n')
+	return buf.Bytes()
 }
 
 // --- HTTP 辅助 ---

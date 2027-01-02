@@ -97,15 +97,15 @@ func TestEventBusSlowConsumerDroppedCounted(t *testing.T) {
 	<-ch
 }
 
-// TestEventBusFilterOnlyMatchingKinds 验证 SubscribeWithFilter 只投递匹配类型。
-func TestEventBusFilterOnlyMatchingKinds(t *testing.T) {
-	bus := NewEventBus()
-	filter := map[string]bool{proto.TypeAgentOnline: true, proto.TypeTaskResult: true}
-	_, ch := bus.SubscribeWithFilter(16, filter)
+// TestConsoleSubscriptionOnlyMatchingKinds 验证 ?events= 列了类型的订阅只投递那几种(类型之间、两侧的空白不碍事)。
+func TestConsoleSubscriptionOnlyMatchingKinds(t *testing.T) {
+	r := NewRelay(Config{Dev: true, Addr: ":0"})
+	_, ch := r.consoleSubscription(" agent_online, task_result ")
+	bus := r.console
 
 	// 投递混合类型
 	bus.Broadcast(Event{Kind: proto.TypeAgentOnline, AgentID: "a1"})
-	bus.Broadcast(Event{Kind: proto.TypeShellOutput, AgentID: "a1"}) // 应被过滤
+	bus.Broadcast(Event{Kind: proto.TypeShellOutput, AgentID: "a1"}) // 没订的类型,不该投
 	bus.Broadcast(Event{Kind: proto.TypeTaskResult, AgentID: "a1"})
 
 	got := map[string]bool{}
