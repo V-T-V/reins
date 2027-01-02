@@ -14,23 +14,23 @@ import (
 // 持久化未启用时无从校验(单信任域模式),放行;启用时未知任务一律视为不属于——
 // 所有投递路径都先落盘再投递,不存在"没记录却合法在跑"的任务。
 func (h taskResultHandler) owns(agentID, taskID string) bool {
-	if h.r.store == nil {
+	if h.r.taskStore() == nil {
 		return true
 	}
 	if agentID == "" || taskID == "" {
 		return false
 	}
-	owner, ok, err := h.r.store.TaskOwner(taskID)
+	owner, ok, err := h.r.taskStore().TaskOwner(taskID)
 	return err == nil && ok && owner == agentID
 }
 
 // owned 同 owns,但把校验时读到的记录交给调用方——生命周期模块接着要用它(任务记录里带着
 // 整段脚本,bbolt 这头每读一次就是一次整条 JSON 解码)。不属于本连接的 Agent、或没开持久化(没有记录)时返回 nil。
 func (h taskResultHandler) owned(agentID, taskID string) *StoredTask {
-	if h.r.store == nil || agentID == "" || taskID == "" {
+	if h.r.taskStore() == nil || agentID == "" || taskID == "" {
 		return nil
 	}
-	t, err := h.r.store.GetTask(taskID)
+	t, err := h.r.taskStore().GetTask(taskID)
 	if err != nil || t == nil || t.Request.AgentID != agentID {
 		return nil
 	}
@@ -41,14 +41,14 @@ func (h taskResultHandler) owned(agentID, taskID string) *StoredTask {
 // 审计记到**受害任务**的租户名下:该租户要能在自己的审计视图里看到这次企图。
 func (h taskResultHandler) rejectForeign(agentID, kind, taskID string) {
 	log.Printf("[tenant] 丢弃回流帧 %s:task=%s 不属于 agent %s", kind, taskID, agentID)
-	if h.r.audit == nil {
+	if h.r.auditLog() == nil {
 		return
 	}
 	victimTenant := ""
-	if h.r.store != nil {
-		if t, _ := h.r.store.GetTask(taskID); t != nil {
+	if h.r.taskStore() != nil {
+		if t, _ := h.r.taskStore().GetTask(taskID); t != nil {
 			victimTenant = t.Tenant
 		}
 	}
-	h.r.audit.Log(AuditEntry{Event: "task_frame_rejected", AgentID: agentID, TaskID: taskID, Detail: kind, Tenant: victimTenant})
+	h.r.auditLog().Log(AuditEntry{Event: "task_frame_rejected", AgentID: agentID, TaskID: taskID, Detail: kind, Tenant: victimTenant})
 }

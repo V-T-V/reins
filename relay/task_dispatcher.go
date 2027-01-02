@@ -9,10 +9,25 @@ package main
 import (
 	"errors"
 	"log"
+
+	"github.com/V-T-V/reins/proto"
 )
 
-// taskDispatcher Relay 上的投递模块。值类型、零值可用:测试里有直接拿字面量构造的 Relay。
-type taskDispatcher struct{ r *Relay }
+// dispatchHost 投递模块(各条路径的编排 + 投递原语 Deliver)对 Relay 的依赖——只列它真用到的。
+// 此前模块里是整个 *Relay,用没用到靠自觉;收窄成接口之后伸手法是编译期就拦住的(2027-01-01 下一轮 P2)。
+// 存储每次经 taskStore() 现取:WithStore 可能在 NewRelay 之后才调,不缓存。
+type dispatchHost interface {
+	taskStore() TaskStore
+	agentRegistry() *Registry
+	backlogTable() *backlogTable
+	auditLog() *AuditLog
+	lifecycle() taskLifecycle
+	applyInFlight(tr Transition)
+	failOversizedTask(task proto.TaskRequest, size int) (Transition, error)
+}
+
+// taskDispatcher 投递模块。值类型、零值可用:测试里有直接拿字面量构造的 Relay。
+type taskDispatcher struct{ r dispatchHost }
 
 // dispatcher 每次按 Relay 当下的存储算,不缓存(WithStore 可能在 NewRelay 之后才调)。
 func (r *Relay) dispatcher() taskDispatcher { return taskDispatcher{r} }
@@ -22,10 +37,10 @@ func (r *Relay) dispatcher() taskDispatcher { return taskDispatcher{r} }
 // 见 task_backlog.go。
 func (d taskDispatcher) OnConnect(agentID string) {
 	r := d.r
-	if r.store == nil {
+	if r.taskStore() == nil {
 		return
 	}
-	conn := r.agents.Conn(agentID)
+	conn := r.agentRegistry().Conn(agentID)
 	if conn == nil {
 		return
 	}
@@ -48,10 +63,10 @@ func inFlightStatus(status string) bool {
 // (2027-01-01 下一轮 P1 第二项;此前把全部 pending 读出来再筛自己的,队列 1 万条时每次约 55 毫秒)。
 func (d taskDispatcher) pendingTasksFor(agentID string) []StoredTask {
 	r := d.r
-	if r.store == nil {
+	if r.taskStore() == nil {
 		return nil
 	}
-	mine, err := r.store.PendingTasksForAgent(agentID)
+	mine, err := r.taskStore().PendingTasksForAgent(agentID)
 	if err != nil {
 		log.Printf("[task] 查询 %s 的 pending 任务失败: %v", agentID, err)
 		return nil
@@ -75,10 +90,10 @@ func taskPassesGate(t StoredTask, conn *wsConn) bool {
 // 并发安全:Deliver 里的 CAS 只放一个调用方投同一条任务。
 func (d taskDispatcher) Pump(agentID string) {
 	r := d.r
-	if r.store == nil {
+	if r.taskStore() == nil {
 		return
 	}
-	conn := r.agents.Conn(agentID)
+	conn := r.agentRegistry().Conn(agentID)
 	if conn == nil {
 		return // 离线:等它重连时 OnConnect
 	}
@@ -90,58 +105,58 @@ func (d taskDispatcher) Pump(agentID string) {
 		mine = append(mine, t)
 	}
 	if len(mine) == 0 {
-		r.backlog.settle(agentID)
+		r.backlogTable().settle(agentID)
 		return
 	}
 	for _, t := range mine {
-		if !r.backlog.take(agentID) {
+		if !r.backlogTable().take(agentID) {
 			return
 		}
 		delivered, err := d.Deliver(conn, t.Request)
 		if err == nil {
 			if !delivered {
-				r.backlog.giveBack(agentID)
+				r.backlogTable().giveBack(agentID)
 			}
 			continue
 		}
 		if errors.Is(err, errTaskNotWritten) {
 			log.Printf("[task] 补投 task=%s 没写出去,先停: %v", t.Request.TaskID, err)
-			r.backlog.poolFull(agentID, func() { d.Probe(agentID) })
+			r.backlogTable().poolFull(agentID, func() { d.Probe(agentID) })
 			return
 		}
-		r.backlog.giveBack(agentID)
+		r.backlogTable().giveBack(agentID)
 	}
 }
 
 // PumpIfRefused 只有被拒状态的 Agent 才需要别人替它补投(平时任务在提交路径上直接下发)。
 func (d taskDispatcher) PumpIfRefused(agentID string) {
-	if d.r.backlog.isRefused(agentID) {
+	if d.r.backlogTable().isRefused(agentID) {
 		d.Pump(agentID)
 	}
 }
 
 // Probe 探测到点了:按一个凭据补投。
 func (d taskDispatcher) Probe(agentID string) {
-	d.r.backlog.probe(agentID)
+	d.r.backlogTable().probe(agentID)
 	d.Pump(agentID)
 }
 
 // Refused Agent 刚说了池满(task_nack 回帧处理完之后):进入被拒状态、过一阵探测,再看一眼有没有能补投的。
 func (d taskDispatcher) Refused(agentID string) {
-	d.r.backlog.poolFull(agentID, func() { d.Probe(agentID) })
+	d.r.backlogTable().poolFull(agentID, func() { d.Probe(agentID) })
 	d.Pump(agentID)
 }
 
 // SlotFreed Agent 结束了一个任务(结果 / 取消):空出来的位置留给被拒的任务。
 func (d taskDispatcher) SlotFreed(agentID string) {
-	d.r.backlog.slotFreed(agentID)
+	d.r.backlogTable().slotFreed(agentID)
 	d.PumpIfRefused(agentID)
 }
 
 // Redispatch reaper 刚把一条任务回退成 pending:目标 Agent 在线就立刻补投。
 func (d taskDispatcher) Redispatch(t StoredTask) {
 	r := d.r
-	conn := r.agents.Conn(t.Request.AgentID)
+	conn := r.agentRegistry().Conn(t.Request.AgentID)
 	if conn == nil {
 		return // Agent 离线，等上线后 OnConnect 补投
 	}

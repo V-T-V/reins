@@ -16,8 +16,21 @@ import (
 	"github.com/V-T-V/reins/proto"
 )
 
+// resultHost 结果处理模块对 Relay 的依赖——只列它真用到的。此前模块里是整个 *Relay,用没用到靠自觉;
+// 收窄成接口之后伸手法是编译期就拦住的(2027-01-01 下一轮 P2:依赖收窄)。
+type resultHost interface {
+	taskStore() TaskStore
+	auditLog() *AuditLog
+	eventBus() *EventBus
+	agentRegistry() *Registry
+	lifecycle() taskLifecycle
+	dispatcher() taskDispatcher
+	applyInFlight(tr Transition)
+	noteBatchOutcome(taskID string, success bool, detail string)
+}
+
 // taskResultHandler 结果处理模块:挂在 Relay 上的一组方法,自己不带状态。
-type taskResultHandler struct{ r *Relay }
+type taskResultHandler struct{ r resultHost }
 
 // results 结果处理模块的入口。
 func (r *Relay) results() taskResultHandler { return taskResultHandler{r} }
@@ -36,7 +49,7 @@ func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
 	// Agent 连接(租户 operator 自己就能起一条)都能给别家任务回伪造结果,连已完成任务的输出也能覆盖。
 	// 归属校验;开着持久化时顺手拿到记录,转换接着用(没开持久化无从校验,照旧放行,记录留空)
 	var cur *StoredTask
-	if r.store != nil {
+	if r.taskStore() != nil {
 		cur = h.owned(agentID, res.TaskID)
 		if cur == nil {
 			h.rejectForeign(agentID, "task_result", res.TaskID)
@@ -47,7 +60,7 @@ func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
 	resultDetail := fmt.Sprintf("success=%v exit=%d duration=%dms", res.Success, res.ExitCode, res.Duration)
 	var finished Transition
 	finished.Changed = true // 没开持久化:没有状态可转,照旧当作「这条任务到此结束」
-	if r.store != nil {
+	if r.taskStore() != nil {
 		// 一个写事务里「落结果 + 改状态」(task_lifecycle.go 的 finish)。对外效果只在它真落盘之后做
 		// (2026-12-30 Relay 架构优化 PR 3;修前是两步,写不写得进去都往下走)。
 		var err error
@@ -59,8 +72,8 @@ func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
 		if err != nil {
 			// 没写进存储:任务没有记成结束——不广播、不记批次、不告警、不动在途。留痕之后由 reaper 按超时回收重投
 			log.Printf("[task] task=%s 的结果没写进存储(没有记成结束,没有通知任何人): %v", res.TaskID, err)
-			if r.audit != nil {
-				r.audit.Log(AuditEntry{Event: "task_result", AgentID: agentID, TaskID: res.TaskID, Tenant: cur.Tenant,
+			if r.auditLog() != nil {
+				r.auditLog().Log(AuditEntry{Event: "task_result", AgentID: agentID, TaskID: res.TaskID, Tenant: cur.Tenant,
 					Detail: "没写进存储: " + err.Error() + "(" + resultDetail + ";任务没有记成结束,没有通知任何人)"})
 			}
 			return
@@ -84,8 +97,8 @@ func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
 		}
 	}
 	// C9 审计:每一条到达的结果帧都留痕
-	if r.audit != nil {
-		r.audit.Log(AuditEntry{Event: "task_result", AgentID: agentID, TaskID: res.TaskID, Detail: resultDetail, Tenant: resultTenant})
+	if r.auditLog() != nil {
+		r.auditLog().Log(AuditEntry{Event: "task_result", AgentID: agentID, TaskID: res.TaskID, Detail: resultDetail, Tenant: resultTenant})
 	}
 	if finished.Changed {
 		// 异步批次里的任务:把结局记回批次进度(批次按执行结果计数,不按投递;2026-12-26 第五轮第三十一批)
@@ -96,7 +109,7 @@ func (h taskResultHandler) OnResult(agentID string, env *proto.Envelope) {
 		}
 	}
 	if finished.Changed || finished.ResultSaved {
-		r.console.Broadcast(Event{
+		r.eventBus().Broadcast(Event{
 			Kind:    proto.TypeTaskResult,
 			AgentID: agentID,
 			TaskID:  res.TaskID, // 按任务订阅的(单任务实时流)照它投递,订阅者不必再解码载荷
