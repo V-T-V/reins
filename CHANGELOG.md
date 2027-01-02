@@ -2,6 +2,50 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2027-01-02 任务存储的写路径：bbolt 合并窗口 10 ms → 1 ms，新建任务记录也合并提交（+4 测；下一轮第四批）
+
+任务存储（bbolt）每次写事务提交一次 fsync、同一时刻只许一个写者。存储里绝大多数写路径走 `db.Batch`：头一个调用要等满合并窗口（`MaxBatchDelay`，bbolt 默认 10 ms）才开始提交，等别的调用凑进同一次提交。这一批是从控制台事件流那一批顺藤摸出来的：全仓基准 `BenchmarkSaveTask` / `BenchmarkUpdateTaskStatus` 的「一次写约 14 ms」里，10 ms 是干等，剩下几毫秒才是 fsync。
+
+### 先量
+
+`internal/taskstore/batch_window_bench_test.go`（本机 Windows、临时文件库、fsync 开着）。这台机器的 fsync 在 3 ~ 15 ms 之间漂，顺序量的数只能看方向——下表是改前改后两个二进制按 A B B A 交错 3 轮、各 6 轮取中位数：
+
+| | 改前 | 改后 |
+|---|---|---|
+| 孤立的一次状态更新（既有 Batch 路径） | 13.6 ms | 4.4 ms（−68%） |
+| 孤立的一次新建（`CreateTask`） | 3.2 ms（Update） | 4.8 ms（+1.6 ms：等一个 1 ms 窗口加交接） |
+| 并发新建 100 条（4 个协程） | 307 ms | 130 ms（−58%） |
+| 并发新建 400 条（16 个协程） | 1.24 s | 0.17 s（−87%） |
+
+relay 包里既有的两条（交错量）：`BenchmarkSaveTask` 13.9 → 4.7 ms（−66%），`BenchmarkUpdateTaskStatus` 13.5 → 4.3 ms（−68%）。
+
+窗口取值的扫掠（临时副本里量，没进仓）：孤立的一次 Batch 写 = 一次提交 + 窗口 + 约 0.5 ms 交接（10 ms 窗口 14.2 ms / 2 ms 6.2 ms / 1 ms 5.2 ms / 0.5 ms 4.9 ms）；并发新建 400 条（16 个协程）10 ms 窗口 0.48 s、2 ms 0.21 s、1 ms 0.17 s、0 窗口几乎不合并（1.7 ~ 12 s）。默认的 10 ms 两头都不划算：没有并发可以合并时，孤立的一次写白等一个窗口；有并发时，一起等锁的调用在上一批提交之后同一瞬间回来、几微秒内就凑齐下一批，窗口再长只是多等。
+
+### 改了什么
+
+- `OpenStore` 打开之后设 `db.MaxBatchDelay = batchWindow`（1 ms）。fsync 没动：每次提交照旧落盘。
+- `CreateTask` 从 `db.Update` 改走 `db.Batch`（与其余写路径一样）。批量下发是每个目标一个协程、不设上限——几百个目标同时建记录，此前各提交一次就是几百次 fsync 排队。`Batch` 的事务函数在整批事务被退回时会被重跑，`CreateTask` 的函数里只有事务内的读写。
+- `DeleteTask` / `CreateCronRule` 仍是 `Update`（管理操作、不成批），没动。
+
+### 代价与边界
+
+- 孤立的一次新建多 1.6 ms。一个任务的生命周期里另有至少三次走 Batch 的写（投递占位、确认、结果落盘），每次省 9 ms 多——净省约 26 ms；并发新建快 2 ~ 8 倍。
+- 量的是本机 Windows。窗口那 10 ms 是固定的、与磁盘无关，「孤立写各省 9 ms 多」各平台都成立；并发合并的倍数取决于 fsync 快慢。
+- 关 fsync（`NoSync`）能把一次写压到 0.4 ~ 0.7 ms，但断电时库可能撕裂——持久化口径归所有者，这一批没动。
+
+### 验证
+
+- 红测（修前红）：`TestStoreBatchWindowIsShort`（窗口 10 ms）/ `TestCreateTaskGoesThroughTheBatchPath`（读源码：`Update` 1 次、`Batch` 0 次）。
+- `TestConcurrentCreatesShareOneTransaction`：窗口临时拉到 2 秒，16 个协程的新建拿到的是同一个 `*bolt.Tx`（修前 16 个事务）；`TestConcurrentCreateTaskWithDuplicateIDsStaysExact`：600 次并发新建、任务号三重重复，最终每个任务号恰好一份，结果非成功即「已存在」。
+- 全仓用例 1574 → 1578（taskstore 53 → 57），基准 54 → 56，Go 文件 512 → 514。
+- **变异体进清单 5 个全被杀**：合并窗口没设（回到 bbolt 默认的 10 ms）/ 窗口常量设成 10 ms / 窗口常量设成 0 / CreateTask 退回 Update / 事务函数不调测试接缝。
+- 本地门禁全绿：gofmt、build（默认 + browse）、vet（Windows + linux/amd64）、golangci-lint 零告警、Windows 全量 `go test ./...` 1562 PASS + 4 SKIP。本机另跑了一遍 relay 包的 `-race`：约 7 分钟，628 条全过、零条数据竞争报告。
+
+### 已知边界
+
+- 没有做「批量下发一次事务建全部记录」（1 次提交代替 N 次）：要改批量流程的建记录时机，留给所有者定要不要。
+- 窗口 1 ms 是按这台机器的数定的；磁盘更慢或协程调度更慢的机器上，1 ms 内凑不齐的调用会落进下一批——只是合并得少一点，不会出错。
+
 ## [未发布] — 2027-01-02 控制台事件流：带类型过滤的订阅不再起过滤协程，SSE 帧每条事件只渲染一次（+9 测；下一轮第三批）
 
 控制台（浏览器页面、`reins events` 等 CLI）都经 `GET /api/events` 订阅事件总线：Agent 的每一帧进度 / 终端输出都广播到总线上，每条连接各写一遍。这一批处理其中两件事。
