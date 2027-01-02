@@ -2,6 +2,28 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。版本单一真相源：git tag。
 
+## [未发布] — 2027-01-02 三个任务模块对 Relay 的依赖收窄成小接口（+2 测，行为不变；下一轮 P2）
+
+下一轮 P2（2027-01-01 所有者的复盘）：`taskLifecycle` / `taskDispatcher` / `taskResultHandler` 三个模块此前都是 `struct{ r *Relay }`——整个 Relay 都在手，用没用到靠自觉。
+
+### 改了什么
+
+- 各自定义一个小接口，只列真用到的方法：`lifecycleHost`（只有 `taskStore()`）；`dispatchHost`（存储 / Agent 注册表 / 补投凭据池 / 审计 / 生命周期模块 / 在途计数 / 超大任务判失败）；`resultHost`（存储 / 审计 / 事件总线 / Agent 注册表 / 生命周期模块 / 投递模块 / 在途计数 / 批次结局）。
+- Relay 多五个只读访问器（`taskStore` / `agentRegistry` / `backlogTable` / `auditLog` / `eventBus`，现取、不缓存）和三条编译期断言（`task_hosts.go`）。模块伸手拿接口里没有的，现在是编译错误。
+- 模块内部的访问逐处改走接口（`r.store` → `r.taskStore()` 这类），机械替换、别的不动。构造入口 `r.lifecycle()` / `r.dispatcher()` / `r.results()` 不变，既有用例一行没改。
+- 多两条读 AST 的源码形状守卫：三个模块的结构体里只有一个字段、类型是各自的依赖接口（退回 `*Relay` 就拦住）；依赖接口里的每个方法都得在模块的文件里被调到（留着一个不用的就报——接口是按「调用方实际用到的方法」定的，留着不用的会慢慢长回整个 Relay）。
+
+### 验证
+
+- 行为不变：全仓用例只多上面那 2 条守卫，其余一行没改。全仓测试 1563 → 1565（relay 617 → 619），Go 文件 507 → 509。
+- 本地门禁全绿：gofmt、build（默认 + browse）、vet（Windows + linux/amd64）、golangci-lint 零告警、Windows 全量 `go test ./...` 1549 PASS + 4 SKIP（第一遍就全绿）。本机另跑了一遍 relay 包的 `-race`：约 7 分钟，619 条全过、零条数据竞争报告。
+- **变异体进清单 8 个全被杀**（重构的变异体看的是接线）：四个访问器各接错一次（补投凭据池 / 审计 / 事件总线 / Agent 注册表回 nil）/ 依赖接口里混进模块不用的方法 ×2 / 模块退回 `*Relay` / 结果处理模块（不是生命周期模块）经访问器写一条任务记录——最后一个是专门试的：模块里的调用形状从 `r.store.X()` 变成 `r.taskStore().X()` 多了一层，`TestOnlyTheLifecycleModuleWritesTaskRecords` 仍然看得见。
+
+### 已知边界
+
+- 只收了这三个任务模块。HTTP 入口（`task_http.go` / `task_submission.go` / `dag_endpoint.go` 等）仍是 Relay 的方法、拿着整个 Relay——它们本来就是这个层次。
+- 小接口让边界清楚、也能单独测；这一批没有顺手补「用假宿主的单元测试」——行为不变靠既有用例（经真 Relay）证明。
+
 ## [未发布] — 2027-01-01 DAG 等终态只查状态索引里的三个终态键，不再每 100 毫秒把每条任务整条读一遍（+7 测；下一轮 P1 第五项）
 
 Relay 下一轮 P1 的第五项（2027-01-01 所有者的复盘「DAG 终态批量读 / 完成通知」）。每个 DAG 步投出任务之后每 100 毫秒查一遍它们到没到终态（`pollDAGTasks`）；修前每条任务 `GetTask` 整条读一次记录、解码一遍，而这里只用到「到没到终态、是哪个终态」。任务体越大、同一步里任务越多、同时跑着的 DAG 越多，白读的白解码的越多。
