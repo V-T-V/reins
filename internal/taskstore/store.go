@@ -595,6 +595,15 @@ type Store struct {
 	path string
 }
 
+// batchWindow bbolt 合并写事务的窗口(MaxBatchDelay):走 db.Batch 的写,头一个调用最多等这么久,等别的调用凑进同一次提交。
+//
+// bbolt 默认 10 ms,对这个存储两头都不划算。没有并发可以合并时,孤立的一次写白等一个窗口——状态更新 / 投递占位 / 结果落盘
+// 都走 Batch,一个任务的生命周期至少三次。有并发时,一起等锁的那些调用在上一批提交之后同一瞬间回来,几微秒内就凑齐下一批,
+// 窗口再长只是多等。2027-01-02 下一轮第四批按基准定成 1 ms(batch_window_bench_test.go;改前改后两个二进制交错量):
+// 孤立的一次写(状态更新 / 保存)约 13.6 ms → 约 4.4 ms——省下的就是窗口,剩下的是 fsync;16 个协程并发新建 400 条
+// 1.24 s → 0.17 s。fsync 没动:每次提交照旧落盘。
+const batchWindow = time.Millisecond
+
 // OpenStore 打开（或创建）持久化存储。path 为 .db 文件路径。
 func OpenStore(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -604,6 +613,7 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开 bbolt 失败: %w", err)
 	}
+	db.MaxBatchDelay = batchWindow
 	// 初始化 buckets;「排队中」的按 Agent 索引每次打开都重建一遍(理由见 rebuildPendingByAgent)
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, b := range []string{bucketTasks, bucketResults, bucketTasksByStatus, bucketTaskOwner, bucketTasksPendingByAgent} {
@@ -678,6 +688,13 @@ func (s *Store) SaveTask(t StoredTask) error {
 
 // CreateTask 新建任务记录:task_id 已存在时返回 ErrTaskExists、什么都不改——「查有没有」与「写进去」
 // 在同一个写事务里。UpdatedAt 为 0 时填当前时间;同时写状态索引与归属索引(与 SaveTask 同)。
+// 经 db.Batch 提交(与其余写路径一样,2027-01-02 下一轮第四批;此前是 Update):批量下发是每个目标一个协程,
+// 几百个目标同时建记录,各提交一次就是几百次 fsync 排队——走 Batch 才能凑进同一次提交。
+// Batch 的函数在整批事务被退回时会被重跑,所以函数里只做事务内的读写、不带别的副作用。
+// inCreateTaskTx 测试接缝:CreateTask 的事务函数开跑时调用(带任务号和所在事务;生产里是 nil)。
+// 用来验证并发新建确实合并进了同一个事务——几个调用拿到的是同一个 *bolt.Tx。
+var inCreateTaskTx func(taskID string, tx *bolt.Tx)
+
 func (s *Store) CreateTask(t StoredTask) error {
 	if t.UpdatedAt == 0 {
 		t.UpdatedAt = time.Now().UnixMilli()
@@ -691,7 +708,10 @@ func (s *Store) CreateTask(t StoredTask) error {
 	if s.db == nil {
 		return ErrStoreClosed
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.db.Batch(func(tx *bolt.Tx) error {
+		if inCreateTaskTx != nil {
+			inCreateTaskTx(t.Request.TaskID, tx)
+		}
 		id := []byte(t.Request.TaskID)
 		if tx.Bucket([]byte(bucketTasks)).Get(id) != nil {
 			return ErrTaskExists
